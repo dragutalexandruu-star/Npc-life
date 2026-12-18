@@ -232,6 +232,38 @@ TEXTURES: dict[str, tuple[dict[str, str], list[str]]] = {
             "...kkkkkkkkkk...",
         ],
     ),
+    # Zaino da viaggio: cuoio marrone, patta, cinghie e rotolo in cima.
+    # Lo portano sulle spalle i gruppi che commerciano tra biomi.
+    "backpack": (
+        {
+            "k": "#33200f",  # contorno
+            "L": "#9a6a38",  # cuoio chiaro
+            "l": "#7a5228",  # cuoio in ombra
+            "F": "#6e4a22",  # patta
+            "S": "#4a3018",  # cinghie
+            "B": "#b8a888",  # fibbia/rotolo chiaro
+            "R": "#a03a30",  # rotolo rosso in cima
+            "r": "#7e2a22",  # rotolo in ombra
+        },
+        [
+            "................",
+            "....kkkkkkkk....",
+            "...kRRRRRRrrk...",
+            "...kRRRRRRrrk...",
+            "....kkkkkkkk....",
+            "...kkFFFFFFkk...",
+            "..kFFLLLLLLFFk..",
+            "..kFLLSSSSLLFk..",
+            "..kFLLSBBSLLFk..",
+            "..kFLLSSSSLLFk..",
+            "..kLLLLLLLLlLk..",
+            "..kLSLLLLLLSlk..",
+            "..kLSLLLLLLSlk..",
+            "..kLLLLLLLLllk..",
+            "...kkkkkkkkkk...",
+            "................",
+        ],
+    ),
 }
 
 # Monete "lume": stessa forma, tre metalli. Anello interno inciso,

@@ -29,6 +29,8 @@ public class NpcLifeClient implements ClientModInitializer {
                     new HumanoidModel<>(context.bakeLayer(ModelLayers.PLAYER_OUTER_ARMOR)),
                     context.getModelManager()));
             this.addLayer(new ItemInHandLayer<>(this, context.getItemInHandRenderer()));
+            // Zaino sulle spalle dei gruppi commercio tra biomi.
+            this.addLayer(new BackpackLayer(this, context.getItemRenderer()));
         }
 
         @Override

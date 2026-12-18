@@ -73,6 +73,11 @@ public final class NpcLifeItems {
     public static final Item GENIUS_TOOLKIT = register("genius_toolkit", new Item(
             new Item.Properties().stacksTo(1).durability(12)));
 
+    /** Zaino da viaggio: lo portano sulle spalle i gruppi che commerciano
+     *  tra biomi (rendering schiena lato client, carico vero in inventario). */
+    public static final Item BACKPACK = register("backpack", new Item(
+            new Item.Properties().stacksTo(1)));
+
     /** Contratto commerciale: click sul titolare = stato vero della sua impresa. */
     public static final Item TRADE_CONTRACT = register("trade_contract", new Item(
             new Item.Properties().stacksTo(1)));
@@ -105,6 +110,7 @@ public final class NpcLifeItems {
                     entries.accept(CULTURE_BANNER);
                     entries.accept(GENIUS_TOOLKIT);
                     entries.accept(TRADE_CONTRACT);
+                    entries.accept(BACKPACK);
                     entries.accept(MEDICINAL_HERB);
                     entries.accept(MEDICINAL_SEEDS);
                 });

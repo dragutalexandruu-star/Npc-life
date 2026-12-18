@@ -2,6 +2,7 @@ package it.alex.npclife;
 
 import com.mojang.brigadier.Command;
 import it.alex.npclife.items.NpcLifeItems;
+import it.alex.npclife.trade.TradeService;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.biome.v1.BiomeModifications;
 import net.fabricmc.fabric.api.biome.v1.BiomeSelectors;
@@ -101,6 +102,15 @@ public class NpcLifeMod implements ModInitializer {
                                             : "Nessun punto idoneo qui vicino (terreno/chunk/distanza da altri campi)."), false);
                                     return Command.SINGLE_SUCCESS;
                                 }))
+                        .then(Commands.literal("trade")
+                                .then(Commands.literal("status")
+                                        .executes(context -> {
+                                            String message = TradeService.status(
+                                                    context.getSource().getServer());
+                                            context.getSource().sendSuccess(
+                                                    () -> Component.literal(message), false);
+                                            return Command.SINGLE_SUCCESS;
+                                        })))
                         // /npc pregen stop|resume|status (permesso 2):
                         // stop interrompe sempre e persiste la pausa,
                         // resume riprende (nuovo budget se esaurito).

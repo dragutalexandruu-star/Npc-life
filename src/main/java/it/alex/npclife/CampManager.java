@@ -1,5 +1,6 @@
 package it.alex.npclife;
 
+import it.alex.npclife.trade.TradeService;
 import it.alex.npclife.culture.CultureService;
 import it.alex.npclife.economy.BusinessData;
 import it.alex.npclife.economy.BusinessRules;
@@ -256,6 +257,11 @@ public final class CampManager {
         // dentro, derivazione 1x/giorno/campo e feste con cooldown lungo.
         if (tickCounter % 1200 == 600) {
             guard("cultura", () -> CultureService.tick(server, overworld));
+        }
+        // Commercio tra biomi: stesso ritmo raro, sfalsato di un quarto
+        // di minuto da economia/cultura; una partenza al massimo.
+        if (tickCounter % 1200 == 300) {
+            guard("commercio", () -> TradeService.tick(server, overworld));
         }
         // Generazione campi durante esplorazione.
         if (tickCounter % Math.max(20, NpcLifeConfig.campCheckIntervalTicks) != 0) return;

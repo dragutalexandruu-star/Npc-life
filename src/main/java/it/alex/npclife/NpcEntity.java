@@ -52,6 +52,7 @@ import it.alex.npclife.family.FamilyData;
 import it.alex.npclife.family.FamilyRules;
 import it.alex.npclife.family.Genealogy;
 import it.alex.npclife.family.LifeStage;
+import it.alex.npclife.trade.TradeService;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.AABB;
@@ -106,6 +107,12 @@ public class NpcEntity extends PathfinderMob {
     public static final int ANIM_REST = 7;      // notte a casa, testa china
     private static final EntityDataAccessor<Byte> DATA_ANIM_ACTION =
             SynchedEntityData.defineId(NpcEntity.class, EntityDataSerializers.BYTE);
+    /** Zaino sulle spalle visibile (gruppo commercio tra biomi). */
+    private static final EntityDataAccessor<Boolean> DATA_BACKPACK =
+            SynchedEntityData.defineId(NpcEntity.class, EntityDataSerializers.BOOLEAN);
+    public static final int CARAVAN_NONE = 0;
+    public static final int CARAVAN_OUT = 1;    // andata verso l'altro villaggio
+    public static final int CARAVAN_RETURN = 2; // ritorno a casa
 
     private String job = null; // null = non impostato: ensureIdentity lo assegna a caso
     private BlockPos home = null;
@@ -131,6 +138,12 @@ public class NpcEntity extends PathfinderMob {
     private long nextCombatScanTick = 0;
     private boolean kitGiven = false;
     private boolean migrating = false;      // ha deciso di partire: cammina via dal campo
+    // --- Commercio tra biomi: gruppo con zaini (TradeService) ---
+    private int caravanPhase = CARAVAN_NONE;
+    private BlockPos caravanDest = null;    // campo di destinazione corrente
+    private BlockPos caravanHome = null;    // campo di partenza
+    private String caravanCargoItemId = ""; // merce nello zaino (solo capo gruppo)
+    private long caravanStartTick = -1;     // timeout viaggio (persistito)
     private long migrateStartTick = -1;     // persistito: il timeout sopravvive al reload
     private double migrateAngle = Double.NaN; // direzione di partenza (persistita)
     private long nextMigrationCheckTick = 0;
@@ -201,6 +214,7 @@ public class NpcEntity extends PathfinderMob {
     protected void defineSynchedData(SynchedEntityData.Builder builder) {
         super.defineSynchedData(builder);
         builder.define(DATA_ANIM_ACTION, (byte) ANIM_NONE);
+        builder.define(DATA_BACKPACK, false);
     }
 
     public static AttributeSupplier.Builder createAttributes() {
@@ -353,6 +367,93 @@ public class NpcEntity extends PathfinderMob {
     public BlockPos getHome() { return home; }
     public int foodLevelValue() { return foodLevel; }
     public boolean isMigrating() { return migrating; }
+
+    // --- Commercio tra biomi (gruppo con zaini, vedi TradeService) ---
+    public boolean isCaravanTravelling() { return caravanPhase != CARAVAN_NONE; }
+    public int caravanPhase() { return caravanPhase; }
+    public BlockPos caravanDestination() { return caravanDest; }
+    public BlockPos caravanHome() { return caravanHome; }
+    public String caravanCargoItemId() { return caravanCargoItemId == null ? "" : caravanCargoItemId; }
+    public void setCaravanCargo(String itemId) { caravanCargoItemId = itemId == null ? "" : itemId; }
+    /** Zaino sulle spalle (sincronizzato al client per il rendering). */
+    public boolean hasBackpack() { return this.entityData.get(DATA_BACKPACK); }
+
+    public void startCaravan(BlockPos destination, BlockPos homeCamp, String cargoItemId) {
+        caravanPhase = CARAVAN_OUT;
+        caravanDest = destination.immutable();
+        caravanHome = homeCamp.immutable();
+        caravanCargoItemId = cargoItemId == null ? "" : cargoItemId;
+        caravanStartTick = this.level().getGameTime();
+        this.entityData.set(DATA_BACKPACK, true);
+        stopNavigation();
+    }
+
+    /** Arrivo all'altro villaggio: si torna a casa con la specialita' di li'. */
+    public void turnCaravanHome() {
+        caravanPhase = CARAVAN_RETURN;
+        BlockPos tmp = caravanDest;
+        caravanDest = caravanHome;
+        caravanHome = tmp;
+        caravanStartTick = this.level().getGameTime();
+        stopNavigation();
+    }
+
+    public void finishCaravan() {
+        caravanPhase = CARAVAN_NONE;
+        caravanDest = null;
+        caravanHome = null;
+        caravanCargoItemId = "";
+        caravanStartTick = -1;
+        this.entityData.set(DATA_BACKPACK, false);
+        stopNavigation();
+    }
+
+    /**
+     * Viaggio vero a piedi verso l'altro villaggio, a tappe di ~14
+     * blocchi e solo in chunk gia' caricati: se il terreno avanti non
+     * e' caricato il gruppo si ferma e aspetta (pausa come vanilla,
+     * mai generazione di terreno lontano, niente teleport merci).
+     * Di notte si riposa sul posto. Arrivo = TradeService.onArrived.
+     */
+    private void tickCaravan(ServerLevel level, long now) {
+        if (caravanDest == null || caravanHome == null) { finishCaravan(); return; }
+        if (caravanStartTick < 0) caravanStartTick = now;
+        // Timeout generoso (14 giorni di gioco vissuti): se il viaggio e'
+        // impossibile (terreno mai caricato), torna a casa o si arrende.
+        if (now - caravanStartTick > 14L * 24000L) {
+            if (caravanPhase == CARAVAN_OUT) turnCaravanHome();
+            else finishCaravan();
+            return;
+        }
+        if (this.blockPosition().distSqr(caravanDest) <= 14 * 14) {
+            stopNavigation();
+            TradeService.onArrived(level, this);
+            return;
+        }
+        long dayTime = level.getDayTime() % 24000L;
+        if (dayTime >= 13000 && dayTime < 23000) {
+            stopNavigation(); // notte: campo improvvisato, zaino in spalla
+            if (animAction == ANIM_NONE || animAction == ANIM_REST) {
+                setAnimAction(ANIM_REST, 160);
+            }
+            return;
+        }
+        double dx = caravanDest.getX() + 0.5 - this.getX();
+        double dz = caravanDest.getZ() + 0.5 - this.getZ();
+        double dist = Math.sqrt(dx * dx + dz * dz);
+        double step = Math.min(14.0, dist);
+        int stepX = (int) Math.floor(this.getX() + dx / dist * step);
+        int stepZ = (int) Math.floor(this.getZ() + dz / dist * step);
+        int midX = (int) Math.floor(this.getX() + dx / dist * step / 2);
+        int midZ = (int) Math.floor(this.getZ() + dz / dist * step / 2);
+        if (!chunkLoaded(level, stepX, stepZ) || !chunkLoaded(level, midX, midZ)) {
+            stopNavigation(); // terreno avanti non caricato: aspetta qui
+            return;
+        }
+        int stepY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                stepX, stepZ);
+        navigateTo(stepX + 0.5, stepY, stepZ + 0.5, 0.78, false);
+    }
     public void setJob(String job) { this.job = job; refreshNameplate(); }
     public void setHome(BlockPos pos) { this.home = pos.immutable(); }
 
@@ -894,6 +995,12 @@ public class NpcEntity extends PathfinderMob {
             if (tryEat(now)) return;
             if (tickCombat(level, now)) return; // anche in viaggio: mangia e si difende/fugge
             tickMigration(level, now);
+            return;
+        }
+        if (isCaravanTravelling()) {
+            if (tryEat(now)) return;
+            if (tickCombat(level, now)) return; // in viaggio con lo zaino: mangia e si difende
+            tickCaravan(level, now);
             return;
         }
         maybeDecideMigration(level, now);
@@ -2565,6 +2672,15 @@ public class NpcEntity extends PathfinderMob {
             }
         }
         CampRegistry registry = CampRegistry.get(serverLevel);
+        // Specialita' di bioma: il player intermediario vende qui cio'
+        // che manca (prezzo di scarsita') prima del commercio normale.
+        String specialty = TradeService.playerSpecialtyTrade(serverLevel, player, this, held);
+        if (specialty != null) {
+            player.sendSystemMessage(Component.literal("<" + name + "> " + specialty));
+            this.playSound(SoundEvents.VILLAGER_TRADE, 1.0f, 1.0f);
+            registry.businessChanged();
+            return InteractionResult.CONSUME;
+        }
         BusinessData business = registry.businessByOwner(this.getUUID());
         if (business != null) {
             String message = EconomyService.playerTrade(player, business,
@@ -2627,7 +2743,8 @@ public class NpcEntity extends PathfinderMob {
         } else {
             player.sendSystemMessage(Component.literal(
                     "<" + family.fullName() + " " + jobLabel() + "> Ciao! Vivo qui vicino e mi faccio la mia vita."
-                            + familyLine() + CultureService.dialogueLine(serverLevel, this) + " "
+                            + familyLine() + CultureService.dialogueLine(serverLevel, this)
+                            + TradeService.dialogueLine(serverLevel, this) + " "
                             + "In tasca ho " + countLogs() + " tronchi, " + countItem(Items.OAK_PLANKS)
                             + " assi, " + countItem(Items.COBBLESTONE) + " pietra, "
                             + countItem(Items.IRON_INGOT) + " ferro. "
@@ -2646,6 +2763,19 @@ public class NpcEntity extends PathfinderMob {
         tag.putInt("NpcBuilds", buildsDone);
         tag.putInt("NpcHouses", housesBuilt);
         tag.putBoolean("NpcMigrating", migrating);
+        tag.putInt("NpcCaravanPhase", caravanPhase);
+        if (caravanDest != null) {
+            tag.putInt("NpcCaravanDestX", caravanDest.getX());
+            tag.putInt("NpcCaravanDestY", caravanDest.getY());
+            tag.putInt("NpcCaravanDestZ", caravanDest.getZ());
+        }
+        if (caravanHome != null) {
+            tag.putInt("NpcCaravanHomeX", caravanHome.getX());
+            tag.putInt("NpcCaravanHomeY", caravanHome.getY());
+            tag.putInt("NpcCaravanHomeZ", caravanHome.getZ());
+        }
+        tag.putString("NpcCaravanCargo", caravanCargoItemId == null ? "" : caravanCargoItemId);
+        tag.putLong("NpcCaravanStart", caravanStartTick);
         tag.putLong("NpcMigrateStart", migrateStartTick);
         tag.putDouble("NpcMigrateAngle", migrateAngle);
         tag.putLong("NpcNextHunger", nextHungerTick);
@@ -2677,6 +2807,21 @@ public class NpcEntity extends PathfinderMob {
         buildsDone = tag.getInt("NpcBuilds");
         housesBuilt = tag.getInt("NpcHouses");
         migrating = tag.getBoolean("NpcMigrating");
+        caravanPhase = Math.max(CARAVAN_NONE,
+                Math.min(CARAVAN_RETURN, tag.getInt("NpcCaravanPhase")));
+        caravanDest = tag.contains("NpcCaravanDestX")
+                ? new BlockPos(tag.getInt("NpcCaravanDestX"), tag.getInt("NpcCaravanDestY"),
+                        tag.getInt("NpcCaravanDestZ")) : null;
+        caravanHome = tag.contains("NpcCaravanHomeX")
+                ? new BlockPos(tag.getInt("NpcCaravanHomeX"), tag.getInt("NpcCaravanHomeY"),
+                        tag.getInt("NpcCaravanHomeZ")) : null;
+        caravanCargoItemId = tag.getString("NpcCaravanCargo");
+        caravanStartTick = tag.contains("NpcCaravanStart") ? tag.getLong("NpcCaravanStart") : -1;
+        if (caravanPhase != CARAVAN_NONE && (caravanDest == null || caravanHome == null)) {
+            caravanPhase = CARAVAN_NONE; // stato incoerente: niente viaggio fantasma
+            caravanCargoItemId = "";
+        }
+        this.entityData.set(DATA_BACKPACK, caravanPhase != CARAVAN_NONE);
         migrateStartTick = tag.contains("NpcMigrateStart") ? tag.getLong("NpcMigrateStart") : -1;
         migrateAngle = tag.contains("NpcMigrateAngle")
                 ? tag.getDouble("NpcMigrateAngle") : Double.NaN;

@@ -181,7 +181,15 @@ public final class NpcLifeConfig {
     public static int baseDailySalary = 2;
     public static int entrepreneurTraitThreshold = 65;
     /** Dotazione iniziale una tantum di un NPC nuovo (risparmi di viaggio). */
-    public static int startingWalletEmeralds = 8; // bootstrap: copre il capitale bancarella (8), cosi' un fondatore puo' partire
+    public static int startingWalletEmeralds = 8;
+    // --- Commercio tra biomi: gruppi con zaini tra villaggi (TradeService) ---
+    public static boolean tradeEnabled = true;
+    /** Distanza massima di un viaggio commerciale/esplorativo (blocchi). */
+    public static int tradeMaxDistanceBlocks = 2400;
+    /** Giorni minimi tra due viaggi sulla stessa rotta. */
+    public static int tradeTripCooldownDays = 3;
+    /** Probabilita' di partenza a ogni controllo raro (~1/min) se c'e' un affare. */
+    public static double tradeDepartureChance = 0.25; // bootstrap: copre il capitale bancarella (8), cosi' un fondatore puo' partire
 
     /** Vista economia della config, con i default v2 per il resto. */
     public static EconomyConfig economyConfig() {
@@ -444,6 +452,13 @@ public final class NpcLifeConfig {
         entrepreneurTraitThreshold = clamp(getInt(props, "entrepreneurTraitThreshold", entrepreneurTraitThreshold), 0, 100);
         startingWalletEmeralds = clamp(getIntAlias(props, "startingWalletEmeralds", "startingWallet",
                 startingWalletEmeralds), 0, 64);
+        tradeEnabled = getBool(props, "tradeEnabled", tradeEnabled);
+        tradeMaxDistanceBlocks = clamp(getInt(props, "tradeMaxDistanceBlocks",
+                tradeMaxDistanceBlocks), 128, 20000);
+        tradeTripCooldownDays = clamp(getInt(props, "tradeTripCooldownDays",
+                tradeTripCooldownDays), 0, 365);
+        tradeDepartureChance = clamp01(getDouble(props, "tradeDepartureChance",
+                tradeDepartureChance), tradeDepartureChance);
 
         // Preset hardware: se attivo vince sulle chiavi gestite (per
         // personalizzarle: hardwarePreset=manuale). Log chiaro con
@@ -521,6 +536,10 @@ public final class NpcLifeConfig {
         out.setProperty("entrepreneurTraitThreshold", Integer.toString(entrepreneurTraitThreshold));
         out.setProperty("startingWalletEmeralds", Integer.toString(startingWalletEmeralds));
         out.setProperty("startingWallet", Integer.toString(startingWalletEmeralds)); // alias
+        out.setProperty("tradeEnabled", Boolean.toString(tradeEnabled));
+        out.setProperty("tradeMaxDistanceBlocks", Integer.toString(tradeMaxDistanceBlocks));
+        out.setProperty("tradeTripCooldownDays", Integer.toString(tradeTripCooldownDays));
+        out.setProperty("tradeDepartureChance", Double.toString(tradeDepartureChance));
         if (configLoadFailed) return; // mai distruggere una config illeggibile
         // Scrittura atomica: temp + rename, un crash non tronca la config.
         try {
