@@ -12,12 +12,14 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
@@ -28,8 +30,11 @@ import net.minecraft.world.entity.ai.goal.RandomLookAroundGoal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
@@ -69,8 +74,11 @@ public class NpcEntity extends PathfinderMob {
             "Marco", "Giulia", "Luca", "Sofia", "Alessandro", "Chiara", "Matteo", "Elena",
             "Davide", "Francesca", "Simone", "Valentina", "Andrea", "Martina", "Fabio", "Laura"};
     private static final String[] JOBS = {"costruttore", "raccoglitore", "mercante", "esploratore"};
+    /** Costo reale casa 5x5 in assi: pavimento 25 + pareti 42 + tetto a lastre 13
+     *  + tavolo da lavoro 4. Finestre/giaciglio/torcia solo se ha gli item veri. */
+    private static final int HOUSE_PLANK_COST = 84;
 
-    private String job = JOBS[0];
+    private String job = null; // null = non impostato: ensureIdentity lo assegna a caso
     private BlockPos home = null;
     private int buildsDone = 0;
     private long lastGreetTick = -100000;
@@ -81,13 +89,21 @@ public class NpcEntity extends PathfinderMob {
     private final SimpleContainer inventory = new SimpleContainer(18);
     private int foodLevel = 16; // 0-20 come un player
     private BlockPos mineTarget = null;
+    private String mineKind = null;
+    private long mineStartTick = 0;
     private int mineProgress = 0;
+    private long pendingCollectUntilTick = 0; // aspetta che il pickup delay dei drop scada
+    private long nextHungerTick = 0;          // fame lenta nel tempo (persistito)
+    private long lastTradeTick = -100000;     // cooldown scambio v1 con smeraldi
+    private boolean timersJittered = false;   // jitter timer a spawn/reload (transiente)
+    private boolean deathDropped = false;     // drop morte una sola volta
     private long nextActionTick = 0;
     private long nextCraftTick = 0;
     private long nextCombatScanTick = 0;
     private boolean kitGiven = false;
     private boolean migrating = false;      // ha deciso di partire: cammina via dal campo
-    private long migrateStartTick = -1;
+    private long migrateStartTick = -1;     // persistito: il timeout sopravvive al reload
+    private double migrateAngle = Double.NaN; // direzione di partenza (persistita)
     private long nextMigrationCheckTick = 0;
     // --- Famiglia: eta'/relazioni/geni/interessi (design_famiglia.md) ---
     private final FamilyData family = new FamilyData();
@@ -110,13 +126,16 @@ public class NpcEntity extends PathfinderMob {
             groundNav.setCanPassDoors(true);
         }
         this.setPathfindingMalus(PathType.DOOR_WOOD_CLOSED, 0.0f);
+        // Player-like: alla morte lascia equipaggiamento, inventario e portafoglio.
+        for (EquipmentSlot slot : EquipmentSlot.values()) this.setDropChance(slot, 1.0f);
     }
 
     public static AttributeSupplier.Builder createAttributes() {
         return PathfinderMob.createMobAttributes()
                 .add(Attributes.MAX_HEALTH, 20.0)
                 .add(Attributes.MOVEMENT_SPEED, 0.32)
-                .add(Attributes.FOLLOW_RANGE, 48.0)
+                .add(Attributes.FOLLOW_RANGE, 32.0)
+                .add(Attributes.ATTACK_DAMAGE, 1.0) // come un player a mani nude; l'arma aggiunge il suo
                 .add(Attributes.SCALE, 1.0);
     }
 
@@ -128,6 +147,7 @@ public class NpcEntity extends PathfinderMob {
     }
 
     public String getJob() { return job; }
+    public boolean isMigrating() { return migrating; }
     public void setJob(String job) { this.job = job; }
     public void setHome(BlockPos pos) { this.home = pos.immutable(); }
 
@@ -145,7 +165,7 @@ public class NpcEntity extends PathfinderMob {
     public void ensureEconomyIdentity() {
         if (economyData.entrepreneurTrait >= 0) return;
         if (family.stage().isMinor()) return; // minori: niente portafoglio/tratto (arrivano da adulti)
-        int bonus = switch (job) {
+        int bonus = switch (job == null ? "" : job) {
             case "mercante" -> 30;
             case "costruttore", "raccoglitore" -> 10;
             default -> 0;
@@ -180,6 +200,12 @@ public class NpcEntity extends PathfinderMob {
             family.firstName = this.getCustomName().getString().split(" ")[0];
         }
         initAdultIfNeeded();
+        // Mestiere casuale se non impostato (spawn senza setJob, mondo v1, adulto
+        // cresciuto senza percorso teen). I minori restano "nessuno" fino all'apprendistato.
+        if (job == null || job.isBlank()
+                || (job.equals("nessuno") && !family.stage().isMinor())) {
+            job = JOBS[this.random.nextInt(JOBS.length)];
+        }
         ensureEconomyIdentity(); // tratto+dotazione una tantum, solo adulti (guardia interna)
         if (!kitGiven && !family.stage().isMinor()) {
             kitGiven = true;
@@ -190,9 +216,9 @@ public class NpcEntity extends PathfinderMob {
                 case "mercante" -> Items.WOODEN_SWORD;
                 default -> Items.WOODEN_PICKAXE;
             };
-            this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(tool));
-            addToInventory(new ItemStack(Items.BREAD, 3));
-            addToInventory(new ItemStack(Items.OAK_PLANKS, 8));
+            setEquipmentPreserving(EquipmentSlot.MAINHAND, new ItemStack(tool));
+            addOrDrop(new ItemStack(Items.BREAD, 3));
+            addOrDrop(new ItemStack(Items.OAK_PLANKS, 8));
         }
     }
 
@@ -256,6 +282,56 @@ public class NpcEntity extends PathfinderMob {
         }
         return true;
     }
+    /** Aggiunge all'inventario; se pieno lascia cadere a terra: mai perdere item. */
+    private void addOrDrop(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return;
+        ItemStack leftover = inventory.addItem(stack.copy());
+        if (!leftover.isEmpty() && !this.level().isClientSide()) {
+            this.spawnAtLocation(leftover);
+        }
+    }
+
+    /** Estrae 1 item vero (danno/componenti inclusi) dall'inventario, o EMPTY. */
+    private ItemStack extractFromInventory(Item item) {
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            ItemStack s = inventory.getItem(i);
+            if (s.is(item)) return s.split(1);
+        }
+        return ItemStack.EMPTY;
+    }
+
+    /** Indossa imposta uno stack conservando quello precedente (inventario o terra). */
+    private void setEquipmentPreserving(EquipmentSlot slot, ItemStack stack) {
+        ItemStack old = this.getItemBySlot(slot);
+        this.setItemSlot(slot, stack);
+        if (!old.isEmpty()) addOrDrop(old.copy());
+    }
+
+    /** Equipaggia 1 item vero dall'inventario nello slot, senza perdere il precedente. */
+    private boolean equipFromInventory(EquipmentSlot slot, Item item) {
+        ItemStack taken = extractFromInventory(item);
+        if (taken.isEmpty()) return false;
+        setEquipmentPreserving(slot, taken);
+        return true;
+    }
+
+    /** Chunk caricato? Mai getHeight/getBlockState/setBlock fuori dai chunk caricati:
+     *  farlo genererebbe/caricherebbe terreno nuovo. */
+    private boolean chunkLoaded(ServerLevel level, BlockPos pos) {
+        return level.hasChunkAt(pos);
+    }
+    private boolean chunkLoaded(ServerLevel level, int x, int z) {
+        return level.hasChunkAt(new BlockPos(x, 0, z));
+    }
+    private boolean canModifyWorld(ServerLevel level) {
+        return level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING);
+    }
+    /** Va a casa solo se il chunk di casa e' caricato (niente pathfinding nel vuoto). */
+    private void moveHome(ServerLevel level, double speed) {
+        if (home == null || !chunkLoaded(level, home)) { this.getNavigation().stop(); return; }
+        this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, speed);
+    }
+
     private int countLogs() {
         return countItem(Items.OAK_LOG) + countItem(Items.BIRCH_LOG) + countItem(Items.SPRUCE_LOG)
                 + countItem(Items.JUNGLE_LOG) + countItem(Items.ACACIA_LOG) + countItem(Items.DARK_OAK_LOG);
@@ -267,28 +343,31 @@ public class NpcEntity extends PathfinderMob {
         if (this.level().isClientSide()) return;
         ServerLevel level = (ServerLevel) this.level();
         long now = level.getGameTime();
+        if (!timersJittered) jitterTimers(now); // spawn/reload: niente raffiche sincronizzate
 
-        if (home == null) {
-            home = this.blockPosition();
-            if (this.getCustomName() == null) {
-                job = JOBS[this.random.nextInt(JOBS.length)];
-            }
-            ensureIdentity();
-        }
+        if (home == null) home = this.blockPosition();
 
         // LOD comportamentale: vicino al player AI completa; lontano (es. campo
         // in forceload) pensiero raro e azioni semplici, ma vita vera e graduale.
         // Niente catch-up: se i chunk sono scaricati, la vita e' in pausa (come vanilla).
         if (now < nextThinkTick) return;
+        ensureIdentity(); // nome/mestiere casuale/kit se mancanti (idempotente)
         boolean far = level.getNearestPlayer(this, NpcLifeConfig.lodFarDistance) == null;
         if (!far) greetNearbyPlayer(level, now);
         nextThinkTick = now + (far
                 ? NpcLifeConfig.lodFarThinkTicks + this.random.nextInt(40)
                 : NpcLifeConfig.lodNearThinkTicks + this.random.nextInt(10));
+        // Fame lenta nel tempo: -1 ogni ~5 minuti vissuti a chunk caricati.
+        if (now >= nextHungerTick) {
+            foodLevel = Math.max(0, foodLevel - 1);
+            nextHungerTick = now + 6000 + this.random.nextInt(600);
+        }
         familyTick(level, now);
         ensureEconomyIdentity(); // v1/adulti: tratto+dotazione una tantum (minori esclusi)
 
         if (migrating) {
+            if (tryEat(now)) return;
+            if (tickCombat(level, now)) return; // anche in viaggio: mangia e si difende/fugge
             tickMigration(level, now);
             return;
         }
@@ -298,10 +377,14 @@ public class NpcEntity extends PathfinderMob {
         boolean night = dayTime >= 13000 && dayTime < 23000;
         boolean evening = dayTime >= 11000 && dayTime < 13000;
 
+        if (night || evening) {
+            if (tryEat(now)) return;
+            if (tickCombat(level, now)) return; // mai indifeso di notte; minori/creeper = fuga
+        }
         if (night) {
             // Notte: torna a casa e riposa
             if (this.blockPosition().distSqr(home) > 9) {
-                this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 0.9);
+                moveHome(level, 0.9);
             } else {
                 this.getNavigation().stop();
                 if (now % 40 == 0) {
@@ -312,9 +395,9 @@ public class NpcEntity extends PathfinderMob {
             return;
         }
         if (evening) {
-            // Sera: rientra verso l'accampamento, si accende il fuoco
-            this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 0.8);
-            maybePlace(level, home, Blocks.CAMPFIRE.defaultBlockState(), now, true);
+            // Sera: rientra verso l'accampamento, si accende il fuoco (se ha i materiali)
+            moveHome(level, 0.8);
+            maybePlaceCampfire(level, home);
             return;
         }
 
@@ -330,20 +413,21 @@ public class NpcEntity extends PathfinderMob {
             collectNearbyDrops(level);
             // Se sta minando un blocco, continua finche' non lo rompe (azione vera).
             if (mineTarget != null) { tickMining(level, now); return; }
+            // Appena minato: resta vicino finche' scade il pickup delay dei drop.
+            if (now < pendingCollectUntilTick) { collectNearbyDrops(level); return; }
         }
 
         // Giorno: vita vera, secondo il mestiere.
         // Lontano dal player (LOD): niente vagabondaggio/pathfinding continuo,
         // resta al campo e fa solo il lavoro graduale (costruisce/pianta piano).
         if (far) {
-            if (this.blockPosition().distSqr(home) > 64) {
-                this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 0.8);
-            }
+            if (this.blockPosition().distSqr(home) > 64) moveHome(level, 0.8);
             if (now >= nextBuildTick) {
                 if (job.equals("costruttore") && buildsDone < 60) {
                     nextBuildTick = now + 600 + this.random.nextInt(600);
-                    if (housesBuilt < 6 && this.random.nextInt(16) == 0) buildHouse(level);
-                    else buildSmallThing(level);
+                    if (housesBuilt < 6 && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
+                            && this.random.nextInt(16) == 0) buildHouse(level);
+                    else if (!savingForHouse()) buildSmallThing(level);
                 } else if (job.equals("raccoglitore") && buildsDone < 80) {
                     nextBuildTick = now + 600 + this.random.nextInt(600);
                     plantSomething(level);
@@ -353,15 +437,18 @@ public class NpcEntity extends PathfinderMob {
         }
         switch (job) {
             case "costruttore" -> {
-                if (countItem(Items.OAK_PLANKS) < 16 && now >= nextActionTick) {
+                int plankGoal = housesBuilt < 6 ? HOUSE_PLANK_COST : 16;
+                if (countItem(Items.OAK_PLANKS) + countLogs() * 4 < plankGoal
+                        && now >= nextActionTick) {
                     nextActionTick = now + 100;
                     if (startMining(level, "log")) return;
                 }
                 wanderNear(home, 14, 0.7);
                 if (now >= nextBuildTick && buildsDone < 60) {
                     nextBuildTick = now + 600 + this.random.nextInt(600); // crescita graduale, visibile
-                    if (housesBuilt < 6 && this.random.nextInt(16) == 0) buildHouse(level);
-                    else buildSmallThing(level);
+                    if (housesBuilt < 6 && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
+                            && this.random.nextInt(16) == 0) buildHouse(level);
+                    else if (!savingForHouse()) buildSmallThing(level);
                 }
             }
             case "raccoglitore" -> {
@@ -386,64 +473,117 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
-    private void wanderNear(BlockPos center, int radius, double speed) {
-        if (!this.getNavigation().isDone() && this.random.nextInt(4) != 0) return;
-        int x = center.getX() + this.random.nextInt(radius * 2 + 1) - radius;
-        int z = center.getZ() + this.random.nextInt(radius * 2 + 1) - radius;
-        BlockPos target = new BlockPos(x, this.level().getHeight(
-                net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
-        this.getNavigation().moveTo(target.getX() + 0.5, target.getY(), target.getZ() + 0.5, speed);
+    /** A spawn/reload i timer ripartono sfalsati: niente pensieri/build sincronizzati. */
+    private void jitterTimers(long now) {
+        timersJittered = true;
+        nextThinkTick = now + this.random.nextInt(20);
+        nextBuildTick = Math.max(nextBuildTick, now + this.random.nextInt(300));
+        nextActionTick = now + this.random.nextInt(50);
+        nextCraftTick = now + this.random.nextInt(200);
+        nextCombatScanTick = now + this.random.nextInt(10);
+        nextEconomyTick = now + this.random.nextInt(600);
+        nextPlayTick = now + this.random.nextInt(1000);
+        nextMigrationCheckTick = Math.max(nextMigrationCheckTick,
+                now + 12000 + this.random.nextInt(12000));
+        lastGreetTick = now - this.random.nextInt(6000);
+        lastTradeTick = now - 1000;
+        nextHungerTick = nextHungerTick > now
+                ? nextHungerTick + this.random.nextInt(200)   // persistito: piccolo jitter
+                : now + 3000 + this.random.nextInt(3000);
     }
 
-    /** Costruisce piccole cose: lampione, panchina, fioriera, sentiero. Solo su aria libera. */
+    /** Sta accumulando assi per una casa: non le spreca in piccole cose. */
+    private boolean savingForHouse() {
+        return housesBuilt < 6 && countItem(Items.OAK_PLANKS) >= 48
+                && countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST;
+    }
+
+    private void wanderNear(BlockPos center, int radius, double speed) {
+        if (!this.getNavigation().isDone() && this.random.nextInt(4) != 0) return;
+        ServerLevel level = (ServerLevel) this.level();
+        for (int i = 0; i < 6; i++) {
+            int x = center.getX() + this.random.nextInt(radius * 2 + 1) - radius;
+            int z = center.getZ() + this.random.nextInt(radius * 2 + 1) - radius;
+            if (!chunkLoaded(level, x, z)) continue; // mai generare terreno nuovo
+            int y = level.getHeight(
+                    net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+            this.getNavigation().moveTo(x + 0.5, y, z + 0.5, speed);
+            return;
+        }
+    }
+
+    /**
+     * Costruisce piccole cose: lampione, panchina, muretto, sentiero.
+     * Ogni cosa costa materiali veri controllati PRIMA di piazzare:
+     * senza materiali non piazza nulla (niente blocchi dal nulla).
+     */
     private void buildSmallThing(ServerLevel level) {
-        // Costruisce con materiali veri: senza assi/pietra in inventario, non piazza nulla.
-        boolean hasWood = countItem(Items.OAK_PLANKS) >= 2 || countLogs() >= 1;
-        if (!hasWood && countItem(Items.COBBLESTONE) < 2) return;
+        if (!canModifyWorld(level)) return;
         BlockPos base = findFreeSpotNearHome(level, 12);
         if (base == null) return;
-        int kind = this.random.nextInt(4);
+        // Tipi pagabili adesso: [tipo, item costo, quantita']
+        List<int[]> affordable = new ArrayList<>();
+        if (countItem(Items.OAK_PLANKS) >= 4 && level.getBlockState(base.above()).isAir()) {
+            affordable.add(new int[]{0, 4}); // lampione: palo+lanterna ~4 assi
+        }
+        if (countItem(Items.OAK_PLANKS) >= 2) affordable.add(new int[]{1, 2}); // panchina
+        if (countItem(Items.COBBLESTONE) >= 2) affordable.add(new int[]{2, 2}); // muretto
+        if (level.getBlockState(base.below()).is(Blocks.GRASS_BLOCK)
+                && (countItem(Items.COBBLESTONE) >= 1 || countItem(Items.OAK_PLANKS) >= 1)) {
+            affordable.add(new int[]{3, 1}); // sentiero battuto
+        }
+        if (affordable.isEmpty()) return;
+        int[] choice = affordable.get(this.random.nextInt(affordable.size()));
         boolean placed = false;
-        switch (kind) {
-            case 0 -> { // lampione: palo + lanterna
-                placed = placeIfAir(level, base, Blocks.OAK_FENCE.defaultBlockState())
-                        & placeIfAir(level, base.above(), Blocks.LANTERN.defaultBlockState());
-            }
-            case 1 -> placed = placeIfAir(level, base, Blocks.OAK_STAIRS.defaultBlockState()); // panchina
-            case 2 -> placed = placeIfAir(level, base, Blocks.COBBLESTONE_WALL.defaultBlockState());
-            default -> { // sentiero: trasforma erba in terra battuta, senza distruggere costruzioni
+        Item costItem = Items.OAK_PLANKS;
+        switch (choice[0]) {
+            case 0 -> placed = placeIfAir(level, base, Blocks.OAK_FENCE.defaultBlockState())
+                    && placeIfAir(level, base.above(), Blocks.LANTERN.defaultBlockState());
+            case 1 -> placed = placeIfAir(level, base, Blocks.OAK_STAIRS.defaultBlockState());
+            case 2 -> { costItem = Items.COBBLESTONE;
+                    placed = placeIfAir(level, base, Blocks.COBBLESTONE_WALL.defaultBlockState()); }
+            default -> {
+                costItem = countItem(Items.COBBLESTONE) >= 1 ? Items.COBBLESTONE : Items.OAK_PLANKS;
                 BlockPos ground = base.below();
-                if (level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
-                    level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
-                    placed = true;
+                if (chunkLoaded(level, ground) && level.getBlockEntity(ground) == null
+                        && level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
+                    placed = level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
                 }
             }
         }
-        if (placed) {
+        if (placed && consumeItem(costItem, choice[1])) {
             buildsDone++;
-            if (!consumeItem(Items.OAK_PLANKS, 2)) consumeItem(Items.COBBLESTONE, 2);
             foodLevel = Math.max(0, foodLevel - 1); // lavorare consuma fame, come un player
         }
     }
 
+    /** Pianta solo semi/fiori/arboscelli veri che ha in inventario (consumati). */
     private void plantSomething(ServerLevel level) {
-        BlockPos base = findFreeSpotNearHome(level, 20);
-        if (base == null) return;
+        if (!canModifyWorld(level)) return;
+        Item[] items = {Items.POPPY, Items.DANDELION, Items.OAK_SAPLING,
+                Items.BIRCH_SAPLING, Items.SWEET_BERRIES};
         BlockState[] plants = {
                 Blocks.POPPY.defaultBlockState(), Blocks.DANDELION.defaultBlockState(),
                 Blocks.OAK_SAPLING.defaultBlockState(), Blocks.BIRCH_SAPLING.defaultBlockState(),
                 Blocks.SWEET_BERRY_BUSH.defaultBlockState()};
-        if (placeIfAir(level, base, plants[this.random.nextInt(plants.length)])) buildsDone++;
+        List<Integer> owned = new ArrayList<>();
+        for (int i = 0; i < items.length; i++) if (countItem(items[i]) > 0) owned.add(i);
+        if (owned.isEmpty()) return; // senza semi veri non pianta nulla
+        BlockPos base = findFreeSpotNearHome(level, 20);
+        if (base == null) return;
+        int pick = owned.get(this.random.nextInt(owned.size()));
+        if (placeIfAir(level, base, plants[pick]) && consumeItem(items[pick], 1)) buildsDone++;
     }
 
     private BlockPos findFreeSpotNearHome(ServerLevel level, int radius) {
         for (int i = 0; i < 12; i++) {
             int x = home.getX() + this.random.nextInt(radius * 2 + 1) - radius;
             int z = home.getZ() + this.random.nextInt(radius * 2 + 1) - radius;
+            if (!chunkLoaded(level, x, z)) continue; // mai generare terreno nuovo
             int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
             BlockPos pos = new BlockPos(x, y, z);
             BlockState ground = level.getBlockState(pos.below());
-            if (level.getBlockState(pos).isAir()
+            if (level.getBlockState(pos).isAir() && level.getBlockEntity(pos.below()) == null
                     && (ground.is(Blocks.GRASS_BLOCK) || ground.is(Blocks.DIRT) || ground.is(Blocks.PODZOL))) {
                 return pos;
             }
@@ -452,29 +592,68 @@ public class NpcEntity extends PathfinderMob {
     }
 
     private boolean placeIfAir(ServerLevel level, BlockPos pos, BlockState state) {
-        if (!level.getBlockState(pos).isAir()) return false;
+        if (!chunkLoaded(level, pos) || !canModifyWorld(level)) return false;
+        if (!level.getBlockState(pos).isAir() || level.getBlockEntity(pos) != null) return false;
         return level.setBlock(pos, state, 3);
     }
 
-    private void maybePlace(ServerLevel level, BlockPos near, BlockState state, long now, boolean once) {
+    /**
+     * Falo' serale vicino a casa: consuma un falo' vero, oppure la sua ricetta
+     * (3 tronchi + carbone/carbonella + 3 bastoni). Senza materiali: niente fuoco.
+     */
+    private void maybePlaceCampfire(ServerLevel level, BlockPos near) {
         BlockPos pos = near.offset(1, 0, 0);
-        if (level.getBlockState(pos).isAir()
-                && level.getBlockState(pos.below()).isSolidRender(level, pos.below())) {
-            level.setBlock(pos, state, 3);
+        if (!chunkLoaded(level, pos) || !canModifyWorld(level)) return;
+        if (!level.getBlockState(pos).isAir() || level.getBlockEntity(pos) != null
+                || !level.getBlockState(pos.below()).isSolidRender(level, pos.below())) return;
+        boolean paid;
+        if (countItem(Items.CAMPFIRE) > 0) {
+            paid = consumeItem(Items.CAMPFIRE, 1);
+        } else if (countLogs() >= 3 && countItem(Items.STICK) >= 3
+                && (countItem(Items.COAL) > 0 || countItem(Items.CHARCOAL) > 0)) {
+            paid = consumeAnyLog(3) && consumeItem(Items.STICK, 3)
+                    && (consumeItem(Items.COAL, 1) || consumeItem(Items.CHARCOAL, 1));
+        } else {
+            return;
         }
+        if (paid) level.setBlock(pos, Blocks.CAMPFIRE.defaultBlockState(), 3);
     }
 
-
-    /** Piccola casa 5x5: pareti legno, tetto, porta aperta, torcia. Solo su terreno libero. */
+    /**
+     * Piccola casa 5x5: pareti legno, tetto, porta aperta, torcia se la ha.
+     * Solo su terreno piatto libero: pavimento solo sopra erba/terra/podzol
+     * senza block entity, volume senza blocchi ne' entita', chunk caricati.
+     * Costo reale HOUSE_PLANK_COST assi (vedi costante), consumate davvero.
+     */
     private void buildHouse(ServerLevel level) {
-        // Una casetta richiede materiali raccolti veri (~32 assi): niente magia.
-        if (countItem(Items.OAK_PLANKS) < 32) return;
+        if (!canModifyWorld(level) || countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST) return;
         BlockPos spot = findFreeSpotNearHome(level, 20);
         if (spot == null) return;
         int x0 = spot.getX() - 2, z0 = spot.getZ() - 2, y = spot.getY();
-        // controllo area libera
-        for (int dx = 0; dx < 5; dx++) for (int dz = 0; dz < 5; dz++) for (int dy = 0; dy < 4; dy++) {
-            if (!level.getBlockState(new BlockPos(x0 + dx, y + dy, z0 + dz)).isAir()) return;
+        for (int dx = 0; dx < 5; dx++) for (int dz = 0; dz < 5; dz++) {
+            BlockPos floor = new BlockPos(x0 + dx, y - 1, z0 + dz);
+            if (!chunkLoaded(level, floor) || level.getBlockEntity(floor) != null) return;
+            BlockState ground = level.getBlockState(floor);
+            if (!ground.is(Blocks.GRASS_BLOCK) && !ground.is(Blocks.DIRT)
+                    && !ground.is(Blocks.PODZOL)) return; // niente pavimento su roccia/acqua/costruzioni
+            for (int dy = 0; dy < 4; dy++) {
+                BlockPos pos = new BlockPos(x0 + dx, y + dy, z0 + dz);
+                if (!chunkLoaded(level, pos) || level.getBlockEntity(pos) != null
+                        || !level.getBlockState(pos).isAir()) return;
+            }
+        }
+        // Nessuna entita' dentro il volume (player, NPC, animali, drop): rimanda.
+        if (!level.getEntities((Entity) null,
+                new AABB(x0, y, z0, x0 + 5, y + 4, z0 + 5)).isEmpty()) return;
+        boolean glass = countItem(Items.GLASS_PANE) >= 4;
+        boolean hay = countItem(Items.HAY_BLOCK) >= 1;
+        boolean torch = countItem(Items.TORCH) >= 1
+                || (countItem(Items.COAL) >= 1 && countItem(Items.STICK) >= 1);
+        if (!consumeItem(Items.OAK_PLANKS, HOUSE_PLANK_COST)) return;
+        if (glass) consumeItem(Items.GLASS_PANE, 4);
+        if (hay) consumeItem(Items.HAY_BLOCK, 1);
+        if (torch && !consumeItem(Items.TORCH, 1)) {
+            consumeItem(Items.COAL, 1); consumeItem(Items.STICK, 1);
         }
         for (int dx = 0; dx < 5; dx++) for (int dz = 0; dz < 5; dz++) {
             boolean wall = dx == 0 || dx == 4 || dz == 0 || dz == 4;
@@ -482,19 +661,18 @@ public class NpcEntity extends PathfinderMob {
             if (wall) {
                 for (int dy = 0; dy < 3; dy++) {
                     if (dz == 4 && dx == 2 && dy < 2) continue; // porta
-                    if (dy == 1 && ((dx == 2 && dz == 0) || (dz == 2 && (dx == 0 || dx == 4)))) {
-                        level.setBlock(new BlockPos(x0 + dx, y + dy, z0 + dz), Blocks.GLASS_PANE.defaultBlockState(), 3);
-                    } else {
-                        level.setBlock(new BlockPos(x0 + dx, y + dy, z0 + dz), Blocks.OAK_PLANKS.defaultBlockState(), 3);
-                    }
+                    boolean window = dy == 1 && ((dx == 2 && dz == 0) || (dz == 2 && (dx == 0 || dx == 4)));
+                    if (window && !glass) continue; // finestra aperta senza vetro vero
+                    level.setBlock(new BlockPos(x0 + dx, y + dy, z0 + dz),
+                            window ? Blocks.GLASS_PANE.defaultBlockState()
+                                   : Blocks.OAK_PLANKS.defaultBlockState(), 3);
                 }
             }
             level.setBlock(new BlockPos(x0 + dx, y + 3, z0 + dz), Blocks.OAK_SLAB.defaultBlockState(), 3);
         }
-        level.setBlock(new BlockPos(x0 + 3, y, z0 + 3), Blocks.HAY_BLOCK.defaultBlockState(), 3); // giaciglio
-        level.setBlock(new BlockPos(x0 + 2, y, z0 + 2), Blocks.TORCH.defaultBlockState(), 3);
+        if (hay) level.setBlock(new BlockPos(x0 + 3, y, z0 + 3), Blocks.HAY_BLOCK.defaultBlockState(), 3);
+        if (torch) level.setBlock(new BlockPos(x0 + 2, y, z0 + 2), Blocks.TORCH.defaultBlockState(), 3);
         level.setBlock(new BlockPos(x0 + 1, y, z0 + 1), Blocks.CRAFTING_TABLE.defaultBlockState(), 3);
-        consumeItem(Items.OAK_PLANKS, 32);
         housesBuilt++;
         buildsDone++;
         foodLevel = Math.max(0, foodLevel - 2);
@@ -521,6 +699,9 @@ public class NpcEntity extends PathfinderMob {
         if (population <= 3) return; // il campo non resta vuoto
         migrating = true;
         migrateStartTick = now;
+        double dx = this.getX() - home.getX(), dz = this.getZ() - home.getZ();
+        migrateAngle = dx * dx + dz * dz > 16
+                ? Math.atan2(dz, dx) : this.random.nextDouble() * Math.PI * 2;
         Player player = level.getNearestPlayer(this, 16.0);
         if (player != null) {
             player.sendSystemMessage(Component.literal(
@@ -529,23 +710,39 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
+    /**
+     * Cammina via a piccoli passi (14 blocchi) solo dentro chunk gia' caricati:
+     * mai getHeight/pathfinding verso terreno da generare. Al confine del mondo
+     * caricato si ferma; sparisce (discard) solo se nessun player lo sta guardando.
+     * Timeout persistito in NBT (migrateStartTick): sopravvive al reload.
+     */
     private void tickMigration(ServerLevel level, long now) {
         if (migrateStartTick < 0) migrateStartTick = now;
+        if (Double.isNaN(migrateAngle)) migrateAngle = this.random.nextDouble() * Math.PI * 2;
         double distSqr = this.blockPosition().distSqr(home);
-        if (distSqr > 96 * 96 || now - migrateStartTick > 12000) {
-            this.discard(); // lontano abbastanza: il viaggio continua fuori scena
+        Player watcher = level.getNearestPlayer(this, 64.0);
+        boolean watched = watcher != null
+                && (this.distanceToSqr(watcher) < 24 * 24 || this.hasLineOfSight(watcher));
+        if ((distSqr > 96 * 96 || now - migrateStartTick > 12000) && !watched) {
+            this.discard(); // lontano e non a vista: il viaggio continua fuori scena
             return;
         }
-        if (this.getNavigation().isDone()) {
-            double angle = Math.atan2(this.getZ() - home.getZ(), this.getX() - home.getX());
-            if (distSqr < 16) angle = this.random.nextDouble() * Math.PI * 2;
-            int x = home.getX() + (int) Math.round(Math.cos(angle) * 128);
-            int z = home.getZ() + (int) Math.round(Math.sin(angle) * 128);
-            int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
-            this.getNavigation().moveTo(x + 0.5, y, z + 0.5, 0.9);
+        if (!this.getNavigation().isDone()) return;
+        if (distSqr > 256) { // mantieni la rotta in allontanamento da casa
+            migrateAngle = Math.atan2(this.getZ() - home.getZ(), this.getX() - home.getX());
         }
+        int stepX = (int) Math.floor(this.getX() + Math.cos(migrateAngle) * 14);
+        int stepZ = (int) Math.floor(this.getZ() + Math.sin(migrateAngle) * 14);
+        int midX = (int) Math.floor(this.getX() + Math.cos(migrateAngle) * 7);
+        int midZ = (int) Math.floor(this.getZ() + Math.sin(migrateAngle) * 7);
+        if (!chunkLoaded(level, stepX, stepZ) || !chunkLoaded(level, midX, midZ)) {
+            this.getNavigation().stop(); // confine terreno generato: fermo, non genera chunk
+            if (!watched) this.discard();
+            return;
+        }
+        int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, stepX, stepZ);
+        this.getNavigation().moveTo(stepX + 0.5, y, stepZ + 0.5, 0.9);
     }
-
 
     // ================= Azioni player-like =================
 
@@ -565,14 +762,20 @@ public class NpcEntity extends PathfinderMob {
         return false;
     }
 
-    /** Raccoglie drop a terra vicini nel proprio inventario (come un player). */
+    /**
+     * Raccoglie drop a terra vicini nel proprio inventario (come un player),
+     * rispettando pickup delay e proprietario (Owner in NBT) e senza mai
+     * prendere smeraldi: quelli sono valuta del player/portafoglio, non loot.
+     */
     private void collectNearbyDrops(ServerLevel level) {
         for (ItemEntity drop : level.getEntitiesOfClass(ItemEntity.class,
-                this.getBoundingBox().inflate(2.5))) {
+                this.getBoundingBox().inflate(3.5))) {
             ItemStack stack = drop.getItem();
-            if (stack.isEmpty()) continue;
-            // Inserimento parziale: il resto resta a terra (prima la parte
-            // inserita si duplicava a ogni think finche' l'inventario era pieno).
+            if (stack.isEmpty() || stack.is(Items.EMERALD)) continue;
+            CompoundTag tag = drop.saveWithoutId(new CompoundTag());
+            if (tag.getShort("PickupDelay") > 0) continue; // appena caduto: non ancora raccoglibile
+            if (tag.hasUUID("Owner") && !this.getUUID().equals(tag.getUUID("Owner"))) continue;
+            // Inserimento parziale: il resto resta a terra.
             ItemStack leftover = inventory.addItem(stack.copy());
             if (leftover.isEmpty()) {
                 drop.discard();
@@ -583,33 +786,35 @@ public class NpcEntity extends PathfinderMob {
     }
 
     /**
-     * Difesa: se un mob ostile e' vicino, combatte se equipaggiato e in salute,
-     * altrimenti fugge verso casa/luce. Ritorna true se l'azione occupa il tick.
+     * Difesa: combatte solo da adulto equipaggiato e in salute; minori,
+     * disarmati e chiunque davanti a un creeper fuggono (mai melee col creeper).
+     * Ritorna true se l'azione occupa il tick.
      */
     private boolean tickCombat(ServerLevel level, long now) {
         if (now < nextCombatScanTick) return false;
         nextCombatScanTick = now + 10;
         Monster hostile = null;
-        double best = 16 * 16;
+        Creeper creeper = null;
+        double best = 16 * 16, bestCreeper = 10 * 10;
         for (Monster m : level.getEntitiesOfClass(Monster.class, this.getBoundingBox().inflate(16))) {
             double d = this.distanceToSqr(m);
             if (d < best) { best = d; hostile = m; }
+            if (m instanceof Creeper c && d < bestCreeper) { bestCreeper = d; creeper = c; }
         }
         if (hostile == null) return false;
+        if (creeper != null) { fleeFrom(level, creeper); return true; }
         ItemStack weapon = this.getMainHandItem();
         boolean armed = weapon.is(Items.WOODEN_SWORD) || weapon.is(Items.STONE_SWORD)
                 || weapon.is(Items.IRON_SWORD) || weapon.is(Items.DIAMOND_SWORD)
                 || weapon.is(Items.WOODEN_AXE) || weapon.is(Items.STONE_AXE)
                 || weapon.is(Items.IRON_AXE) || weapon.is(Items.DIAMOND_AXE);
-        boolean brave = family.stage().canFight && armed && this.getHealth() > 8 && foodLevel > 4;
+        boolean brave = family.stage().canFight && !family.stage().isMinor()
+                && armed && this.getHealth() > 8 && foodLevel > 4;
         if (!brave) {
-            // Fugge da chi lo accudisce (minori) o a casa/luce: niente eroe senza equipaggiamento.
+            // Minori da chi li accudisce, gli altri a casa/luce.
             NpcEntity caregiver = family.stage().isMinor() ? nearestCaregiver(level) : null;
-            if (caregiver != null) {
-                this.getNavigation().moveTo(caregiver, 1.1);
-            } else {
-                this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 1.1);
-            }
+            if (caregiver != null) this.getNavigation().moveTo(caregiver, 1.1);
+            else moveHome(level, 1.1);
             return true;
         }
         if (best > 2.2 * 2.2) {
@@ -622,67 +827,157 @@ public class NpcEntity extends PathfinderMob {
         return true;
     }
 
-    /** Cerca un blocco da minare vicino a casa (campione limitato, niente scansioni enormi). */
+    /** Fuga in direzione opposta alla minaccia, senza leggere chunk non caricati. */
+    private void fleeFrom(ServerLevel level, Monster threat) {
+        double dx = this.getX() - threat.getX(), dz = this.getZ() - threat.getZ();
+        double len = Math.max(0.1, Math.sqrt(dx * dx + dz * dz));
+        int x = (int) Math.floor(this.getX() + dx / len * 12);
+        int z = (int) Math.floor(this.getZ() + dz / len * 12);
+        int y = chunkLoaded(level, x, z)
+                ? level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z)
+                : this.blockPosition().getY();
+        this.getNavigation().moveTo(x + 0.5, y, z + 0.5, 1.2);
+    }
+
+    /** Blocco minabile adesso? Tipo giusto, niente block entity, hardness >= 0,
+     *  mobGriefing attivo, chunk caricato, lontano (in orizzontale) dalle costruzioni. */
+    private boolean isValidMineTarget(ServerLevel level, BlockPos pos, String kind) {
+        if (pos == null || kind == null || !chunkLoaded(level, pos) || !canModifyWorld(level)) {
+            return false;
+        }
+        double dx = pos.getX() - home.getX(), dz = pos.getZ() - home.getZ();
+        if (dx * dx + dz * dz <= 36) return false; // anti-griefing: mai vicino al centro campo
+        BlockState state = level.getBlockState(pos);
+        boolean match = kind.equals("log")
+                ? state.is(BlockTags.LOGS)
+                : (state.is(Blocks.STONE) || state.is(Blocks.COAL_ORE) || state.is(Blocks.IRON_ORE));
+        return match && level.getBlockEntity(pos) == null
+                && state.getDestroySpeed(level, pos) >= 0;
+    }
+
+    /** Ha un piccone (mano o inventario) adatto a questo blocco, tier incluso? */
+    private boolean hasPickaxeFor(BlockState state) {
+        Item[] picks = {Items.DIAMOND_PICKAXE, Items.IRON_PICKAXE,
+                Items.STONE_PICKAXE, Items.WOODEN_PICKAXE};
+        for (Item pick : picks) {
+            boolean owned = this.getMainHandItem().is(pick) || countItem(pick) > 0;
+            if (owned && (!state.requiresCorrectToolForDrops()
+                    || new ItemStack(pick).isCorrectToolForDrops(state))) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Cerca un blocco da minare vicino a casa (campione limitato, solo chunk
+     * caricati). Tronco: il piu' basso della colonna (base dell'albero, a
+     * distanza orizzontale raggiungibile). Pietra/minerali esposti: scansione
+     * fino a dy -8 sotto la superficie, solo con piccone adatto in dotazione.
+     */
     private boolean startMining(ServerLevel level, String kind) {
+        if (!canModifyWorld(level)) return false;
         for (int i = 0; i < 40; i++) {
             int x = home.getX() + this.random.nextInt(33) - 16;
             int z = home.getZ() + this.random.nextInt(33) - 16;
+            if (!chunkLoaded(level, x, z)) continue; // mai generare terreno nuovo
+            double ndx = x - this.getX(), ndz = z - this.getZ();
+            if (ndx * ndx + ndz * ndz > 32 * 32) continue; // distanza orizzontale sensata
             int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
-            for (int dy = 0; dy >= -3; dy--) {
+            int depth = kind.equals("log") ? -10 : -8;
+            BlockPos candidate = null;
+            for (int dy = 0; dy >= depth; dy--) {
                 BlockPos pos = new BlockPos(x, y + dy, z);
-                BlockState state = level.getBlockState(pos);
-                boolean match = kind.equals("log")
-                        ? state.is(BlockTags.LOGS)
-                        : (state.is(Blocks.STONE) || state.is(Blocks.COAL_ORE) || state.is(Blocks.IRON_ORE));
-                // Anti-griefing: mai blocchi piazzati vicino al centro campo/costruzioni.
-                if (match && pos.distSqr(home) > 36) {
-                    mineTarget = pos.immutable();
-                    mineProgress = 0;
-                    equipToolFor(kind);
-                    return true;
+                if (!isValidMineTarget(level, pos, kind)) continue;
+                if (kind.equals("log")) {
+                    candidate = pos; // continua a scendere: vince il tronco piu' basso
+                } else {
+                    // Solo pietra esposta (aria sopra) e con piccone del tier giusto.
+                    if (!level.getBlockState(pos.above()).isAir()) continue;
+                    if (!hasPickaxeFor(level.getBlockState(pos))) continue;
+                    candidate = pos;
+                    break;
                 }
+            }
+            if (candidate != null) {
+                mineTarget = candidate.immutable();
+                mineKind = kind;
+                mineStartTick = level.getGameTime();
+                mineProgress = 0;
+                equipToolFor(kind);
+                return true;
             }
         }
         return false;
     }
 
-    /** Mining vero: cammina al blocco, lo colpisce col tempo di rottura, raccoglie i drop. */
+    /**
+     * Mining vero: cammina al blocco, lo colpisce col tempo di rottura, raccoglie
+     * i drop. Rivalida tutto a ogni pensiero (tipo, block entity, hardness,
+     * mobGriefing, chunk, attrezzo) e abbandona dopo 30s di timeout.
+     */
     private void tickMining(ServerLevel level, long now) {
+        if (mineTarget == null) return;
+        if (now - mineStartTick > 600) { clearMineTarget(); return; } // timeout target
+        if (!isValidMineTarget(level, mineTarget, mineKind)) { clearMineTarget(); return; }
         BlockState state = level.getBlockState(mineTarget);
-        if (state.isAir()) { mineTarget = null; return; }
-        double distSqr = this.blockPosition().distSqr(mineTarget);
-        if (distSqr > 9) {
+        if (mineKind.equals("stone")) {
+            // Pietra/minerali solo col piccone giusto in mano, altrimenti niente.
+            equipToolFor("stone");
+            ItemStack hand = this.getMainHandItem();
+            boolean pickInHand = hand.is(Items.WOODEN_PICKAXE) || hand.is(Items.STONE_PICKAXE)
+                    || hand.is(Items.IRON_PICKAXE) || hand.is(Items.DIAMOND_PICKAXE);
+            if (!pickInHand || (state.requiresCorrectToolForDrops()
+                    && !hand.isCorrectToolForDrops(state))) { clearMineTarget(); return; }
+        }
+        double dx = mineTarget.getX() + 0.5 - this.getX();
+        double dz = mineTarget.getZ() + 0.5 - this.getZ();
+        double horizSqr = dx * dx + dz * dz;
+        if (horizSqr > 3.5 * 3.5 || Math.abs(mineTarget.getY() - this.blockPosition().getY()) > 3) {
             this.getNavigation().moveTo(mineTarget.getX() + 0.5, mineTarget.getY(),
                     mineTarget.getZ() + 0.5, 0.9);
-            if (this.getNavigation().isDone() && distSqr > 25) mineTarget = null; // irraggiungibile
-            return;
+            return; // irraggiungibile: ci pensa il timeout sopra
         }
         this.getNavigation().stop();
         this.swing(InteractionHand.MAIN_HAND);
         float hardness = Math.max(0.2f, state.getDestroySpeed(level, mineTarget));
-        int neededTicks = (int) Math.ceil(hardness * 30); // attrezzo giusto = piu' veloce in pratica
+        int neededTicks = (int) Math.ceil(hardness * 30);
         mineProgress += 10; // pensiero ogni ~10 tick vicino al player
         if (mineProgress >= neededTicks) {
-            level.destroyBlock(mineTarget, true, this); // drop veri a terra
-            damageToolInHand();
-            foodLevel = Math.max(0, foodLevel - 1);
-            mineTarget = null;
-            mineProgress = 0;
-            collectNearbyDrops(level);
+            BlockPos target = mineTarget;
+            String kind = mineKind;
+            clearMineTarget();
+            if (isValidMineTarget(level, target, kind)) {
+                level.destroyBlock(target, true, this); // drop veri a terra
+                damageToolInHand();
+                foodLevel = Math.max(0, foodLevel - 1);
+                pendingCollectUntilTick = now + 40; // aspetta il pickup delay, poi raccoglie
+            }
         }
     }
 
-    private void equipToolFor(String kind) {
-        Item[] axes = {Items.DIAMOND_AXE, Items.IRON_AXE, Items.STONE_AXE, Items.WOODEN_AXE};
-        Item[] picks = {Items.DIAMOND_PICKAXE, Items.IRON_PICKAXE, Items.STONE_PICKAXE, Items.WOODEN_PICKAXE};
-        for (Item tool : kind.equals("log") ? axes : picks) {
-            if (countItem(tool) > 0 && consumeItem(tool, 1)) {
-                ItemStack old = this.getMainHandItem();
-                if (!old.isEmpty()) addToInventory(old);
-                this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(tool));
-                return;
-            }
+    private void clearMineTarget() {
+        mineTarget = null;
+        mineKind = null;
+        mineProgress = 0;
+    }
+
+    /**
+     * Equipaggia l'attrezzo migliore disponibile spostando lo stack vero
+     * dall'inventario (danno incluso); il precedente torna in inventario o a
+     * terra se pieno. Se in mano c'e' gia' un attrezzo pari/migliore, lo tiene.
+     */
+    private boolean equipToolFor(String kind) {
+        Item[] tools = kind.equals("log")
+                ? new Item[]{Items.DIAMOND_AXE, Items.IRON_AXE, Items.STONE_AXE, Items.WOODEN_AXE}
+                : new Item[]{Items.DIAMOND_PICKAXE, Items.IRON_PICKAXE,
+                        Items.STONE_PICKAXE, Items.WOODEN_PICKAXE};
+        int handTier = Integer.MAX_VALUE;
+        for (int i = 0; i < tools.length; i++) {
+            if (this.getMainHandItem().is(tools[i])) handTier = i;
         }
+        for (int i = 0; i < tools.length && i < handTier; i++) {
+            if (equipFromInventory(EquipmentSlot.MAINHAND, tools[i])) return true;
+        }
+        return handTier != Integer.MAX_VALUE;
     }
 
     private void damageToolInHand() {
@@ -704,17 +999,22 @@ public class NpcEntity extends PathfinderMob {
     private void maybeCraftAndEquip(ServerLevel level, long now) {
         if (now < nextCraftTick) return;
         nextCraftTick = now + 200 + this.random.nextInt(200);
-        // Assi e bastoni
-        if (countItem(Items.OAK_PLANKS) < 16 && consumeAnyLog(1)) {
-            addToInventory(new ItemStack(Items.OAK_PLANKS, 4));
+        // Assi e bastoni (il costruttore accumula fino al costo di una casa).
+        // Spazio verificato prima di consumare: a inventario pieno non perde nulla.
+        int plankStockGoal = "costruttore".equals(job) && housesBuilt < 6 ? 96 : 16;
+        if (countItem(Items.OAK_PLANKS) < plankStockGoal
+                && hasInventorySpaceFor(Items.OAK_PLANKS, 4) && consumeAnyLog(1)) {
+            addOrDrop(new ItemStack(Items.OAK_PLANKS, 4));
         }
-        if (countItem(Items.STICK) < 4 && consumeItem(Items.OAK_PLANKS, 2)) {
-            addToInventory(new ItemStack(Items.STICK, 4));
+        if (countItem(Items.STICK) < 4 && hasInventorySpaceFor(Items.STICK, 4)
+                && consumeItem(Items.OAK_PLANKS, 2)) {
+            addOrDrop(new ItemStack(Items.STICK, 4));
         }
         // Fusione: ferro grezzo + carbone -> lingotto (fornace/falo' del campo, semplificato)
         if (countItem(Items.RAW_IRON) > 0 && countItem(Items.COAL) > 0
+                && hasInventorySpaceFor(Items.IRON_INGOT, 1)
                 && consumeItem(Items.RAW_IRON, 1) && consumeItem(Items.COAL, 1)) {
-            addToInventory(new ItemStack(Items.IRON_INGOT, 1));
+            addOrDrop(new ItemStack(Items.IRON_INGOT, 1));
         }
         // Attrezzi/armi: ferro > pietra > legno, solo se manca o e' rotto
         craftToolIfMissing(Items.IRON_PICKAXE, Items.IRON_INGOT, 3);
@@ -734,38 +1034,38 @@ public class NpcEntity extends PathfinderMob {
         equipArmor(EquipmentSlot.FEET, Items.IRON_BOOTS, Items.LEATHER_BOOTS, Items.IRON_INGOT, 4, Items.LEATHER, 4);
         // Arco se ha filo (da ragni/drop): tappa base, uso in combattimento v2
         if (countItem(Items.BOW) == 0 && countItem(Items.STRING) >= 3 && countItem(Items.STICK) >= 3
+                && hasInventorySpaceFor(Items.BOW, 1)
                 && consumeItem(Items.STRING, 3) && consumeItem(Items.STICK, 3)) {
-            addToInventory(new ItemStack(Items.BOW, 1));
+            addOrDrop(new ItemStack(Items.BOW, 1));
         }
     }
 
     private void craftToolIfMissing(Item tool, Item material, int materialCount) {
         if (countItem(tool) > 0 || this.getMainHandItem().is(tool)) return;
-        if (countItem(Items.STICK) < 2) return;
+        if (countItem(Items.STICK) < 2 || !hasInventorySpaceFor(tool, 1)) return;
         if (consumeItem(material, materialCount) && consumeItem(Items.STICK, 2)) {
-            addToInventory(new ItemStack(tool, 1));
+            addOrDrop(new ItemStack(tool, 1));
         }
     }
 
+    /**
+     * Armatura ferro/cuoio: sposta stack veri dall'inventario (danno incluso)
+     * o la crafta dai materiali; il pezzo precedente torna in inventario o a
+     * terra se pieno. Mai sovrascritture con perdita.
+     */
     private void equipArmor(EquipmentSlot slot, Item ironPiece, Item leatherPiece,
                             Item ironMat, int ironCost, Item leatherMat, int leatherCost) {
         ItemStack current = this.getItemBySlot(slot);
         if (current.is(ironPiece)) return;
-        if (countItem(ironPiece) > 0 && consumeItem(ironPiece, 1)) {
-            if (!current.isEmpty()) addToInventory(current);
-            this.setItemSlot(slot, new ItemStack(ironPiece));
-            return;
-        }
+        if (equipFromInventory(slot, ironPiece)) return;
         if (consumeItem(ironMat, ironCost)) {
-            if (!current.isEmpty()) addToInventory(current);
-            this.setItemSlot(slot, new ItemStack(ironPiece));
+            setEquipmentPreserving(slot, new ItemStack(ironPiece));
             return;
         }
         if (current.is(leatherPiece)) return;
-        if (countItem(leatherPiece) > 0 && consumeItem(leatherPiece, 1)) {
-            this.setItemSlot(slot, new ItemStack(leatherPiece));
-        } else if (consumeItem(leatherMat, leatherCost)) {
-            this.setItemSlot(slot, new ItemStack(leatherPiece));
+        if (equipFromInventory(slot, leatherPiece)) return;
+        if (consumeItem(leatherMat, leatherCost)) {
+            setEquipmentPreserving(slot, new ItemStack(leatherPiece));
         }
     }
 
@@ -1116,15 +1416,19 @@ public class NpcEntity extends PathfinderMob {
         return total;
     }
 
-    /** Proxy v2 dei posti letto: letti veri + giacigli di fieno vicino a casa (vedi §5). */
+    /** Proxy v2 dei posti letto: letti veri + giacigli di fieno entro 12 blocchi
+     *  da casa, solo in chunk caricati (mai generare terreno per contare). */
     private int countFreeSleepingSpots(ServerLevel level, int population) {
         if (home == null) return 0;
         int spots = 0;
-        for (int x = home.getX() - 24; x <= home.getX() + 24; x++) {
-            for (int z = home.getZ() - 24; z <= home.getZ() + 24; z++) {
+        for (int x = home.getX() - 12; x <= home.getX() + 12; x++) {
+            for (int z = home.getZ() - 12; z <= home.getZ() + 12; z++) {
+                if (!chunkLoaded(level, x, z)) continue;
                 for (int y = home.getY() - 2; y <= home.getY() + 4; y++) {
                     BlockState state = level.getBlockState(new BlockPos(x, y, z));
-                    if (state.is(BlockTags.BEDS) || state.is(Blocks.HAY_BLOCK)) spots++;
+                    if (state.is(Blocks.HAY_BLOCK)) spots++;
+                    else if (state.is(BlockTags.BEDS)
+                            && state.getValue(BedBlock.PART) == BedPart.HEAD) spots++;
                 }
             }
         }
@@ -1200,7 +1504,7 @@ public class NpcEntity extends PathfinderMob {
         } else if (!far) {
             wanderNear(home, 10, 0.7);
         } else if (this.blockPosition().distSqr(home) > 64) {
-            this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 0.8);
+            moveHome(level, 0.8);
         }
     }
 
@@ -1216,7 +1520,7 @@ public class NpcEntity extends PathfinderMob {
                 wanderNear(home, 14, 0.7);
             }
         } else if (this.blockPosition().distSqr(home) > 64) {
-            this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 0.8);
+            moveHome(level, 0.8);
         }
         if (now >= nextBuildTick) {
             nextBuildTick = now + 800 + this.random.nextInt(800);
@@ -1391,7 +1695,7 @@ public class NpcEntity extends PathfinderMob {
         if (family.stage() == LifeStage.BABY) return;
         if (now - lastGreetTick < 6000) return; // saluta al massimo ogni 5 minuti
         Player player = level.getNearestPlayer(this, 6.0);
-        if (player == null) return;
+        if (player == null || !this.hasLineOfSight(player)) return; // niente saluti attraverso i muri
         lastGreetTick = now;
         long dayTime = level.getDayTime() % 24000L;
         String hello = dayTime < 6000 ? "Buongiorno" : dayTime < 12000 ? "Ciao" : "Buonasera";
@@ -1400,7 +1704,7 @@ public class NpcEntity extends PathfinderMob {
                 : switch (job) {
             case "costruttore" -> "sto sistemando il nostro accampamento, un pezzo alla volta.";
             case "raccoglitore" -> "sto piantando e raccogliendo in giro, il mondo si riempie.";
-            case "mercante" -> "se hai uno smeraldo, cliccami col destro: ho roba buona.";
+            case "mercante" -> "se hai smeraldi, cliccami col destro: ho roba buona.";
             default -> "sono appena tornato da un giro, c'è tanto da vedere là fuori.";
         };
         player.sendSystemMessage(Component.literal(
@@ -1419,7 +1723,7 @@ public class NpcEntity extends PathfinderMob {
             minorInteract(player, held, name);
             return InteractionResult.CONSUME;
         }
-        ensureEconomyIdentity();
+        ensureIdentity(); // mestiere mai null per prezzi/dialoghi
         ServerLevel serverLevel = (ServerLevel) this.level();
         CampRegistry registry = CampRegistry.get(serverLevel);
         BusinessData business = registry.businessByOwner(this.getUUID());
@@ -1432,34 +1736,54 @@ public class NpcEntity extends PathfinderMob {
             registry.businessChanged();
             return InteractionResult.CONSUME;
         }
+        // Scambio v1 allineato al catalogo prezzi: pacco e prezzo del settore
+        // del mestiere (assi 16=2, pane 4=2, ferro 2=2, bussola 1=3 smeraldi).
+        Item goodsItem = switch (job) {
+            case "costruttore" -> Items.OAK_PLANKS;
+            case "raccoglitore" -> Items.BREAD;
+            case "mercante" -> Items.IRON_INGOT;
+            default -> Items.COMPASS;
+        };
+        PriceCatalog.Offer offer = PriceCatalog.offerFor(PriceCatalog.sectorForJob(job), goodsItem);
+        int bundle = offer != null ? offer.bundleSize : 1;
+        int price = offer != null
+                ? Math.max(1, (int) Math.ceil(offer.baseUnitPrice * bundle)) : 1;
         if (held.is(Items.EMERALD)) {
-            ItemStack goods = switch (job) {
-                case "costruttore" -> new ItemStack(Items.OAK_PLANKS, 16);
-                case "raccoglitore" -> new ItemStack(Items.BREAD, 4);
-                case "mercante" -> new ItemStack(Items.IRON_INGOT, 2);
-                default -> new ItemStack(Items.COMPASS, 1);
-            };
-            // Niente fabbrica infinita: la merce esce dall'inventario vero
-            // dell'NPC; senza scorta lo smeraldo resta al player.
-            if (countItem(goods.getItem()) < goods.getCount()) {
+            long now = serverLevel.getGameTime();
+            if (now - lastTradeTick < NpcLifeConfig.economyConfig().playerTradeCooldownTicks) {
                 player.sendSystemMessage(Component.literal(
-                        "<" + name + "> Non ho abbastanza " + goods.getHoverName().getString()
+                        "<" + name + "> Un attimo, sto servendo un altro cliente."));
+                return InteractionResult.CONSUME;
+            }
+            // Niente fabbrica infinita: la merce esce dall'inventario vero
+            // dell'NPC; senza scorta gli smeraldi restano al player.
+            if (countItem(goodsItem) < bundle) {
+                player.sendSystemMessage(Component.literal(
+                        "<" + name + "> Non ho abbastanza " + goodsItem.getDescription().getString()
                                 + " da venderti adesso, torna quando ne ho raccolto."));
                 this.playSound(SoundEvents.VILLAGER_NO, 1.0f, 1.0f);
                 return InteractionResult.CONSUME;
             }
-            if (!player.getAbilities().instabuild) {
-                if (!economyData.earn(1, NpcLifeConfig.economyConfig())) {
-                    player.sendSystemMessage(Component.literal(
-                            "<" + name + "> Ho le tasche piene di smeraldi, torna più tardi!"));
-                    return InteractionResult.CONSUME;
-                }
-                held.shrink(1);
+            if (held.getCount() < price) {
+                player.sendSystemMessage(Component.literal(
+                        "<" + name + "> " + bundle + "x " + goodsItem.getDescription().getString()
+                                + " costa " + price + " smeraldi."));
+                this.playSound(SoundEvents.VILLAGER_NO, 1.0f, 1.0f);
+                return InteractionResult.CONSUME;
             }
-            consumeItem(goods.getItem(), goods.getCount());
+            if (!economyData.earn(price, NpcLifeConfig.economyConfig())) {
+                player.sendSystemMessage(Component.literal(
+                        "<" + name + "> Ho le tasche piene di smeraldi, torna più tardi!"));
+                return InteractionResult.CONSUME;
+            }
+            held.shrink(price); // anche in creativa, come il trade d'impresa: scambio conservato
+            consumeItem(goodsItem, bundle);
+            lastTradeTick = now;
+            ItemStack goods = new ItemStack(goodsItem, bundle);
             if (!player.getInventory().add(goods)) player.drop(goods, false);
             player.sendSystemMessage(Component.literal(
-                    "<" + name + "> Affare fatto! Grazie dello smeraldo."));
+                    "<" + name + "> Affare fatto! " + bundle + "x "
+                            + goodsItem.getDescription().getString() + " per " + price + " smeraldi."));
             this.playSound(SoundEvents.VILLAGER_YES, 1.0f, 1.0f);
         } else {
             player.sendSystemMessage(Component.literal(
@@ -1469,7 +1793,8 @@ public class NpcEntity extends PathfinderMob {
                             + " assi, " + countItem(Items.COBBLESTONE) + " pietra, "
                             + countItem(Items.IRON_INGOT) + " ferro. "
                             + "Ho " + economyData.walletEmeralds + " smeraldi in tasca. "
-                            + "Dammi 1 smeraldo (click destro con smeraldo in mano) e ti do qualcosa del mio mestiere."));
+                            + "Dammi " + price + " smeraldi (click destro con smeraldi in mano) e ti do "
+                            + bundle + "x " + goodsItem.getDescription().getString() + "."));
             this.playSound(SoundEvents.VILLAGER_TRADE, 1.0f, 1.0f);
         }
         return InteractionResult.CONSUME;
@@ -1478,10 +1803,13 @@ public class NpcEntity extends PathfinderMob {
     @Override
     public void addAdditionalSaveData(CompoundTag tag) {
         super.addAdditionalSaveData(tag);
-        tag.putString("NpcJob", job);
+        tag.putString("NpcJob", job == null ? "" : job);
         tag.putInt("NpcBuilds", buildsDone);
         tag.putInt("NpcHouses", housesBuilt);
         tag.putBoolean("NpcMigrating", migrating);
+        tag.putLong("NpcMigrateStart", migrateStartTick);
+        tag.putDouble("NpcMigrateAngle", migrateAngle);
+        tag.putLong("NpcNextHunger", nextHungerTick);
         tag.putInt("NpcFood", foodLevel);
         tag.putBoolean("NpcKit", kitGiven);
         economyData.saveTo(tag);
@@ -1503,11 +1831,19 @@ public class NpcEntity extends PathfinderMob {
     @Override
     public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
-        if (tag.contains("NpcJob")) job = tag.getString("NpcJob");
+        if (tag.contains("NpcJob")) {
+            String savedJob = tag.getString("NpcJob");
+            job = savedJob.isBlank() ? null : savedJob; // null: ensureIdentity assegna a caso
+        }
         buildsDone = tag.getInt("NpcBuilds");
         housesBuilt = tag.getInt("NpcHouses");
         migrating = tag.getBoolean("NpcMigrating");
-        if (tag.contains("NpcFood")) foodLevel = tag.getInt("NpcFood");
+        migrateStartTick = tag.contains("NpcMigrateStart") ? tag.getLong("NpcMigrateStart") : -1;
+        migrateAngle = tag.contains("NpcMigrateAngle")
+                ? tag.getDouble("NpcMigrateAngle") : Double.NaN;
+        nextHungerTick = tag.contains("NpcNextHunger") ? tag.getLong("NpcNextHunger") : 0;
+        timersJittered = false; // timer sfalsati al primo pensiero dopo il reload
+        if (tag.contains("NpcFood")) foodLevel = Math.max(0, Math.min(20, tag.getInt("NpcFood")));
         kitGiven = tag.getBoolean("NpcKit");
         economyData.loadFrom(tag); // tag v1 senza chiavi Eco*: default, tratto -1
         ListTag inv = tag.getList("NpcInventory", Tag.TAG_COMPOUND);
@@ -1528,12 +1864,35 @@ public class NpcEntity extends PathfinderMob {
     @Override
     public void die(DamageSource source) {
         ServerLevel level = this.level() instanceof ServerLevel serverLevel ? serverLevel : null;
-        super.die(source);
+        if (level != null && !deathDropped) {
+            deathDropped = true;
+            cleanupEconomyOnDeath(level); // prima: la cassa impresa rimborsa nel portafoglio
+            // Inventario vero a terra, come un player.
+            for (int i = 0; i < inventory.getContainerSize(); i++) {
+                ItemStack stack = inventory.getItem(i);
+                if (!stack.isEmpty()) this.spawnAtLocation(stack.copy());
+                inventory.setItem(i, ItemStack.EMPTY);
+            }
+            // Portafoglio in smeraldi veri (stack da 64).
+            int wallet = economyData.walletEmeralds;
+            economyData.walletEmeralds = 0;
+            while (wallet > 0) {
+                int amount = Math.min(64, wallet);
+                this.spawnAtLocation(new ItemStack(Items.EMERALD, amount));
+                wallet -= amount;
+            }
+        }
+        super.die(source); // equipaggiamento: drop chance 1.0 dal costruttore
         if (level == null || !FamilyConfig.familyEnabled) return;
         long now = level.getGameTime();
         long griefUntil = now + (long) (FamilyConfig.griefDays * FamilyRules.TICKS_PER_DAY);
         List<NpcEntity> camp = campNpcs(level, 48);
         boolean hadFamily = family.hasPartner() || !family.childIds.isEmpty();
+        // Corteggiamento in corso: libera l'altro lato.
+        NpcEntity courted = findNpc(level, family.courtshipPartnerId);
+        if (courted != null && this.getUUID().equals(courted.family.courtshipPartnerId)) {
+            courted.family.clearCourtship();
+        }
         for (NpcEntity other : camp) {
             if (other == this) continue;
             boolean partner = this.getUUID().equals(other.family.partnerId);
@@ -1544,6 +1903,8 @@ public class NpcEntity extends PathfinderMob {
             if (partner) other.family.clearPartner(); // vedovo: nome in memoria, coppia chiusa
             if (partner || myChild || myParent) other.family.griefUntilTick = griefUntil;
         }
+        family.clearPartner();
+        family.clearCourtship();
         // Adozione: figli piccoli presenti senza l'altro genitore al campo.
         for (NpcEntity child : camp) {
             if (!child.family.stage().isChild() || !isChildOf(child, this.getUUID())) continue;
@@ -1578,6 +1939,50 @@ public class NpcEntity extends PathfinderMob {
             announceNearby(level, family.fullName() + " ci ha lasciato. "
                     + "La sua famiglia lo ricordera'.", 48);
         }
+    }
+
+    /**
+     * Pulizia economia alla morte con i metodi esistenti: impresa propria chiusa
+     * via EconomyService.closeBusiness (cassa rimborsata nel portafoglio fino al
+     * tetto, dipendenti liberati), contratto da dipendente rimosso dall'impresa
+     * datrice, riferimento fornitore azzerato. Merci in magazzino e cassa oltre
+     * il tetto restano registrati nell'impresa chiusa (non duplicati ne' persi
+     * dal registro, ma non droppati: servirebbe un metodo di drop stock).
+     */
+    private void cleanupEconomyOnDeath(ServerLevel level) {
+        CampRegistry registry = CampRegistry.get(level);
+        boolean changed = false;
+        BusinessData owned = registry.businessByOwner(this.getUUID());
+        if (owned == null && economyData.ownedBusinessId != null) {
+            owned = registry.businessById(economyData.ownedBusinessId);
+        }
+        if (owned != null && owned.isOpen()) {
+            List<UUID> exEmployees = EconomyService.closeBusiness(
+                    owned, economyData, NpcLifeConfig.economyConfig());
+            for (UUID exId : exEmployees) {
+                NpcEntity ex = findNpc(level, exId);
+                if (ex != null && owned.id.equals(ex.economyData.employerBusinessId)) {
+                    ex.economyData.clearEmployment();
+                }
+            }
+            changed = true;
+        }
+        economyData.ownedBusinessId = null;
+        if (economyData.isEmployed()) {
+            BusinessData employer = registry.businessById(economyData.employerBusinessId);
+            if (employer != null) {
+                employer.employees.removeIf(e -> this.getUUID().equals(e.npcId));
+                changed = true;
+            }
+            economyData.clearEmployment();
+        }
+        for (BusinessData business : registry.businesses()) {
+            if (business.supplier != null && this.getUUID().equals(business.supplier.npcId)) {
+                business.supplier = null;
+                changed = true;
+            }
+        }
+        if (changed) registry.businessChanged();
     }
 
     private boolean isChildOf(NpcEntity child, UUID parentId) {
