@@ -1,0 +1,16 @@
+{
+  "variants": {
+    "age=0": {
+      "model": "npclife:block/medicinal_herb_stage0"
+    },
+    "age=1": {
+      "model": "npclife:block/medicinal_herb_stage1"
+    },
+    "age=2": {
+      "model": "npclife:block/medicinal_herb_stage2"
+    },
+    "age=3": {
+      "model": "npclife:block/medicinal_herb_stage3"
+    }
+  }
+}

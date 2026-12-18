@@ -41,6 +41,7 @@ public final class ChildhoodInterests {
      */
     public static final Map<String, Interest> TOYS = Map.ofEntries(
             Map.entry("minecraft:redstone", Interest.MECHANICS),
+            Map.entry("npclife:toy_top", Interest.MECHANICS),
             Map.entry("minecraft:lever", Interest.MECHANICS),
             Map.entry("minecraft:piston", Interest.MECHANICS),
             Map.entry("minecraft:redstone_torch", Interest.MECHANICS),

@@ -1,0 +1,4 @@
+{"type":"minecraft:crafting_shaped","category":"misc",
+ "pattern":["WW","WW","S "],
+ "key":{"W":{"item":"minecraft:white_wool"},"S":{"item":"minecraft:stick"}},
+ "result":{"id":"npclife:culture_banner","count":1}}

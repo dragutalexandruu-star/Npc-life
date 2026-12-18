@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:block/cross",
+  "textures": {
+    "cross": "npclife:block/medicinal_herb_stage3"
+  }
+}

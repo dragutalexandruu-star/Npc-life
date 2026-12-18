@@ -1,4 +1,13 @@
 {
   "entity.npclife.npc": "Abitante",
-  "item.npclife.npc_spawn_egg": "Uovo di spawn Abitante"
+  "item.npclife.npc_spawn_egg": "Uovo di spawn Abitante",
+  "item.npclife.herbal_remedy": "Rimedio erboristico",
+  "item.npclife.chronicle_book": "Libro della cronaca",
+  "item.npclife.toy_top": "Trottola di legno",
+  "item.npclife.culture_banner": "Vessillo del campo",
+  "item.npclife.genius_toolkit": "Cassetta degli attrezzi",
+  "item.npclife.trade_contract": "Contratto commerciale",
+  "block.npclife.medicinal_herb": "Erba medicinale",
+  "item.npclife.medicinal_herb_leaves": "Foglie medicinali",
+  "item.npclife.medicinal_seeds": "Semi di erba medicinale"
 }

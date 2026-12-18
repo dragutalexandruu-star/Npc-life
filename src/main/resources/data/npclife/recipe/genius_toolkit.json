@@ -1,0 +1,4 @@
+{"type":"minecraft:crafting_shaped","category":"equipment",
+ "pattern":["ILI","LCL","III"],
+ "key":{"I":{"item":"minecraft:iron_ingot"},"L":{"item":"minecraft:leather"},"C":{"item":"minecraft:chest"}},
+ "result":{"id":"npclife:genius_toolkit","count":1}}

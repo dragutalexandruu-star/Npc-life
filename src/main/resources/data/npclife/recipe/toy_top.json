@@ -1,0 +1,4 @@
+{"type":"minecraft:crafting_shaped","category":"misc",
+ "pattern":[" P ","PSP"," S "],
+ "key":{"P":{"item":"minecraft:oak_planks"},"S":{"item":"minecraft:stick"}},
+ "result":{"id":"npclife:toy_top","count":1}}

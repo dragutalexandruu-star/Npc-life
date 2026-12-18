@@ -1,6 +1,7 @@
 package it.alex.npclife;
 
 import com.mojang.brigadier.Command;
+import it.alex.npclife.items.NpcLifeItems;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.biome.v1.BiomeModifications;
 import net.fabricmc.fabric.api.biome.v1.BiomeSelectors;
@@ -49,6 +50,7 @@ public class NpcLifeMod implements ModInitializer {
     @Override
     public void onInitialize() {
         NpcLifeConfig.load();
+        NpcLifeItems.registerAll();
         CampManager.register();
         FabricDefaultAttributeRegistry.register(NPC, NpcEntity.createAttributes());
         ItemGroupEvents.modifyEntriesEvent(CreativeModeTabs.SPAWN_EGGS)

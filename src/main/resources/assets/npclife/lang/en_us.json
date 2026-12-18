@@ -1,4 +1,13 @@
 {
   "entity.npclife.npc": "Inhabitant",
-  "item.npclife.npc_spawn_egg": "Inhabitant Spawn Egg"
+  "item.npclife.npc_spawn_egg": "Inhabitant Spawn Egg",
+  "item.npclife.herbal_remedy": "Herbal Remedy",
+  "item.npclife.chronicle_book": "Chronicle Book",
+  "item.npclife.toy_top": "Wooden Top",
+  "item.npclife.culture_banner": "Camp Banner",
+  "item.npclife.genius_toolkit": "Toolkit",
+  "item.npclife.trade_contract": "Trade Contract",
+  "block.npclife.medicinal_herb": "Medicinal Herb",
+  "item.npclife.medicinal_herb_leaves": "Medicinal Leaves",
+  "item.npclife.medicinal_seeds": "Medicinal Herb Seeds"
 }

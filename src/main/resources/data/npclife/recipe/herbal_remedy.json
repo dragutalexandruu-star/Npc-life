@@ -1,0 +1,3 @@
+{"type":"minecraft:crafting_shapeless","category":"misc",
+ "ingredients":[{"item":"minecraft:glass_bottle"},{"item":"npclife:medicinal_herb_leaves"},{"item":"minecraft:sweet_berries"}],
+ "result":{"id":"npclife:herbal_remedy","count":1}}
