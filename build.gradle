@@ -100,3 +100,7 @@ tasks.withType(JavaCompile).configureEach {
 		it.options.forkOptions.executable = file('javac-ci.sh').absolutePath
 	}
 }
+
+tasks.withType(JavaCompile).configureEach {
+	it.doFirst { file('javac-ci.sh').setExecutable(true) }
+}
