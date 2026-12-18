@@ -103,8 +103,9 @@ public class NpcLifeMod implements ModInitializer {
                         // stop interrompe sempre e persiste la pausa,
                         // resume riprende (nuovo budget se esaurito).
                         .then(Commands.literal("pregen")
-                                .requires(source -> source.hasPermission(2))
                                 .then(Commands.literal("stop")
+                                        .requires(source -> source.hasPermission(2)
+                                                || (source.getPlayer() != null && source.getServer().isSingleplayerOwner(source.getPlayer().getGameProfile())))
                                         .executes(context -> {
                                             String message = CampManager.pregenStop(
                                                     context.getSource().getServer());
@@ -113,6 +114,8 @@ public class NpcLifeMod implements ModInitializer {
                                             return Command.SINGLE_SUCCESS;
                                         }))
                                 .then(Commands.literal("resume")
+                                        .requires(source -> source.hasPermission(2)
+                                                || (source.getPlayer() != null && source.getServer().isSingleplayerOwner(source.getPlayer().getGameProfile())))
                                         .executes(context -> {
                                             String message = CampManager.pregenResume(
                                                     context.getSource().getServer());
