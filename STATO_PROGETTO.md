@@ -1,0 +1,170 @@
+# NPC Life — NPC che vivono nel mondo con te
+
+Mod per **Minecraft Java Edition 1.21.1 + Fabric**. Obiettivo: un mondo più vivo.
+Viaggiando per il mondo trovi **piccoli accampamenti appena cominciati**: tenda, falò
+e 2-4 NPC con nome e mestiere. Da quando li scopri, vivono davvero: routine
+giorno/sera/notte, costruzione graduale, crescita del campo, saluti e scambi con te.
+Niente trucchi: se i chunk si scaricano la loro vita è in pausa come i villager
+vanilla (opzionale: forceload limitato per farli vivere anche lontano).
+
+## Come abbiamo lavorato (4 agent in parallelo)
+1. **Ricerca piattaforma** → `research_platform.md` (versione, loader, strumenti)
+2. **Architettura AI** → `design_ai.md` (cervello NPC, mappa concettuale, tappe)
+3. **Implementazione** → codice Java in `src/` (NPC, campi esplorazione, LOD, migrazioni)
+4. **QA e installazione** → `QA_E_INSTALLAZIONE.md` + `verifica_jar.sh`
+
+## Scelta tecnica
+Minecraft **1.21.1**, **Fabric Loader 0.16.9**, **Fabric API 0.114.0+1.21.1**, **Java 21**,
+mappings Mojang, template ufficiale FabricMC. Perché: versione stabile e documentatissima,
+Fabric è il loader più semplice per entità/AI custom. Dettagli in `research_platform.md`.
+
+## Mappa concettuale
+```
+NPC (nome + mestiere + casa)
+ ├─ Bisogni/routine: giorno lavora → sera rientra e accende il fuoco → notte riposa
+ ├─ Mestieri: costruttore (opere e casette) · raccoglitore (pianta) ·
+ │            mercante (sta al campo, commercia) · esploratore (gira lontano)
+ ├─ Società: campo scoperto esplorando → case graduali → villaggio che cresce
+ ├─ Vita leggera: LOD lontano + tick ridotti + forceload opzionale con tetto
+ │            (niente catch-up tempo passato: vita vera o pausa, come vanilla)
+ └─ Player: saluto contestuale · click destro = parla · smeraldo in mano = scambio
+```
+
+## Cosa fa la v1 (codice scritto)
+- **Accampamenti durante l'esplorazione**: dopo ~160 blocchi di viaggio, possibilità
+  di un piccolo campo appena cominciato a 56-88 blocchi da te (solo chunk già caricati,
+  min 256 blocchi tra campi). Per test: comando **`/npc camp`**; anche uovo "Abitante" e `/npc spawn`
+- Nome italiano e mestiere casuali, nome visibile sopra la testa, stato salvato (NBT)
+- Routine: giorno esplora/lavora, sera torna a casa e piazza il falò, notte riposa
+- Costruttore: lampioni, panchine, muretti, sentieri e ogni tanto una **casetta 5x5** vera
+- Raccoglitore: pianta fiori, alberelli e bacche intorno al campo
+- **Player-like**: inventario proprio (18 slot, salvato), fame, mangia dal suo cibo,
+  **mina blocchi veri** (cammina, colpisce col tempo di rottura, raccoglie i drop),
+  **crafta** assi/bastoni/attrezzi legno→pietra→ferro, fonde ferro grezzo, costruisce
+  **consumando materiali raccolti** (casetta = 32 assi), sa aprire le porte
+- **Equipaggiamento**: utensili (piccone/ascia/pala), spada, arco craftabile, armatura
+  cuoio→ferro **indossata visibilmente**; attrezzi si consumano e vengono rifatti;
+  combatte i mob se armato e in salute, altrimenti fugge a casa/luce
+- Saluto quando ti avvicini (max ogni 5 minuti, cambia con ora e mestiere); click destro
+  senza smeraldo ti dice anche cosa ha in tasca
+- Scambio: click destro con **1 smeraldo** → prodotto del mestiere (assi, pane, ferro, bussola), solo se l'NPC ce l'ha davvero in inventario
+- **Crescita graduale vera**: opere ogni ~30-60s di lavoro, casetta rara; arrivi di
+  viandanti a piedi dal bordo del campo; rare partenze a piedi (mai campo vuoto)
+- **Config** `config/npclife.properties`: frequenza campi, distanze, LOD, forceload
+  (default OFF, max 1 campo 3x3 chunk), tetto popolazione. Registro campi salvato col mondo
+
+## Cosa fa la v2 (integrata nel codice, da verificare in build/playtest)
+Famiglia + economia sono integrate nei file condivisi (`NpcEntity`, `CampManager`,
+`CampRegistry`, `NpcLifeConfig`) a partire da `integrazione_famiglia.patch.md` e
+`integrazione_economia.patch.md`; le classi vivono in `family/` ed `economy/`.
+Compatibile coi mondi v1: chiavi NBT nuove e distinte (`NpcFamily`, `NpcAffinity`,
+`Eco*`, `Businesses` nel registro campi), un NPC v1 diventa adulto single con
+tratto imprenditoriale e dotazione una tantum, nessuna chiave vecchia rinominata.
+
+- **Famiglia**: età e fasi bebè→bambino→adolescente→adulto (scala visiva
+  `Attributes.SCALE` 0.45→1.0, velocità/salute per fase, solo a chunk caricati,
+  niente catch-up), affinità (fondatori +30, viandante +10, falò serale,
+  vicinanza, decadimento), corteggiamento con cuoricini, coppia con cognome
+  comune e casa condivisa, nascita annunciata se ci sono cibo, giacigli/case e
+  posto sotto il tetto popolazione, bebè che segue i genitori e riceve cibo,
+  lutto/vedovanza, adozione degli orfani presenti. I minori non combattono,
+  non minano, non commerciano e non migrano da soli.
+- **Interessi infantili e geni creativi**: ogni bambino gioca con un giocattolo
+  visibile in mano (redstone, assi, fiore, libro, bussola...) e accumula
+  interessi; click destro su un minore = dialogo suo, regalo-giocattolo
+  accettato con cuoricini. Da adolescente: apprendistato, oppure — se genio
+  creativo (~8%, 4 su 50) — professione nuova scelta dalla passione infantile
+  (architetto, ingegnere redstone, inventore, artista, cartografo, alchimista),
+  annunciata e sbloccata per il campo. Kit, tratto e dotazione solo da adulto.
+- **Economia/business**: portafoglio smeraldi per NPC, bancarella→negozio con
+  cassa e magazzino veri (cassa fisica = solo marcatore), prezzi giornalieri
+  domanda/offerta, fornitore locale all'ingrosso, 1 dipendente con salario
+  (tetto config 3), clienti NPC affamati che comprano pane, trasformazione
+  materie prime (grano→pane, tronco→assi, ferro+carbone→lingotto), fallimento
+  con chiusura e merci rimesse nel mondo. Click destro sul titolare = scambio
+  migliorato (compra a pacchi al prezzo corrente / vendi all'ingrosso / listino);
+  scambio v1 rimasto per chi non ha impresa, ma la merce esce dall'inventario
+  vero e lo smeraldo finisce nel portafoglio (niente fabbrica infinita).
+  Titolari, dipendenti, partner e genitori di minori non migrano.
+- **Frequenze**: nessun nuovo loop caldo — famiglia nel think LOD esistente
+  (controllo sociale 1×/giorno sfalsato per UUID), economia centrale ogni
+  1200 tick solo su campi scoperti e caricati, cliente NPC ~1×/minuto.
+- **Config**: stesse `config/npclife.properties`, chiavi famiglia
+  (`familyEnabled`, `babyDays`... `geniusChance`) ed economia
+  (`economyEnabled`, `maxBusinessesPerCamp`, `baseDailySalary`,
+  `startingWalletEmeralds`...) con clamp; 53 chiavi, nessuna duplicata.
+
+## Cosa manca / tappe
+- **v3**: più villaggi collegati, carovane, strade, edifici speciali, reputazione e memoria del player.
+- **v3/v4 città, guerre e infezioni** (design pronto, `design_citta_guerre.md` +
+  `staging_citta/`): i villaggi crescono fino a città con quartieri, mura, sindaco e
+  vessillo, si espandono e i confini si toccano; diplomazia tra città (commercio,
+  alleanze, rivalità), guerre limitate con cause vere, ultimatum, trattati e memoria
+  storica; guerra civile da fazioni interne (ricchi/poveri, famiglie, imprese);
+  infezioni che viaggiano con persone e carovane, con medico, quarantena e impatti
+  su popolazione ed economia. Tutto disattivabile in config
+  (`warsEnabled`/`civilWarsEnabled`/`infectionsEnabled`), limiti anti-distruzione
+  totale e anti-lag espliciti. Player: mediatore, alleato, mercenario, medico.
+- **v3/v4 lavori legali e criminalità** (design pronto, `design_criminalita.md` +
+  `staging_criminalita/`): la città adulta sblocca guardia, sindaco, medico,
+  insegnante, banchiere, giudice, postino; alcuni giovani a rischio scelgono la
+  via facile (furti, contrabbando, ricettazione), nascono bande di quartiere e,
+  nelle città grandi, mafia con boss, territorio, pizzo, mercato nero e
+  corruzione. Legge vera: guardie, indagini, arresti, processo, prigione,
+  redenzione. Sobrio, conseguenze vere, niente glorificazione; disattivabile
+  (`crimeEnabled`/`gangsEnabled`/`mafiaEnabled`), player derubato solo opt-in.
+- **v3/v4 macchinari di città** (design pronto, `design_macchinari.md` +
+  `staging_macchinari/`): catalogo chiuso di progetti complessi già pianificati
+  per fase (fattorie automatiche, porte, illuminazione, mulini, segherie,
+  fornaci industriali, acquedotti, difese, magazzini, trasporti). Gli NPC/geni
+  non inventano circuiti liberi: scelgono dal catalogo in base ai bisogni della
+  città, raccolgono materiali veri e costruiscono blocco per blocco con
+  cantiere/scheletro visibile; funzionamento leggero/astratto a ciclo raro,
+  con usura, manutenzione, guasti e riparazioni. Tetti macchine per fase e
+  budget globali anti-lag; proprietà città/impresa/famiglia, commissione player.
+- **Cervello NPC (la cosa più importante, design pronto, `design_cervello.md` +
+  `staging_cervello/`)**: architettura cognitiva completa ma leggera —
+  percezione selettiva, memoria episodica/semantica/sociale/spaziale con
+  decadimento e consolidamento nel sonno, personalità e valori, emozioni e
+  umore, bisogni/drive, HTN + Utility AI, piani giornalieri e progetti di
+  vita, apprendimento da esperienza e osservazione, teoria della mente
+  leggera, decisioni morali, routine emergenti, dialoghi da stato reale.
+  Budget decisioni e LOD cognitivo duri; QA verificabile "sembra vivo".
+- **Late-game (tappa dedicata, NON v1)**: portale rovinato trovato nel mondo → riparazione/
+  attivazione → spedizione di gruppo nel Nether (preparazione: armatura, cibo, oro per i
+  piglin) → materiali Nether (quarzo, blaze, antichi detriti) → **Netherite** per
+  armatura/utensili. Architettura predisposta (inventario/equipaggiamento/progressione),
+  implementazione in tappa avanzata: vedi `design_player_like.md`.
+- Texture/model custom (ora usa aspetto villager vanilla), schermata negozio stile villager,
+  conversazioni più ricche.
+
+## ⚠️ Stato build — leggere
+Il codice è completo ma il **.jar NON è stato compilato in questa VM**: il daemon Gradle
+(provate 9.8.2 e 8.10.2) perde la connessione col client in questo ambiente sandbox
+(`Could not receive a message from the daemon`), prima ancora di compilare.
+JDK 21 portabile è in `.tools/` e Gradle pure. Su un PC normale la build è:
+```
+# Java 21 installato, poi nella cartella del progetto:
+gradlew.bat build     (Windows)
+./gradlew build       (Mac/Linux)
+# jar risultante: build/libs/npc-life-1.0.0.jar
+```
+Quindi: **non esiste ancora un jar da mettere in mods/**. Appena compilato su PC
+(o in un ambiente dove Gradle gira), si installa come sotto.
+
+## Installazione (quando il jar esiste)
+1. Installa **Java 21** (Adoptium Temurin) e avvia Minecraft **1.21.1** una volta.
+2. Installa **Fabric Loader** per 1.21.1 (fabricmc.net/use/installer), profilo Client.
+3. Scarica **Fabric API 0.114.0+1.21.1** e mettila in `.minecraft/mods`.
+4. Metti anche `npc-life-1.0.0.jar` in `.minecraft/mods`.
+5. Avvia col profilo fabric-loader, mondo Creativa, cerca l'uovo "Abitante" o usa `/npc spawn`.
+6. Prova: `/time set day` li vedi lavorare, `/time set night` rientrano e riposano.
+   Guida completa e checklist: `QA_E_INSTALLAZIONE.md`.
+
+## Decisioni di Alex (18/12/2026)
+1. Niente nuove grandi funzioni per ora: cultura/feste/stagioni/scuola/religione/titoli/missioni rimandate a futuro, la mod è già ricca.
+2. Dialoghi: migliaia di combinazioni generate da stato/memoria veri, niente LLM.
+3. Città enormi: single-player facilitato con LOD/tetti; scala piena per server.
+4. Costruzioni belle: catalogo ~50 costruzioni diverse pianificate, costruite dagli NPC.
+5. Niente multiplayer per ora: solo single-player, si cambierà se serve.
+6. Animali e AI vanilla restano uguali: gli NPC si adattano a Minecraft; lo trasformano perché loro sono la cosa nuova.
