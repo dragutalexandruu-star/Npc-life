@@ -116,6 +116,12 @@ public class NpcEntity extends PathfinderMob {
     // --- Economia v2: portafoglio, tratto imprenditoriale, datore di lavoro ---
     private final NpcEconomyData economyData = new NpcEconomyData();
     private long nextEconomyTick = 0;
+    /** Ritmo di vita (transiente, non in NBT): 1 = normale. Nei campi
+     *  pre-generati non ancora scoperti vale preDiscoverySpeedFactor
+     *  (default 0.15): pensiero e timer di lavoro scalati, tetti bassi.
+     *  Ricalcolato a ogni pensiero dal registro campi (home = centro campo),
+     *  cosi' scoperta/nascita/reload non possono lasciarlo stantio. */
+    private double lifeSpeedFactor = 1.0;
 
     public NpcEntity(EntityType<? extends PathfinderMob> type, Level level) {
         super(type, level);
@@ -150,6 +156,61 @@ public class NpcEntity extends PathfinderMob {
     public boolean isMigrating() { return migrating; }
     public void setJob(String job) { this.job = job; }
     public void setHome(BlockPos pos) { this.home = pos.immutable(); }
+
+    public double getLifeSpeedFactor() { return lifeSpeedFactor; }
+
+    /** Imposta il ritmo di vita (clamp 0.01..1). Se accelera (scoperta del
+     *  campo), sveglia subito l'NPC: niente attesa del lungo pensiero lento. */
+    public void setLifeSpeedFactor(double factor) {
+        double clamped = Double.isFinite(factor)
+                ? Math.max(0.01, Math.min(1.0, factor)) : 1.0;
+        boolean accelerated = clamped > lifeSpeedFactor;
+        lifeSpeedFactor = clamped;
+        if (accelerated && !this.level().isClientSide()) {
+            long now = this.level().getGameTime();
+            nextThinkTick = Math.min(nextThinkTick, now + 5 + this.random.nextInt(10));
+        }
+    }
+
+    /** true se vive al ritmo lento pre-scoperta (campo pre-generato ignoto). */
+    public boolean isPreDiscoverySlow() { return lifeSpeedFactor < 1.0; }
+
+    /**
+     * Ricalcola il ritmo dal registro: lento solo se home e' il centro (o
+     * quasi) di un campo pre-generato NON scoperto. Campo scoperto, campo da
+     * esplorazione, NPC da comando/uovo: ritmo normale. Costo: scansione
+     * lineare di max 64 campi a ogni pensiero, trascurabile.
+     */
+    private void refreshLifeSpeedFactor(ServerLevel level) {
+        double factor = 1.0;
+        if (home != null && level.dimension() == Level.OVERWORLD
+                && NpcLifeConfig.preDiscoverySpeedFactor < 1.0) {
+            CampRegistry.Camp camp = CampRegistry.get(level).campNear(home, 16);
+            if (camp != null && camp.pregenerated && !camp.discovered) {
+                factor = NpcLifeConfig.preDiscoverySpeedFactor;
+            }
+        }
+        if (factor != lifeSpeedFactor) setLifeSpeedFactor(factor);
+    }
+
+    /** Intervallo timer scalato dal ritmo (lento = timer piu' lunghi, con tetto). */
+    private long scaledInterval(int baseTicks, int jitterTicks) {
+        long interval = baseTicks + this.random.nextInt(Math.max(1, jitterTicks));
+        if (lifeSpeedFactor >= 1.0) return interval;
+        return Math.min(24000L, Math.round(interval / lifeSpeedFactor));
+    }
+
+    /** Tetto case intere per questo NPC adesso (basso pre-scoperta). */
+    private int effectiveHouseCap() {
+        return isPreDiscoverySlow()
+                ? Math.min(6, NpcLifeConfig.preDiscoveryMaxHousesPerBuilder) : 6;
+    }
+
+    /** Tetto piccole costruzioni/piante per questo NPC adesso. */
+    private int effectiveBuildCap(int normalCap) {
+        return isPreDiscoverySlow()
+                ? Math.min(normalCap, NpcLifeConfig.preDiscoveryMaxBuildsPerNpc) : normalCap;
+    }
 
     /** Dati famiglia (package-private: li usa CampManager per l'affinita' iniziale). */
     FamilyData familyData() { return family; }
@@ -352,11 +413,20 @@ public class NpcEntity extends PathfinderMob {
         // Niente catch-up: se i chunk sono scaricati, la vita e' in pausa (come vanilla).
         if (now < nextThinkTick) return;
         ensureIdentity(); // nome/mestiere casuale/kit se mancanti (idempotente)
+        refreshLifeSpeedFactor(level); // lento solo in campo pre-generato ignoto
         boolean far = level.getNearestPlayer(this, NpcLifeConfig.lodFarDistance) == null;
         if (!far) greetNearbyPlayer(level, now);
-        nextThinkTick = now + (far
+        long thinkInterval = far
                 ? NpcLifeConfig.lodFarThinkTicks + this.random.nextInt(40)
-                : NpcLifeConfig.lodNearThinkTicks + this.random.nextInt(10));
+                : NpcLifeConfig.lodNearThinkTicks + this.random.nextInt(10);
+        if (isPreDiscoverySlow()) {
+            // Pensiero scalato (100 tick / 0.15 = ~667), con tetto 400:
+            // reazione a fame/notte/pericoli entro 20s e invecchiamento
+            // familyTick (cap elapsed 400) non si inceppa. La lentezza vera
+            // viene da questo + rotazione area attiva + timer di lavoro.
+            thinkInterval = Math.min(400L, Math.round(thinkInterval / lifeSpeedFactor));
+        }
+        nextThinkTick = now + thinkInterval;
         // Fame lenta nel tempo: -1 ogni ~5 minuti vissuti a chunk caricati.
         if (now >= nextHungerTick) {
             foodLevel = Math.max(0, foodLevel - 1);
@@ -403,7 +473,9 @@ public class NpcEntity extends PathfinderMob {
 
         if (family.stage().isChild()) { tickChild(level, now, far); return; }
         if (family.stage() == LifeStage.TEEN) { tickTeen(level, now, far); return; }
-        tickEconomyCustomer(level, now);
+        // Pre-scoperta niente economia: imprese solo nei campi scoperti
+        // (CampManager.tickEconomy li salta gia'), niente clienti a vuoto.
+        if (!isPreDiscoverySlow()) tickEconomyCustomer(level, now);
 
         // Bisogni player-like prima del lavoro: mangiare, difendersi, craftare.
         if (!far) {
@@ -422,14 +494,38 @@ public class NpcEntity extends PathfinderMob {
         // resta al campo e fa solo il lavoro graduale (costruisce/pianta piano).
         if (far) {
             if (this.blockPosition().distSqr(home) > 64) moveHome(level, 0.8);
+            // Raccolta lenta pre-scoperta: senza, un campo mai visto non
+            // accumulerebbe mai risorse (kit iniziale e basta) e le case
+            // sarebbero impossibili. Solo al ritmo lento, timer scalati,
+            // stessi guardrail mining (chunk caricati, anti-griefing).
+            // Un mining iniziato vicino al player puo' finire anche da lontano.
+            if (mineTarget != null) { tickMining(level, now); return; }
+            if (now < pendingCollectUntilTick) { collectNearbyDrops(level); return; }
+            if (isPreDiscoverySlow()) {
+                maybeCraftAndEquip(level, now); // tronchi raccolti -> assi/attrezzi
+                if (now >= nextActionTick && !job.equals("mercante")) {
+                    String kind = job.equals("esploratore") ? "stone" : "log";
+                    boolean needs = kind.equals("stone")
+                            ? countItem(Items.COBBLESTONE) < 16
+                            : countLogs() < 8 && countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST;
+                    if (needs && startMining(level, kind)) {
+                        // Timer scalato (scadenza in tempo di gioco: con la
+                        // rotazione vale circa una raccolta a turno, a gocce).
+                        nextActionTick = now + scaledInterval(2000, 2000);
+                        return;
+                    }
+                    nextActionTick = now + scaledInterval(600, 600); // niente da raccogliere: riprova piano
+                }
+            }
             if (now >= nextBuildTick) {
-                if (job.equals("costruttore") && buildsDone < 60) {
-                    nextBuildTick = now + 600 + this.random.nextInt(600);
-                    if (housesBuilt < 6 && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
+                if (job.equals("costruttore") && buildsDone < effectiveBuildCap(60)) {
+                    nextBuildTick = now + scaledInterval(600, 600);
+                    if (housesBuilt < effectiveHouseCap()
+                            && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
                             && this.random.nextInt(16) == 0) buildHouse(level);
                     else if (!savingForHouse()) buildSmallThing(level);
-                } else if (job.equals("raccoglitore") && buildsDone < 80) {
-                    nextBuildTick = now + 600 + this.random.nextInt(600);
+                } else if (job.equals("raccoglitore") && buildsDone < effectiveBuildCap(80)) {
+                    nextBuildTick = now + scaledInterval(600, 600);
                     plantSomething(level);
                 }
             }
@@ -437,16 +533,16 @@ public class NpcEntity extends PathfinderMob {
         }
         switch (job) {
             case "costruttore" -> {
-                int plankGoal = housesBuilt < 6 ? HOUSE_PLANK_COST : 16;
+                int plankGoal = housesBuilt < effectiveHouseCap() ? HOUSE_PLANK_COST : 16;
                 if (countItem(Items.OAK_PLANKS) + countLogs() * 4 < plankGoal
                         && now >= nextActionTick) {
                     nextActionTick = now + 100;
                     if (startMining(level, "log")) return;
                 }
                 wanderNear(home, 14, 0.7);
-                if (now >= nextBuildTick && buildsDone < 60) {
-                    nextBuildTick = now + 600 + this.random.nextInt(600); // crescita graduale, visibile
-                    if (housesBuilt < 6 && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
+                if (now >= nextBuildTick && buildsDone < effectiveBuildCap(60)) {
+                    nextBuildTick = now + scaledInterval(600, 600); // crescita graduale, visibile
+                    if (housesBuilt < effectiveHouseCap() && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
                             && this.random.nextInt(16) == 0) buildHouse(level);
                     else if (!savingForHouse()) buildSmallThing(level);
                 }
@@ -457,8 +553,8 @@ public class NpcEntity extends PathfinderMob {
                     if (startMining(level, "log")) return;
                 }
                 wanderNear(home, 24, 0.8);
-                if (now >= nextBuildTick && buildsDone < 80) {
-                    nextBuildTick = now + 400 + this.random.nextInt(400);
+                if (now >= nextBuildTick && buildsDone < effectiveBuildCap(80)) {
+                    nextBuildTick = now + scaledInterval(400, 400);
                     plantSomething(level);
                 }
             }
@@ -494,7 +590,7 @@ public class NpcEntity extends PathfinderMob {
 
     /** Sta accumulando assi per una casa: non le spreca in piccole cose. */
     private boolean savingForHouse() {
-        return housesBuilt < 6 && countItem(Items.OAK_PLANKS) >= 48
+        return housesBuilt < effectiveHouseCap() && countItem(Items.OAK_PLANKS) >= 48
                 && countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST;
     }
 
@@ -519,6 +615,7 @@ public class NpcEntity extends PathfinderMob {
      */
     private void buildSmallThing(ServerLevel level) {
         if (!canModifyWorld(level)) return;
+        if (buildsDone >= effectiveBuildCap(60)) return; // tetto strutture pre-scoperta
         BlockPos base = findFreeSpotNearHome(level, 12);
         if (base == null) return;
         // Tipi pagabili adesso: [tipo, item costo, quantita']
@@ -560,6 +657,7 @@ public class NpcEntity extends PathfinderMob {
     /** Pianta solo semi/fiori/arboscelli veri che ha in inventario (consumati). */
     private void plantSomething(ServerLevel level) {
         if (!canModifyWorld(level)) return;
+        if (buildsDone >= effectiveBuildCap(80)) return; // tetto strutture pre-scoperta
         Item[] items = {Items.POPPY, Items.DANDELION, Items.OAK_SAPLING,
                 Items.BIRCH_SAPLING, Items.SWEET_BERRIES};
         BlockState[] plants = {
@@ -690,6 +788,7 @@ public class NpcEntity extends PathfinderMob {
         nextMigrationCheckTick = now + 24000 + this.random.nextInt(24000); // ~1 controllo al giorno
         long dayTime = level.getDayTime() % 24000L;
         if (dayTime > 6000) return; // parte solo al mattino
+        if (isPreDiscoverySlow()) return; // il campo ignoto non si svuota prima della scoperta
         if (family.stage().isMinor() || family.hasPartner()
                 || family.isGrieving(now) || hasMinorChild(level)) return;
         if (economyData.ownedBusinessId != null || economyData.isEmployed()) return;
@@ -916,7 +1015,11 @@ public class NpcEntity extends PathfinderMob {
      */
     private void tickMining(ServerLevel level, long now) {
         if (mineTarget == null) return;
-        if (now - mineStartTick > 600) { clearMineTarget(); return; } // timeout target
+        // Timeout: pensiero lento pre-scoperta (fino a 400 tick) non deve
+        // far scadere il target prima di arrivare al blocco.
+        if (now - mineStartTick > (isPreDiscoverySlow() ? 6000 : 600)) {
+            clearMineTarget(); return;
+        }
         if (!isValidMineTarget(level, mineTarget, mineKind)) { clearMineTarget(); return; }
         BlockState state = level.getBlockState(mineTarget);
         if (mineKind.equals("stone")) {
@@ -940,7 +1043,10 @@ public class NpcEntity extends PathfinderMob {
         this.swing(InteractionHand.MAIN_HAND);
         float hardness = Math.max(0.2f, state.getDestroySpeed(level, mineTarget));
         int neededTicks = (int) Math.ceil(hardness * 30);
-        mineProgress += 10; // pensiero ogni ~10 tick vicino al player
+        // Progresso per pensiero: ~10 tick vicino al player; al ritmo lento
+        // il pensiero e' raro, quindi ogni colpo conta di piu' (ma i colpi
+        // restano rari: e' la rotazione a dettare il ritmo vero).
+        mineProgress += isPreDiscoverySlow() ? 30 : 10;
         if (mineProgress >= neededTicks) {
             BlockPos target = mineTarget;
             String kind = mineKind;
@@ -1001,7 +1107,7 @@ public class NpcEntity extends PathfinderMob {
         nextCraftTick = now + 200 + this.random.nextInt(200);
         // Assi e bastoni (il costruttore accumula fino al costo di una casa).
         // Spazio verificato prima di consumare: a inventario pieno non perde nulla.
-        int plankStockGoal = "costruttore".equals(job) && housesBuilt < 6 ? 96 : 16;
+        int plankStockGoal = "costruttore".equals(job) && housesBuilt < effectiveHouseCap() ? 96 : 16;
         if (countItem(Items.OAK_PLANKS) < plankStockGoal
                 && hasInventorySpaceFor(Items.OAK_PLANKS, 4) && consumeAnyLog(1)) {
             addOrDrop(new ItemStack(Items.OAK_PLANKS, 4));
@@ -1400,8 +1506,11 @@ public class NpcEntity extends PathfinderMob {
         int freeBeds = countFreeSleepingSpots(level, population);
         boolean healthyAndFed = this.getHealth() >= 14 && partner.getHealth() >= 14
                 && foodLevel >= 10 && partner.foodLevel >= 10;
+        int populationCap = isPreDiscoverySlow()
+                ? Math.min(NpcLifeConfig.maxNpcsPerCamp, NpcLifeConfig.preDiscoveryMaxPopulation)
+                : NpcLifeConfig.maxNpcsPerCamp;
         FamilyRules.CampContext context = new FamilyRules.CampContext(
-                population, NpcLifeConfig.maxNpcsPerCamp, freeBeds, food);
+                population, populationCap, freeBeds, food);
         if (!FamilyRules.canHaveChild(this.getUUID(), family, partner.getUUID(), partner.family,
                 now, context, healthyAndFed)) return;
         if (this.random.nextDouble() > 0.5) return; // non deterministico al giorno esatto
@@ -1450,6 +1559,7 @@ public class NpcEntity extends PathfinderMob {
         baby.moveTo((this.getX() + partner.getX()) / 2, this.getY(),
                 (this.getZ() + partner.getZ()) / 2, this.random.nextFloat() * 360f, 0);
         baby.home = this.home;
+        baby.setLifeSpeedFactor(this.lifeSpeedFactor); // nasce al ritmo del campo
         baby.job = "nessuno"; // niente mestiere ne' kit da minore (ensureIdentity lo sa)
         baby.foodLevel = 16;
         baby.family.initialized = true;
@@ -1523,7 +1633,7 @@ public class NpcEntity extends PathfinderMob {
             moveHome(level, 0.8);
         }
         if (now >= nextBuildTick) {
-            nextBuildTick = now + 800 + this.random.nextInt(800);
+            nextBuildTick = now + scaledInterval(800, 800);
             if (job.equals("raccoglitore")) plantSomething(level);
             else if (job.equals("costruttore")) buildSmallThing(level); // mai case intere da teen
         }
