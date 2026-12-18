@@ -4,11 +4,14 @@ import it.alex.npclife.economy.EconomyConfig;
 import it.alex.npclife.family.FamilyConfig;
 import net.fabricmc.loader.api.FabricLoader;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Properties;
 
 /**
@@ -17,6 +20,19 @@ import java.util.Properties;
  * Principio (nuova direzione): vita vera e graduale, niente catch-up del tempo passato.
  */
 public final class NpcLifeConfig {
+    // --- Preset hardware (scansione locale, nessun dato inviato) ---
+    /** auto = scegli dal PC (RAM allocata a Minecraft, RAM fisica se
+     *  leggibile, core CPU, disco libero); leggero/equilibrato/spinto =
+     *  forza quel preset; manuale = nessun preset, valgono solo le
+     *  chiavi sotto. Con un preset attivo le chiavi "gestite" (budget e
+     *  campi pregen, chunk concorrenti/anelli/tetto, area attiva,
+     *  popolazione) vengono impostate dal preset a ogni avvio: per
+     *  personalizzarle mettere hardwarePreset=manuale. */
+    public static String hardwarePreset = "auto";
+    /** Preset effettivamente applicato dopo la scansione (o "manuale"). */
+    public static String resolvedHardwarePreset = "equilibrato";
+    /** Riassunto scansione per log/chat (solo locale, mai inviato). */
+    public static String hardwareScanSummary = "scansione non ancora eseguita";
     // --- Accampamenti durante l'esplorazione ---
     /** Genera piccoli accampamenti appena cominciati mentre il player esplora. */
     public static boolean campSpawnEnabled = true;
@@ -49,9 +65,44 @@ public final class NpcLifeConfig {
     public static int pregenMaxRadius = 2400;
     /** Chunk pieni generati per campo (9 = 3x3 intorno al centro, max 10). */
     public static int pregenChunksPerCamp = 9;
-    /** Pacing generazione: al massimo un nuovo chunk richiesto ogni X tick
-     *  (20 = 1 chunk/secondo, uno alla volta: mai blocco di minuti). */
+    /** Pacing generazione: intervallo base tra due nuove richieste chunk.
+     *  Il pacing e' ADATTIVO: con MSPT sano scende fino a 2 tick per usare
+     *  il budget tempo, con MSPT/memoria sotto pressione sale molto oltre
+     *  questo valore o si ferma (watchdog, vedi PREGEN.md). */
     public static int pregenChunkIntervalTicks = 20;
+    /** Budget tempo di UNA sessione di pre-generazione, in minuti di
+     *  generazione attiva (solo con player online). Default prudente 5,
+     *  massimo rigido 60 (scelta utente), 0 = nessuna sessione. In quel
+     *  tempo si genera il piu' possibile con priorita': campi -> anelli
+     *  intorno ai campi -> collegamenti tra campi -> aree risorse.
+     *  Il tempo usato e' persistito: chiudere/crashare NON azzera il
+     *  budget. A budget esaurito si ferma (mondo giocabile con quanto
+     *  generato); /npc pregen resume concede esplicitamente un nuovo
+     *  budget. Alzare questo valore in config allunga la sessione. */
+    public static int pregenBudgetMinutes = 5;
+    /** Tetto ASSOLUTO chunk richiesti dalla pre-generazione in questo
+     *  mondo (tutte le sessioni sommate): mai generazione infinita.
+     *  Default 10000 (~200-400 MB stimati con dipendenze), max 30000.
+     *  /npc pregen resume NON lo supera: per andare oltre va alzato qui. */
+    public static int pregenMaxTotalChunks = 10000;
+    /** Chunk in generazione contemporanea (ticket asincroni, lotti
+     *  piccoli). Il watchdog lo riduce a 1 sotto pressione. Max rigido 8. */
+    public static int pregenMaxConcurrentChunks = 4;
+    /** Raggio anelli intorno a ogni campo, in chunk dal centro
+     *  (6 = quadrato 13x13 chunk, ~96 blocchi; il 3x3 del campo e' gia'
+     *  generato). Completato un anello su TUTTI i campi si passa al
+     *  successivo; oltre questo raggio si passa ai collegamenti. */
+    public static int pregenRingMaxRadiusChunks = 6;
+    /** Raggio massimo aree risorse (ultima priorita'), in chunk dal
+     *  centro campo: chunk sparsi (uno ogni due) oltre gli anelli. */
+    public static int pregenResourceMaxRadiusChunks = 20;
+    /** Spazio disco libero minimo (MB) sul volume del mondo: sotto
+     *  questa soglia la pre-generazione si ferma e resta in pausa
+     *  (resume manuale dopo aver liberato spazio). */
+    public static int pregenMinFreeDiskMb = 1024;
+    /** Bossbar di progresso per tutti i player durante la sessione
+     *  (oltre a log e messaggi periodici agli operatori). */
+    public static boolean pregenBossbar = true;
     /** Ritmo di vita pre-scoperta rispetto al normale (0.15 = ~15%):
      *  scala l'intervallo di pensiero e i timer di costruzione/raccolta.
      *  Si somma alla rotazione round-robin (un campo attivo alla volta). */
@@ -146,6 +197,147 @@ public final class NpcLifeConfig {
     }
     private NpcLifeConfig() {}
 
+    /**
+     * Scansione hardware SOLO locale (niente invio dati): RAM allocata a
+     * Minecraft (Runtime.maxMemory/totalMemory), RAM fisica via
+     * OperatingSystemMXBean se disponibile (reflection, mai crash se
+     * assente), core CPU (availableProcessors), disco libero sul volume
+     * di config/gioco (File.getUsableSpace). Il preset auto e' il
+     * fattore piu' debole: RAM minuscola, disco pieno o 1 core =>
+     * leggero sicuro. Valori ignoti/estremi non fanno mai crashare.
+     */
+    private static String scanHardwareAndResolvePreset(Path configFile) {
+        long maxHeapMb = 0;
+        long totalHeapMb = 0;
+        int cores = 1;
+        long physicalRamMb = -1;
+        long freeDiskMb = -1;
+        try {
+            Runtime runtime = Runtime.getRuntime();
+            maxHeapMb = runtime.maxMemory() / (1024 * 1024);
+            totalHeapMb = runtime.totalMemory() / (1024 * 1024);
+            cores = Math.max(1, runtime.availableProcessors());
+        } catch (RuntimeException | Error ignored) {
+            // Valori prudenti di default qui sopra: preset leggero.
+        }
+        try {
+            Object osBean = ManagementFactory.getOperatingSystemMXBean();
+            // com.sun.management.OperatingSystemMXBean: getTotalMemorySize
+            // (Java 14+) o il vecchio getTotalPhysicalMemorySize.
+            for (String method : new String[] {"getTotalMemorySize", "getTotalPhysicalMemorySize"}) {
+                try {
+                    Object value = osBean.getClass().getMethod(method).invoke(osBean);
+                    if (value instanceof Number number && number.longValue() > 0) {
+                        physicalRamMb = number.longValue() / (1024 * 1024);
+                        break;
+                    }
+                } catch (ReflectiveOperationException | RuntimeException ignored) {
+                    // MXBean non disponibile su questa JVM: si ignora.
+                }
+            }
+        } catch (RuntimeException | Error ignored) {
+            physicalRamMb = -1;
+        }
+        try {
+            File configDir = configFile.toAbsolutePath().getParent().toFile();
+            long usable = configDir.getUsableSpace();
+            File gameDir = FabricLoader.getInstance().getGameDir().toFile();
+            long gameUsable = gameDir.getUsableSpace();
+            if (gameUsable > 0) usable = usable > 0 ? Math.min(usable, gameUsable) : gameUsable;
+            if (usable > 0) freeDiskMb = usable / (1024 * 1024);
+        } catch (RuntimeException | Error ignored) {
+            freeDiskMb = -1;
+        }
+        // Tier per fattore: 0 leggero, 1 equilibrato, 2 spinto. Vince il minimo.
+        int tier = 2;
+        tier = Math.min(tier, maxHeapMb < 1536 ? 0 : maxHeapMb < 3072 ? 1 : 2);
+        tier = Math.min(tier, cores <= 2 ? 0 : cores <= 4 ? 1 : 2);
+        if (physicalRamMb > 0) {
+            tier = Math.min(tier, physicalRamMb < 6144 ? 0 : physicalRamMb < 12288 ? 1 : 2);
+        }
+        if (freeDiskMb >= 0) {
+            tier = Math.min(tier, freeDiskMb < 5120 ? 0 : freeDiskMb < 20480 ? 1 : 2);
+        }
+        String auto = tier == 0 ? "leggero" : tier == 1 ? "equilibrato" : "spinto";
+        hardwareScanSummary = String.format(Locale.ROOT,
+                "RAM Minecraft max %d MB (allocata %d MB)%s, core %d, disco libero %s",
+                maxHeapMb, totalHeapMb,
+                physicalRamMb > 0 ? ", RAM fisica " + physicalRamMb + " MB" : "",
+                cores,
+                freeDiskMb >= 0 ? freeDiskMb + " MB" : "ignoto");
+        return switch (hardwarePreset) {
+            case "leggero", "equilibrato", "spinto" -> hardwarePreset;
+            case "manuale" -> "manuale";
+            default -> auto; // "auto" e valori non riconosciuti
+        };
+    }
+
+    /**
+     * Applica un preset alle chiavi gestite. Valori prudenti: anche
+     * "spinto" resta sotto i tetti rigidi (budget 15 min, non 60: i
+     * 60 si scelgono solo a mano con hardwarePreset=manuale).
+     */
+    private static void applyHardwarePreset(String preset, Properties props) {
+        // Uno zero esplicito in config e' una scelta dell'utente (pregen
+        // spenta / tetto zero): il preset non la riaccende mai.
+        boolean campsOff = getInt(props, "pregenCamps", -1) == 0;
+        boolean budgetOff = getInt(props, "pregenBudgetMinutes", -1) == 0;
+        boolean capOff = getInt(props, "pregenMaxTotalChunks", -1) == 0;
+        boolean areaCampsOff = getInt(props, "activeAreaMaxCamps", -1) == 0;
+        boolean areaChunksOff = getInt(props, "activeAreaMaxChunks", -1) == 0;
+        switch (preset) {
+            case "leggero" -> {
+                pregenBudgetMinutes = 3;
+                pregenCamps = 6;
+                pregenMaxConcurrentChunks = 1;
+                pregenRingMaxRadiusChunks = 3;
+                pregenResourceMaxRadiusChunks = 10;
+                pregenMaxTotalChunks = 2000;
+                activeAreaMaxCamps = 1;
+                activeAreaMaxChunks = 9;
+                activeAreaRadiusBlocks = 8;
+                maxNpcsPerCamp = 6;
+                preDiscoveryMaxPopulation = 4;
+                lodFarThinkTicks = 200;
+            }
+            case "spinto" -> {
+                pregenBudgetMinutes = 15;
+                pregenCamps = 20;
+                pregenMaxConcurrentChunks = 6;
+                pregenRingMaxRadiusChunks = 8;
+                pregenResourceMaxRadiusChunks = 24;
+                pregenMaxTotalChunks = 15000;
+                activeAreaMaxCamps = 2;
+                activeAreaMaxChunks = 18;
+                activeAreaRadiusBlocks = 16;
+                maxNpcsPerCamp = 14;
+                preDiscoveryMaxPopulation = 8;
+                lodFarThinkTicks = 60;
+            }
+            default -> { // equilibrato: i default prudenti storici
+                pregenBudgetMinutes = 5;
+                pregenCamps = 12;
+                pregenMaxConcurrentChunks = 3;
+                pregenRingMaxRadiusChunks = 6;
+                pregenResourceMaxRadiusChunks = 20;
+                pregenMaxTotalChunks = 10000;
+                activeAreaMaxCamps = 1;
+                activeAreaMaxChunks = 18;
+                activeAreaRadiusBlocks = 12;
+                maxNpcsPerCamp = 10;
+                preDiscoveryMaxPopulation = 6;
+                lodFarThinkTicks = 100;
+            }
+        }
+        if (campsOff) pregenCamps = 0;
+        if (budgetOff) pregenBudgetMinutes = 0;
+        if (capOff) pregenMaxTotalChunks = 0;
+        if (areaCampsOff) activeAreaMaxCamps = 0;
+        if (areaChunksOff) activeAreaMaxChunks = 0;
+        // Specchio alias storici dopo l'override del preset.
+        forceLoadMaxCamps = activeAreaMaxCamps;
+    }
+
     public static void load() {
         Path file = FabricLoader.getInstance().getConfigDir().resolve("npclife.properties");
         Properties props = new Properties();
@@ -156,6 +348,15 @@ public final class NpcLifeConfig {
                 NpcLifeMod.LOGGER.warn("NPC Life: config non leggibile, uso i default", e);
             }
         }
+        String presetSetting = props.getProperty("hardwarePreset", hardwarePreset);
+        hardwarePreset = presetSetting == null ? "auto"
+                : presetSetting.trim().toLowerCase(Locale.ROOT);
+        if (!hardwarePreset.equals("auto") && !hardwarePreset.equals("leggero")
+                && !hardwarePreset.equals("equilibrato") && !hardwarePreset.equals("spinto")
+                && !hardwarePreset.equals("manuale")) {
+            hardwarePreset = "auto"; // valore ignoto: mai crash, si va di auto
+        }
+        resolvedHardwarePreset = scanHardwareAndResolvePreset(file);
         campSpawnEnabled = getBool(props, "campSpawnEnabled", campSpawnEnabled);
         campCheckIntervalTicks = clamp(getInt(props, "campCheckIntervalTicks", campCheckIntervalTicks), 20, 72000);
         campMinTravelBlocks = clamp(getInt(props, "campMinTravelBlocks", campMinTravelBlocks), 32, 4096);
@@ -175,7 +376,21 @@ public final class NpcLifeConfig {
                 clamp(getInt(props, "pregenMaxRadius", pregenMaxRadius), 256, 8192));
         pregenChunksPerCamp = clamp(getInt(props, "pregenChunksPerCamp", pregenChunksPerCamp), 1, 10);
         pregenChunkIntervalTicks = clamp(getInt(props, "pregenChunkIntervalTicks",
-                pregenChunkIntervalTicks), 5, 1200);
+                pregenChunkIntervalTicks), 2, 1200);
+        pregenBudgetMinutes = clamp(getInt(props, "pregenBudgetMinutes",
+                pregenBudgetMinutes), 0, 60); // tetto rigido: max 60 minuti/sessione
+        pregenMaxTotalChunks = clamp(getInt(props, "pregenMaxTotalChunks",
+                pregenMaxTotalChunks), 0, 30000); // tetto assoluto chunk/mondo
+        pregenMaxConcurrentChunks = clamp(getInt(props, "pregenMaxConcurrentChunks",
+                pregenMaxConcurrentChunks), 1, 8);
+        pregenRingMaxRadiusChunks = clamp(getInt(props, "pregenRingMaxRadiusChunks",
+                pregenRingMaxRadiusChunks), 1, 16);
+        pregenResourceMaxRadiusChunks = Math.max(pregenRingMaxRadiusChunks + 1,
+                clamp(getInt(props, "pregenResourceMaxRadiusChunks",
+                        pregenResourceMaxRadiusChunks), 2, 32));
+        pregenMinFreeDiskMb = clamp(getInt(props, "pregenMinFreeDiskMb",
+                pregenMinFreeDiskMb), 256, 10240);
+        pregenBossbar = getBool(props, "pregenBossbar", pregenBossbar);
         preDiscoverySpeedFactor = clampRange(getDouble(props, "preDiscoverySpeedFactor",
                 preDiscoverySpeedFactor), 0.01, 1.0, preDiscoverySpeedFactor);
         preDiscoveryTurnTicks = clamp(getInt(props, "preDiscoveryTurnTicks",
@@ -222,8 +437,27 @@ public final class NpcLifeConfig {
         startingWalletEmeralds = clamp(getIntAlias(props, "startingWalletEmeralds", "startingWallet",
                 startingWalletEmeralds), 0, 64);
 
+        // Preset hardware: se attivo vince sulle chiavi gestite (per
+        // personalizzarle: hardwarePreset=manuale). Log chiaro con
+        // scansione, consiglio e come cambiare: solo locale.
+        if (!resolvedHardwarePreset.equals("manuale")) {
+            applyHardwarePreset(resolvedHardwarePreset, props);
+        }
+        NpcLifeMod.LOGGER.info("NPC Life hardware (solo locale, nessun dato inviato): {}. "
+                        + "Preset {} (hardwarePreset={}): pregen budget {} min, {} campi, "
+                        + "{} chunk concorrenti, anelli raggio {} chunk, tetto {} chunk; "
+                        + "area attiva max {} campi/{} chunk raggio {} blocchi, max {} NPC/campo. "
+                        + "Per cambiare: hardwarePreset=auto|leggero|equilibrato|spinto|manuale "
+                        + "in config/npclife.properties (manuale = valori tuoi, fino a 60 min).",
+                hardwareScanSummary, resolvedHardwarePreset, hardwarePreset,
+                pregenBudgetMinutes, pregenCamps, pregenMaxConcurrentChunks,
+                pregenRingMaxRadiusChunks, pregenMaxTotalChunks,
+                activeAreaMaxCamps, activeAreaMaxChunks, activeAreaRadiusBlocks,
+                maxNpcsPerCamp);
+
         // Riscrive il file con tutti i valori correnti (cosi' Alex vede le opzioni).
         Properties out = new Properties();
+        out.setProperty("hardwarePreset", hardwarePreset);
         out.setProperty("campSpawnEnabled", Boolean.toString(campSpawnEnabled));
         out.setProperty("campCheckIntervalTicks", Integer.toString(campCheckIntervalTicks));
         out.setProperty("campMinTravelBlocks", Integer.toString(campMinTravelBlocks));
@@ -238,6 +472,13 @@ public final class NpcLifeConfig {
         out.setProperty("pregenMaxRadius", Integer.toString(pregenMaxRadius));
         out.setProperty("pregenChunksPerCamp", Integer.toString(pregenChunksPerCamp));
         out.setProperty("pregenChunkIntervalTicks", Integer.toString(pregenChunkIntervalTicks));
+        out.setProperty("pregenBudgetMinutes", Integer.toString(pregenBudgetMinutes));
+        out.setProperty("pregenMaxTotalChunks", Integer.toString(pregenMaxTotalChunks));
+        out.setProperty("pregenMaxConcurrentChunks", Integer.toString(pregenMaxConcurrentChunks));
+        out.setProperty("pregenRingMaxRadiusChunks", Integer.toString(pregenRingMaxRadiusChunks));
+        out.setProperty("pregenResourceMaxRadiusChunks", Integer.toString(pregenResourceMaxRadiusChunks));
+        out.setProperty("pregenMinFreeDiskMb", Integer.toString(pregenMinFreeDiskMb));
+        out.setProperty("pregenBossbar", Boolean.toString(pregenBossbar));
         out.setProperty("preDiscoverySpeedFactor", Double.toString(preDiscoverySpeedFactor));
         out.setProperty("preDiscoveryTurnTicks", Integer.toString(preDiscoveryTurnTicks));
         out.setProperty("preDiscoveryMaxPopulation", Integer.toString(preDiscoveryMaxPopulation));
