@@ -1,5 +1,7 @@
 package it.alex.npclife.family;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -44,7 +46,7 @@ public final class FamilyRules {
      */
     public static double unionChance(float aLikesB, float bLikesA) {
         double avg = (aLikesB + bLikesA) / 2.0;
-        if (avg < FamilyConfig.courtshipThreshold) return 0;
+        if (!Double.isFinite(avg) || avg < FamilyConfig.courtshipThreshold) return 0;
         // 60 -> 0.25/giorno, 100 -> 0.65/giorno: giorni, non secondi.
         return Math.min(0.85, 0.25 + (avg - FamilyConfig.courtshipThreshold) / 100.0);
     }
@@ -81,8 +83,12 @@ public final class FamilyRules {
         long cooldownTicks = (long) (FamilyConfig.childCooldownDays * TICKS_PER_DAY);
         if (a.lastChildTick >= 0 && nowTick - a.lastChildTick < cooldownTicks) return false;
         if (b.lastChildTick >= 0 && nowTick - b.lastChildTick < cooldownTicks) return false;
-        if (a.childIds.size() >= FamilyConfig.maxChildrenPerCouple) return false;
-        if (b.childIds.size() >= FamilyConfig.maxChildrenPerCouple) return false;
+        // Tetto figli DELLA COPPIA CORRENTE (config: "per coppia"): contano
+        // solo i figli registrati a entrambi i genitori. Figli di una
+        // relazione precedente (vedovo che si risposa) non bloccano per
+        // sempre le nascite con il nuovo partner; il tetto popolazione del
+        // campo resta il freno anti-sovrappopolazione.
+        if (childrenOfCouple(a, b) >= FamilyConfig.maxChildrenPerCouple) return false;
         // Anti-sovrappopolazione: tetto campo (bambini inclusi), letti, cibo.
         if (camp.population() >= camp.populationCap()) return false;
         if (camp.freeBeds() < 1) return false;
@@ -100,6 +106,23 @@ public final class FamilyRules {
         if (a == null || b == null || aId == null || bId == null) return false;
         if (!bId.equals(a.partnerId) || !aId.equals(b.partnerId)) return false;
         return canHaveChild(a, b, nowTick, camp, bothHealthyAndFed);
+    }
+
+    /**
+     * Figli della coppia corrente: id presenti in entrambe le liste
+     * (alla nascita addChild viene chiamato su entrambi i genitori).
+     * Deduplicato; 0 se uno dei due dati manca.
+     */
+    public static int childrenOfCouple(FamilyData a, FamilyData b) {
+        if (a == null || b == null) return 0;
+        Set<UUID> aChildren = new HashSet<>(a.childIds);
+        aChildren.remove(null);
+        int count = 0;
+        Set<UUID> counted = new HashSet<>();
+        for (UUID childId : b.childIds) {
+            if (childId != null && aChildren.contains(childId) && counted.add(childId)) count++;
+        }
+        return count;
     }
 
     /** In lutto: niente nuove decisioni familiari pesanti (coppie, nascite). */
