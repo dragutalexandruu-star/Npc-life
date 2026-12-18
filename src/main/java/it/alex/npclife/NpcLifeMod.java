@@ -23,6 +23,7 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.item.CreativeModeTabs;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.SpawnEggItem;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.levelgen.Heightmap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,6 +87,11 @@ public class NpcLifeMod implements ModInitializer {
                                 .requires(source -> source.hasPermission(2))
                                 .executes(context -> {
                                     var player = context.getSource().getPlayerOrException();
+                                    if (context.getSource().getLevel().dimension() != Level.OVERWORLD) {
+                                        context.getSource().sendFailure(Component.literal(
+                                                "Gli accampamenti esistono solo in overworld."));
+                                        return 0;
+                                    }
                                     boolean ok = CampManager.trySpawnCampNear(
                                             context.getSource().getLevel(), player);
                                     context.getSource().sendSuccess(() -> Component.literal(ok
