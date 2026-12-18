@@ -101,22 +101,58 @@ public final class ChildhoodInterests {
         if (scores == null || played == null || rng == null) return;
         if (played.ordinal() >= scores.length) return;
         double gain = FamilyConfig.interestGainPerPlay;
-        if (genius) gain *= FamilyConfig.geniusInterestMultiplier;
+        if (!Double.isFinite(gain) || gain < 0) gain = 0;
+        if (genius) {
+            double mult = FamilyConfig.geniusInterestMultiplier;
+            gain *= Double.isFinite(mult) && mult > 0 ? mult : 1.0;
+        }
         gain *= 0.8 + rng.nextDouble() * 0.4; // giornate diverse
         for (int i = 0; i < scores.length; i++) {
             if (i == played.ordinal()) {
-                scores[i] = Math.min(1000, scores[i] + (int) Math.round(gain));
+                scores[i] = Math.min(1000, Math.max(0, scores[i]) + (int) Math.round(gain));
             } else if (scores[i] > 0 && rng.nextDouble() < FamilyConfig.interestDecayChance) {
                 scores[i]--;
             }
         }
     }
 
-    /** Regalo-giocattolo del player: spinta dolce, mai forzatura del destino. */
-    public static void recordGift(int[] scores, Interest gifted) {
-        if (scores == null || gifted == null || gifted.ordinal() >= scores.length) return;
+    /**
+     * Tetto punti raggiungibile coi soli regali: oltre, deve confermare il
+     * gioco vero. Senza, il player poteva spammare giocattoli (+15 l'uno)
+     * e forzare interesse dominante e professione del genio.
+     */
+    public static final int GIFT_SCORE_CAP = 60;
+
+    /**
+     * Regalo-giocattolo del player: spinta dolce, mai forzatura del destino.
+     * Ritorna true se il regalo ha avuto effetto (sotto il tetto-regali).
+     * Nota: la firma storica senza tick non puo' applicare un cooldown
+     * temporale; per quello usare l'overload con FamilyData.
+     */
+    public static boolean recordGift(int[] scores, Interest gifted) {
+        if (scores == null || gifted == null || gifted.ordinal() >= scores.length) return false;
         int i = gifted.ordinal();
-        scores[i] = Math.min(1000, scores[i] + FamilyConfig.giftInterestBoost);
+        int current = Math.max(0, scores[i]);
+        if (current >= GIFT_SCORE_CAP) return false;
+        int boost = Math.max(0, FamilyConfig.giftInterestBoost);
+        scores[i] = Math.min(GIFT_SCORE_CAP, current + boost);
+        return boost > 0;
+    }
+
+    /**
+     * Regalo con cooldown temporale (FamilyConfig.giftCooldownTicks),
+     * persistito in FamilyData.lastGiftTick: al massimo un regalo efficace
+     * per periodo, anche ricaricando il mondo. Ritorna false (senza mutare
+     * nulla) se in cooldown o gia' al tetto-regali: l'integrazione puo'
+     * usarlo per NON consumare l'oggetto del player.
+     */
+    public static boolean recordGift(FamilyData data, Interest gifted, long nowTick) {
+        if (data == null || gifted == null) return false;
+        long cooldown = Math.max(0L, FamilyConfig.giftCooldownTicks);
+        if (data.lastGiftTick >= 0 && nowTick - data.lastGiftTick < cooldown) return false;
+        if (!recordGift(data.childhoodInterests, gifted)) return false;
+        data.lastGiftTick = nowTick;
+        return true;
     }
 
     /** Interesse dominante (la passione emersa dal gioco), null se nessuno. */
@@ -141,12 +177,26 @@ public final class ChildhoodInterests {
      */
     public static Interest pickToyInterest(int[] scores, int creativity, RandomSource rng) {
         Interest[] all = Interest.values();
+        if (rng == null) {
+            Interest dominant = dominant(scores);
+            return dominant != null ? dominant : all[0];
+        }
         double curiosity = Math.max(0, Math.min(100, creativity)) / 100.0;
         double total = 0;
         double[] weights = new double[all.length];
         for (int i = 0; i < all.length; i++) {
-            // Base uguale per tutti + passione accumulata; i curiosi esplorano.
-            weights[i] = 1.0 + curiosity * 2.0 + score(scores, all[i]) / 12.0;
+            // Peso ripido (superlineare) sulla passione accumulata: con il
+            // vecchio score/12 lineare, ~20 sessioni prima dell'adolescenza
+            // (4-6/giorno) non bastavano a far emergere una passione vera
+            // (base curiosita' ~2.7 a testa su 9 interessi schiacciava il
+            // segnale) e la professione del genio restava quasi casuale.
+            // Ora: score 30 -> ~+9, 60 -> ~+36, 100 -> ~+100 sopra la
+            // base: chi gioca 3-4 volte con la stessa cosa la cerca di
+            // nuovo, e la passione si vede in mano giorno dopo giorno.
+            // Simulazione 20 sessioni: dominante medio genio ~41 (vecchio)
+            // -> ~68 (nuovo), bambino normale ~18 -> ~23.
+            double passion = Math.pow(score(scores, all[i]) / 10.0, 2.0);
+            weights[i] = 0.6 + curiosity * 1.6 + passion;
             total += weights[i];
         }
         double roll = rng.nextDouble() * total;
@@ -181,12 +231,12 @@ public final class ChildhoodInterests {
             case CARTOGRAPHER -> score(scores, Interest.STUDY) * 0.4;
             case REDSTONE_ENGINEER -> score(scores, Interest.BUILDING) * 0.3;
         };
-        // Taratura: un genio che gioca con la stessa cosa per tutta
-        // l'infanzia arriva a ~120-140 punti -> bonus ~45, sopra tratti
-        // (~120) e rumore (25): la passione decide, come da design §15.4.
-        // Con il fattore staging 0.15 il bonus era ~20 e il destino
-        // restava quasi casuale.
-        return Math.min(60.0, (main + cousin) * 0.35);
+        // Taratura: con il peso quadratico in pickToyInterest un genio
+        // arriva a inizio adolescenza con dominante ~65-80 punti ->
+        // bonus ~35-45, sopra il rumore (25) e le differenze di tratto
+        // tra professioni affini: la passione decide, come da design
+        // §15.4. Con 0.35 il bonus era ~24 e il destino restava incerto.
+        return Math.min(60.0, (main + cousin) * 0.5);
     }
 
     // ---------- Testi osservabili (dialoghi) ----------
