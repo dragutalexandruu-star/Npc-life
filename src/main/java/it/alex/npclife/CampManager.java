@@ -792,7 +792,7 @@ public final class CampManager {
         }
 
         Set<Long> owned = registry.ownedForcedChunks();
-        var actuallyForced = level.getForceLoadedChunks();
+        var actuallyForced = level.getForcedChunks();
         // Rilascia i nostri chunk non più desiderati (mai quelli del player:
         // non sono in owned, quindi non li tocchiamo).
         for (long packed : owned) {
