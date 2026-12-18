@@ -94,6 +94,7 @@ public final class PriceCatalog {
             input(Items.PAPER, 0.25, 8, 32));
 
     public static List<Offer> offersFor(BusinessData.Sector sector) {
+        if (sector == null) return GENERAL;
         return switch (sector) {
             case BAKERY -> BAKERY;
             case BUILDING -> BUILDING;
@@ -137,7 +138,7 @@ public final class PriceCatalog {
 
     /** Marchio leggibile dal player (design §3): "Panetteria di Marco". */
     public static String brandName(String ownerName, BusinessData.Sector sector) {
-        String kind = switch (sector) {
+        String kind = switch (sector == null ? BusinessData.Sector.GENERAL : sector) {
             case BAKERY -> "Panetteria";
             case BUILDING -> "Materiali";
             case HARDWARE -> "Ferramenta";
