@@ -7,10 +7,15 @@ import it.alex.npclife.economy.EconomyService;
 import it.alex.npclife.economy.NpcEconomyData;
 import it.alex.npclife.economy.PriceCatalog;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,9 +28,11 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.tags.BiomeTags;
+import net.minecraft.world.BossEvent;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.npc.AbstractVillager;
@@ -35,6 +42,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
 
 /**
@@ -52,10 +60,13 @@ import net.minecraft.world.phys.AABB;
  *   fuori dall'area attiva e dai chunk caricati la vita è in pausa, come i
  *   villager vanilla.
  * - Arrivi di viandanti a piedi dal bordo del campo (migrazione leggera).
- * - PRE-GENERAZIONE (idea Alex, vedi PREGEN.md): all'avvio del mondo, in
- *   background e un chunk alla volta, nascono campi gia' spawnati sparsi in
- *   un anello intorno allo spawn (default 12, max 30), generando subito
- *   ~3x3 chunk ciascuno: caricamento iniziale piu' lento, dopo meno fatica.
+ * - PRE-GENERAZIONE a budget tempo (idea Alex, vedi PREGEN.md): in
+ *   background, ticket asincroni in lotti piccoli e pacing adattivo,
+ *   priorita' campi sparsi intorno allo spawn -> anelli intorno ai
+ *   campi -> collegamenti (solo chunk del percorso) -> aree risorse.
+ *   Default prudente 5 minuti/sessione (max 60, preset hardware),
+ *   bossbar + comandi /npc pregen stop|resume|status, watchdog
+ *   MSPT/memoria/disco, tetto assoluto chunk, stato persistito.
  *   Prima della scoperta vivono MOLTO lentamente: area attiva a rotazione
  *   round-robin (UN campo pre-generato alla volta, mai tutti insieme) +
  *   ritmo NPC scalato (preDiscoverySpeedFactor) + tetti bassi. Alla
@@ -85,8 +96,34 @@ public final class CampManager {
     private static final long PREGEN_CHUNK_TIMEOUT_TICKS = 1200; // 60s
     private static PregenCandidate pregenCandidate = null;
     private static long pregenNextChunkTick = 0;
-    private static boolean pregenEstimateLogged = false;
-    private static boolean pregenDoneLogged = false;
+    /** Chunk coda (anelli/collegamenti/risorse) in volo: packed -> tick richiesta. */
+    private static final Map<Long, Long> pregenInFlight = new HashMap<>();
+    /** Chunk gia' richiesti/completati in questa run (niente doppioni). */
+    private static final Set<Long> pregenDoneThisRun = new HashSet<>();
+    /** Tick dei completamenti recenti (velocita' chunk/min misurata). */
+    private static final ArrayDeque<Long> pregenCompletionTicks = new ArrayDeque<>();
+    private static ServerBossEvent pregenBossbar = null;
+    private static boolean pregenAnnouncedThisRun = false;
+    private static boolean pregenBudgetAnnounced = false;
+    private static boolean pregenCapAnnounced = false;
+    private static boolean pregenDoneAnnounced = false;
+    private static boolean pregenDiskWarned = false;
+    private static long pregenLastActiveNanos = 0;
+    private static long pregenBudgetAccumNanos = 0;
+    private static long pregenLastStateSaveTick = 0;
+    private static long pregenLastProgressTick = 0;
+    private static long pregenLastDiskCheckTick = 0;
+    private static long pregenLastSlowHandlerLogTick = 0;
+    private static long pregenFreeDiskMb = -1;
+    private static boolean hardwareMessageSent = false;
+    // Watchdog / auto-degradazione (pregen + area attiva).
+    private static long watchdogLastTickNanos = 0;
+    private static double tickPeriodEmaMs = 50.0;
+    private static double memoryUsedRatio = 0;
+    private static long memoryFreeMb = Long.MAX_VALUE;
+    private static long memoryCriticalTicks = 0;
+    private static int watchdogLevel = 0;
+    private static long watchdogLastLogTick = 0;
 
     /** Candidato campo pre-generato in costruzione (uno alla volta). */
     private static final class PregenCandidate {
@@ -128,13 +165,56 @@ public final class CampManager {
             // candidato riparte pulito, progresso/tentativi sono nel registro.
             pregenCandidate = null;
             pregenNextChunkTick = 0;
-            pregenEstimateLogged = false;
-            pregenDoneLogged = false;
+            pregenInFlight.clear();
+            pregenDoneThisRun.clear();
+            pregenCompletionTicks.clear();
+            hidePregenBossbar();
+            pregenAnnouncedThisRun = false;
+            pregenBudgetAnnounced = false;
+            pregenCapAnnounced = false;
+            pregenDoneAnnounced = false;
+            pregenDiskWarned = false;
+            pregenLastActiveNanos = 0;
+            pregenBudgetAccumNanos = 0;
+            pregenLastStateSaveTick = 0;
+            pregenLastProgressTick = 0;
+            pregenLastDiskCheckTick = 0;
+            pregenFreeDiskMb = -1;
+            hardwareMessageSent = false;
+            watchdogLastTickNanos = 0;
+            tickPeriodEmaMs = 50.0;
+            memoryCriticalTicks = 0;
+            watchdogLevel = 0;
+        });
+        // Primo player: riassunto hardware/preset in chat (solo locale).
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            if (hardwareMessageSent) return;
+            hardwareMessageSent = true;
+            ServerPlayer player = handler.player;
+            player.sendSystemMessage(Component.literal("[NPC Life] Hardware (solo locale, "
+                    + "nessun dato inviato): " + NpcLifeConfig.hardwareScanSummary
+                    + ". Preset " + NpcLifeConfig.resolvedHardwarePreset
+                    + " (hardwarePreset=" + NpcLifeConfig.hardwarePreset + ")."));
+            player.sendSystemMessage(Component.literal("[NPC Life] Pre-generazione: budget "
+                    + NpcLifeConfig.pregenBudgetMinutes + " min, " + NpcLifeConfig.pregenCamps
+                    + " campi, poi anelli/collegamenti/risorse. /npc pregen status|stop|resume "
+                    + "(permesso 2). Per scegliere: hardwarePreset=auto|leggero|equilibrato|"
+                    + "spinto|manuale in config/npclife.properties."));
+        });
+        // Chiusura pulita: stato pregen salvato subito (cursore/budget).
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            hidePregenBossbar();
+            try {
+                savePregenState(server.overworld());
+            } catch (RuntimeException ignored) {
+                // In chiusura non si deve mai bloccare lo stop del server.
+            }
         });
     }
 
     private static void onServerTick(MinecraftServer server) {
         tickCounter++;
+        sampleWatchdog();
         ServerLevel overworld = server.overworld();
 
         // Pre-generazione progressiva: polling leggero ogni tick (un solo
@@ -233,66 +313,238 @@ public final class CampManager {
 
     // ================= Pre-generazione accampamenti =================
 
-    /**
-     * Generazione progressiva in background: un candidato alla volta, un
-     * chunk alla volta (ticket raggio 0, generazione asincrona vanilla sui
-     * worker thread), pacing da config. Mai blocco del server thread, mai
-     * oltre pregenMaxRadius, solo overworld, solo con player online.
-     * Il terreno generato si salva da solo allo scarico dei chunk (ticket
-     * rimossi a candidato finito) e non viene mai rigenerato: al riavvio
-     * il registro sa quanti campi esistono e quanti tentativi sono stati
-     * spesi. Vedi PREGEN.md per costi/benefici onesti.
-     */
+    // ================= Pre-generazione a budget tempo =================
+    // Priorita' (idea Alex, vedi PREGEN.md): 1) campi pre-generati,
+    // 2) anelli di chunk intorno ai campi (raggio crescente), 3)
+    // collegamenti tra campi e spawn (SOLO generazione dei chunk del
+    // percorso, nessuna strada fisica), 4) aree risorse sparse oltre
+    // gli anelli. Budget tempo configurabile (default 5 min, max 60):
+    // in quel tempo si genera il piu' possibile, poi ci si ferma e il
+    // mondo resta giocabile con quanto generato (fallback parziale).
+    // Sicurezza anti-crash: ticket asincroni vanilla in lotti piccoli
+    // (max pregenMaxConcurrentChunks in volo), pacing adattivo su
+    // MSPT/memoria misurati, watchdog che rallenta/ferma, controllo
+    // disco, tetto assoluto chunk, stato persistito nel registro e
+    // salvato spesso (ripresa dopo chiusura/crash senza rigenerare
+    // tutto e senza azzerare il budget). Mai blocco lungo del main
+    // thread: qui si aggiungono ticket e si fa polling leggero.
+
+    private static String pregenPhaseName(int phase) {
+        return switch (phase) {
+            case CampRegistry.PREGEN_PHASE_CAMPS -> "campi";
+            case CampRegistry.PREGEN_PHASE_RINGS -> "anelli intorno ai campi";
+            case CampRegistry.PREGEN_PHASE_LINKS -> "collegamenti tra campi";
+            case CampRegistry.PREGEN_PHASE_RESOURCES -> "aree risorse";
+            default -> "completata";
+        };
+    }
+
     private static void tickPregen(MinecraftServer server, ServerLevel level) {
-        if (level.dimension() != Level.OVERWORLD) return;
-        int target = NpcLifeConfig.pregenCamps;
-        if (target <= 0) {
-            if (pregenCandidate != null) abortPregenCandidate(level, "pregenCamps=0 in config");
-            return;
+        long startNanos = System.nanoTime();
+        try {
+            tickPregenInner(server, level);
+        } finally {
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            if (elapsedMs > 15 && tickCounter - pregenLastSlowHandlerLogTick > 1200) {
+                // Il nostro handler non deve mai bloccare il main thread:
+                // se succede lo segnaliamo e rallentiamo le richieste.
+                pregenLastSlowHandlerLogTick = tickCounter;
+                pregenNextChunkTick = Math.max(pregenNextChunkTick, tickCounter + 200);
+                NpcLifeMod.LOGGER.warn("NPC Life pregen: handler lento ({} ms), "
+                        + "rallento le richieste chunk", elapsedMs);
+            }
         }
+    }
+
+    private static void tickPregenInner(MinecraftServer server, ServerLevel level) {
+        if (level.dimension() != Level.OVERWORLD) return;
         CampRegistry registry = CampRegistry.get(level);
-        int existing = registry.pregeneratedCount();
-        if (existing >= target) {
-            if (pregenCandidate != null) abortPregenCandidate(level, "target raggiunto");
-            if (!pregenDoneLogged && pregenEstimateLogged) {
-                pregenDoneLogged = true;
-                NpcLifeMod.LOGGER.info("NPC Life pregen: completata, {} campi pre-generati "
-                        + "intorno allo spawn ({} tentativi candidato). Vivono lentamente "
-                        + "a rotazione finche' non li scopri.", existing, registry.pregenAttempts());
+        int target = NpcLifeConfig.pregenCamps;
+        long budgetSeconds = (long) NpcLifeConfig.pregenBudgetMinutes * 60L;
+
+        // Config alzata dopo il completamento (piu' campi richiesti):
+        // si riapre la fase campi; budget/tetto restano quelli persistiti.
+        if (registry.pregenPhase() == CampRegistry.PREGEN_PHASE_DONE
+                && target > registry.pregeneratedCount() && !registry.pregenPaused()) {
+            registry.setPregenPhase(CampRegistry.PREGEN_PHASE_CAMPS);
+            pregenDoneAnnounced = false;
+            NpcLifeMod.LOGGER.info("NPC Life pregen: target campi alzato a {}, "
+                    + "riapro la fase campi (budget residuo {}s)",
+                    target, Math.max(0, budgetSeconds - registry.pregenBudgetUsedSeconds()));
+        }
+
+        if (registry.pregenPhase() != CampRegistry.PREGEN_PHASE_DONE
+                && registry.pregenPhase() != CampRegistry.PREGEN_PHASE_CAMPS
+                && target > registry.pregeneratedCount()
+                && registry.pregenExhaustedForTarget() < target
+                && !registry.pregenPaused()) {
+            // Target campi alzato a piano in corso: i campi hanno priorita'.
+            registry.setPregenPhase(CampRegistry.PREGEN_PHASE_CAMPS);
+            NpcLifeMod.LOGGER.info("NPC Life pregen: target campi {} sopra gli esistenti {}, "
+                    + "torno alla fase campi", target, registry.pregeneratedCount());
+        }
+        boolean sessionPossible = target > 0 && budgetSeconds > 0
+                && registry.pregenPhase() != CampRegistry.PREGEN_PHASE_DONE;
+        if (!sessionPossible || registry.pregenPaused()) {
+            releaseAllPregenTickets(level);
+            hidePregenBossbar();
+            pregenLastActiveNanos = 0;
+            if (registry.pregenPhase() == CampRegistry.PREGEN_PHASE_DONE && !pregenDoneAnnounced
+                    && pregenAnnouncedThisRun) {
+                pregenDoneAnnounced = true;
+                announcePregen(server, "Pre-generazione completata: " + registry.pregeneratedCount()
+                        + " campi, " + registry.pregenChunksRequested() + " chunk richiesti in totale.");
+                savePregenState(level);
             }
             return;
         }
-        if (registry.pregenExhaustedForTarget() >= target) return; // gia' rinunciato per questo target
         if (server.getPlayerList().getPlayers().isEmpty()) {
-            // A server vuoto non si genera nulla e non si tengono chunk caricati.
-            if (pregenCandidate != null) abortPregenCandidate(level, "nessun player online");
+            // A server vuoto non si genera nulla, non si tengono chunk
+            // caricati e il budget NON si consuma.
+            releaseAllPregenTickets(level);
+            hidePregenBossbar();
+            pregenLastActiveNanos = 0;
             return;
         }
-        if (!pregenEstimateLogged) {
-            pregenEstimateLogged = true;
-            int remaining = target - existing;
-            int chunks = remaining * NpcLifeConfig.pregenChunksPerCamp;
-            long pacingSeconds = (long) chunks * NpcLifeConfig.pregenChunkIntervalTicks / 20L;
-            // Stima disco onesta: chunk pieno overworld compresso ~10-25 KB,
-            // piu' chunk di dipendenza a status parziale intorno a ogni campo.
-            NpcLifeMod.LOGGER.info("NPC Life pregen: {} campi da pre-generare intorno allo spawn "
-                            + "(anello {}-{} blocchi, {} chunk pieni/campo = {} chunk, uno ogni {} tick: "
-                            + "almeno ~{}s di pacing, in pratica alcuni minuti). Disco stimato ~{}-{} MB "
-                            + "piu' dipendenze. pregenCamps=0 per spegnere.",
-                    remaining, NpcLifeConfig.pregenMinDistanceFromSpawn, NpcLifeConfig.pregenMaxRadius,
-                    NpcLifeConfig.pregenChunksPerCamp, chunks, NpcLifeConfig.pregenChunkIntervalTicks,
-                    pacingSeconds,
-                    String.format(java.util.Locale.ROOT, "%.1f", chunks * 10.0 / 1024.0),
-                    String.format(java.util.Locale.ROOT, "%.1f", chunks * 25.0 / 1024.0));
+        if (registry.pregenChunksRequested() >= NpcLifeConfig.pregenMaxTotalChunks) {
+            releaseAllPregenTickets(level);
+            hidePregenBossbar();
+            pregenLastActiveNanos = 0;
+            if (!pregenCapAnnounced) {
+                pregenCapAnnounced = true;
+                announcePregen(server, "Pre-generazione fermata: tetto assoluto chunk raggiunto ("
+                        + registry.pregenChunksRequested() + "/" + NpcLifeConfig.pregenMaxTotalChunks
+                        + "). Mondo giocabile con quanto generato; alza pregenMaxTotalChunks "
+                        + "in config (hardwarePreset=manuale) per continuare.");
+                savePregenState(level);
+            }
+            return;
+        }
+        if (registry.pregenBudgetUsedSeconds() >= budgetSeconds) {
+            releaseAllPregenTickets(level);
+            hidePregenBossbar();
+            pregenLastActiveNanos = 0;
+            if (!pregenBudgetAnnounced) {
+                pregenBudgetAnnounced = true;
+                announcePregen(server, "Pre-generazione: budget tempo esaurito ("
+                        + NpcLifeConfig.pregenBudgetMinutes + " min, fase "
+                        + pregenPhaseName(registry.pregenPhase()) + ", "
+                        + registry.pregenChunksRequested() + " chunk richiesti). "
+                        + "Mondo giocabile con quanto generato; /npc pregen resume "
+                        + "concede un nuovo budget, /npc pregen status per i dettagli.");
+                savePregenState(level);
+            }
+            return;
+        }
+
+        // Watchdog disco/memoria critica: puo' mettere in pausa persistita.
+        if (!checkPregenDiskAndMemory(server, level, registry)) {
+            releaseAllPregenTickets(level);
+            hidePregenBossbar();
+            pregenLastActiveNanos = 0;
+            return;
+        }
+
+        if (!pregenAnnouncedThisRun) {
+            pregenAnnouncedThisRun = true;
+            pregenLastProgressTick = tickCounter;
+            long remainingBudget = budgetSeconds - registry.pregenBudgetUsedSeconds();
+            long planChunks = estimatePregenPlanChunks(registry);
+            announcePregen(server, "Pre-generazione avviata (preset " + NpcLifeConfig.resolvedHardwarePreset
+                    + "): fase " + pregenPhaseName(registry.pregenPhase())
+                    + ", budget residuo ~" + (remainingBudget / 60) + " min, piano residuo stimato ~"
+                    + planChunks + " chunk (~" + diskEstimateText(planChunks) + " disco), disco libero "
+                    + (pregenFreeDiskMb >= 0 ? pregenFreeDiskMb + " MB" : "ignoto")
+                    + ". /npc pregen stop per interrompere, status per i dettagli.");
+        }
+
+        // Budget in tempo reale attivo (watchdog in cooldown duro escluso).
+        boolean watchdogCooldown = watchdogLevel >= 2;
+        if (!watchdogCooldown) {
+            long now = System.nanoTime();
+            if (pregenLastActiveNanos > 0) {
+                pregenBudgetAccumNanos += Math.min(now - pregenLastActiveNanos, 250_000_000L);
+                long wholeSeconds = pregenBudgetAccumNanos / 1_000_000_000L;
+                if (wholeSeconds > 0) {
+                    pregenBudgetAccumNanos -= wholeSeconds * 1_000_000_000L;
+                    registry.setPregenBudgetUsedSeconds(
+                            registry.pregenBudgetUsedSeconds() + wholeSeconds);
+                }
+            }
+            pregenLastActiveNanos = now;
+        } else {
+            pregenLastActiveNanos = 0; // in cooldown il budget non si consuma
+        }
+
+        // Salvataggio frequente dello stato (file piccolo, ~ogni 30s):
+        // dopo un crash si ripete al massimo l'ultimo lotto di chunk.
+        if (tickCounter - pregenLastStateSaveTick >= 600) {
+            pregenLastStateSaveTick = tickCounter;
+            savePregenState(level);
+        }
+        if (tickCounter % 20 == 0) updatePregenBossbar(server, registry);
+        if (tickCounter - pregenLastProgressTick >= 1200) {
+            pregenLastProgressTick = tickCounter;
+            announcePregen(server, pregenStatusText(server, registry));
+        }
+
+        if (watchdogCooldown) return; // niente nuove richieste sotto pressione
+
+        // Avanzamento fasi con priorita': campi -> anelli -> collegamenti
+        // -> risorse -> finito. Al massimo poche transizioni per tick.
+        for (int transition = 0; transition < 4; transition++) {
+            int phase = registry.pregenPhase();
+            boolean phaseComplete;
+            if (phase == CampRegistry.PREGEN_PHASE_CAMPS) {
+                phaseComplete = tickPregenCamps(server, level, registry, target);
+            } else if (phase == CampRegistry.PREGEN_PHASE_DONE) {
+                return;
+            } else {
+                phaseComplete = tickPregenQueue(server, level, registry);
+            }
+            if (!phaseComplete) return;
+            if (!pregenInFlight.isEmpty() || pregenCandidate != null) return;
+            int next = phase + 1;
+            // Senza campi pre-generati le fasi intorno ai campi non esistono.
+            if (next != CampRegistry.PREGEN_PHASE_DONE && pregeneratedCampsSorted(registry).isEmpty()) {
+                next = CampRegistry.PREGEN_PHASE_DONE;
+            }
+            registry.setPregenPhase(next);
+            savePregenState(level);
+            NpcLifeMod.LOGGER.info("NPC Life pregen: fase {} completata, passo a {} "
+                            + "({} chunk richiesti, budget usato {}s)",
+                    pregenPhaseName(phase), pregenPhaseName(next),
+                    registry.pregenChunksRequested(), registry.pregenBudgetUsedSeconds());
+            if (next == CampRegistry.PREGEN_PHASE_DONE) return;
+        }
+    }
+
+    /**
+     * Fase campi (logica storica): un candidato alla volta, un chunk
+     * alla volta, controllo terreno precoce sul chunk centrale.
+     * Ritorna true quando la fase e' finita (target raggiunto o
+     * tentativi esauriti in modo persistito).
+     */
+    private static boolean tickPregenCamps(MinecraftServer server, ServerLevel level,
+                                           CampRegistry registry, int target) {
+        int existing = registry.pregeneratedCount();
+        if (existing >= target) {
+            if (pregenCandidate != null) abortPregenCandidate(level, "target raggiunto");
+            return true;
+        }
+        if (registry.pregenExhaustedForTarget() >= target) {
+            // Gia' rinunciato per questo target: si passa agli anelli
+            // intorno ai campi esistenti (o si finisce se non ce ne sono).
+            return true;
         }
         if (pregenCandidate == null) {
-            if (tickCounter < pregenNextChunkTick) return; // cooldown tra candidati
+            if (tickCounter < pregenNextChunkTick) return false; // cooldown tra candidati
             if (registry.camps().size() >= CampRegistry.MAX_REGISTERED_CAMPS) {
                 registry.markPregenExhausted(target);
                 NpcLifeMod.LOGGER.warn("NPC Life pregen: registro campi pieno ({}), "
-                        + "pre-generazione fermata a {}/{} campi",
+                                + "fase campi fermata a {}/{} campi",
                         CampRegistry.MAX_REGISTERED_CAMPS, existing, target);
-                return;
+                return true;
             }
             int maxAttempts = target * PREGEN_MAX_ATTEMPTS_PER_CAMP;
             if (registry.pregenAttempts() >= maxAttempts) {
@@ -302,7 +554,7 @@ public final class CampManager {
                                 + "Alza pregenCamps in config per riprovare.",
                         maxAttempts, NpcLifeConfig.pregenMinDistanceFromSpawn,
                         NpcLifeConfig.pregenMaxRadius, existing, target);
-                return;
+                return true;
             }
             PregenCandidate candidate = pickPregenCandidate(level, registry, existing, target);
             registry.recordPregenAttempt(); // anche se nessun punto idoneo: budget finito
@@ -310,7 +562,7 @@ public final class CampManager {
                 pregenNextChunkTick = tickCounter + 1200; // riprova tra un minuto, senza generare
                 NpcLifeMod.LOGGER.debug("NPC Life pregen: nessun punto candidato idoneo "
                         + "(bioma/distanza/bordo), riprovo tra 60s");
-                return;
+                return false;
             }
             pregenCandidate = candidate;
             NpcLifeMod.LOGGER.info("NPC Life pregen: candidato campo {}/{} a {} {} "
@@ -323,14 +575,15 @@ public final class CampManager {
             if (level.hasChunk(pending.x, pending.z)) {
                 candidate.pendingChunk = null;
                 candidate.nextChunkIndex++;
-                pregenNextChunkTick = tickCounter + NpcLifeConfig.pregenChunkIntervalTicks;
+                recordPregenCompletion(pending);
+                pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
                 if (!candidate.centerChecked) {
                     candidate.centerChecked = true;
                     // Controllo precoce sul solo chunk centrale: oceano/montagna/
                     // struttura = si abbandona avendo generato 1 chunk, non 9.
                     if (surfaceSpot(level, candidate.centerX, candidate.centerZ, null, false) == null) {
                         abortPregenCandidate(level, "terreno centrale non idoneo");
-                        return;
+                        return false;
                     }
                 }
                 if (candidate.nextChunkIndex >= candidate.chunks.size()) {
@@ -339,25 +592,591 @@ public final class CampManager {
             } else if (tickCounter - candidate.pendingSinceTick > PREGEN_CHUNK_TIMEOUT_TICKS) {
                 abortPregenCandidate(level, "timeout generazione chunk " + pending);
             }
-            return;
+            return false;
         }
         if (candidate.nextChunkIndex >= candidate.chunks.size()) {
             finishPregenCandidate(level, registry, candidate);
-            return;
+            return false;
         }
-        if (tickCounter < pregenNextChunkTick) return; // pacing: un chunk ogni X tick
+        if (tickCounter < pregenNextChunkTick) return false; // pacing adattivo
         ChunkPos next = candidate.chunks.get(candidate.nextChunkIndex);
         if (!level.getWorldBorder().isWithinBounds(next)) {
             abortPregenCandidate(level, "chunk fuori dal bordo del mondo");
-            return;
+            return false;
         }
-        // Ticket raggio 0: quel chunk a status pieno, generazione asincrona.
-        // Lo teniamo finche' il candidato e' finito, poi lo rilasciamo:
-        // il chunk si scarica e si salva su disco una volta sola.
+        if (registry.pregenChunksRequested() >= NpcLifeConfig.pregenMaxTotalChunks) return false;
+        // Ticket raggio 0: quel chunk a status pieno, generazione asincrona
+        // sui worker vanilla. Lo teniamo finche' il candidato e' finito,
+        // poi lo rilasciamo: il chunk si scarica e si salva su disco.
+        registry.addPregenChunksRequested(1);
         level.getChunkSource().addRegionTicket(PREGEN_TICKET, next, 0, next);
         candidate.heldTickets.add(next);
         candidate.pendingChunk = next;
         candidate.pendingSinceTick = tickCounter;
+        return false;
+    }
+
+    /**
+     * Fasi anelli/collegamenti/risorse: coda deterministica dal cursore
+     * persistito, lotti piccoli di ticket asincroni. Il cursore avanza
+     * alla richiesta: dopo stop/crash al massimo gli ultimi chunk in
+     * volo (<=8) possono restare da generare (piccoli buchi, mai
+     * corruzione) oppure risultare gia' generati e salvati da vanilla.
+     * Ritorna true a coda esaurita e nessun chunk in volo.
+     */
+    private static boolean tickPregenQueue(MinecraftServer server, ServerLevel level,
+                                           CampRegistry registry) {
+        // Completamenti: ticket rilasciato subito, il chunk si scarica
+        // e si salva una volta sola. Timeout: si salta, mai bloccati.
+        for (Map.Entry<Long, Long> entry : new ArrayList<>(pregenInFlight.entrySet())) {
+            long packed = entry.getKey();
+            int cx = ChunkPos.getX(packed);
+            int cz = ChunkPos.getZ(packed);
+            ChunkPos chunkPos = new ChunkPos(cx, cz);
+            if (level.hasChunk(cx, cz)) {
+                level.getChunkSource().removeRegionTicket(PREGEN_TICKET, chunkPos, 0, chunkPos);
+                pregenInFlight.remove(packed);
+                recordPregenCompletion(new ChunkPos(cx, cz));
+            } else if (tickCounter - entry.getValue() > PREGEN_CHUNK_TIMEOUT_TICKS) {
+                level.getChunkSource().removeRegionTicket(PREGEN_TICKET, chunkPos, 0, chunkPos);
+                pregenInFlight.remove(packed);
+                NpcLifeMod.LOGGER.debug("NPC Life pregen: timeout chunk {} {}, saltato", cx, cz);
+            }
+        }
+        int concurrency = effectivePregenConcurrency();
+        boolean queueExhausted = false;
+        while (pregenInFlight.size() < concurrency && tickCounter >= pregenNextChunkTick) {
+            if (registry.pregenChunksRequested() >= NpcLifeConfig.pregenMaxTotalChunks) break;
+            ChunkPos next = null;
+            // Salta chunk gia' fatti/caricati/fuori limiti, con tetto di
+            // tentativi per tick: mai loop lunghi sul main thread.
+            for (int attempt = 0; attempt < 40; attempt++) {
+                ChunkPos candidate = nextPregenQueueChunk(level, registry);
+                if (candidate == null) {
+                    queueExhausted = true;
+                    break;
+                }
+                long packed = ChunkPos.asLong(candidate.x, candidate.z);
+                if (pregenDoneThisRun.contains(packed) || pregenInFlight.containsKey(packed)) continue;
+                if (level.hasChunk(candidate.x, candidate.z)) {
+                    pregenDoneThisRun.add(packed); // gia' generato/caricato: niente ticket
+                    continue;
+                }
+                if (!level.getWorldBorder().isWithinBounds(candidate)) continue;
+                if (!pregenChunkWithinRadius(level, candidate)) continue;
+                next = candidate;
+                break;
+            }
+            if (next == null) break;
+            registry.addPregenChunksRequested(1);
+            level.getChunkSource().addRegionTicket(PREGEN_TICKET, next, 0, next);
+            pregenInFlight.put(ChunkPos.asLong(next.x, next.z), tickCounter);
+            pregenDoneThisRun.add(ChunkPos.asLong(next.x, next.z));
+            pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
+        }
+        return queueExhausted && pregenInFlight.isEmpty();
+    }
+
+    /** Mai oltre pregenMaxRadius dallo spawn (angolo lontano del chunk). */
+    private static boolean pregenChunkWithinRadius(ServerLevel level, ChunkPos chunk) {
+        BlockPos spawn = level.getSharedSpawnPos();
+        int farX = Math.max(Math.abs(chunk.getMinBlockX() - spawn.getX()),
+                Math.abs(chunk.getMaxBlockX() - spawn.getX()));
+        int farZ = Math.max(Math.abs(chunk.getMinBlockZ() - spawn.getZ()),
+                Math.abs(chunk.getMaxBlockZ() - spawn.getZ()));
+        return (double) farX * farX + (double) farZ * farZ
+                <= (double) NpcLifeConfig.pregenMaxRadius * NpcLifeConfig.pregenMaxRadius;
+    }
+
+    /**
+     * Prossimo chunk della coda deterministica (avanza il cursore
+     * persistito), null a fase esaurita. Anelli/risorse: raggio
+     * crescente, poi campo per campo, poi perimetro. Collegamenti:
+     * albero minimo (MST) tra campi pre-generati e spawn, un chunk
+     * alla volta lungo la linea (solo generazione, niente strade).
+     */
+    private static ChunkPos nextPregenQueueChunk(ServerLevel level, CampRegistry registry) {
+        List<CampRegistry.Camp> camps = pregeneratedCampsSorted(registry);
+        if (camps.isEmpty()) return null;
+        int phase = registry.pregenPhase();
+        for (int guard = 0; guard < 512; guard++) {
+            int a = registry.pregenCursorA();
+            int b = registry.pregenCursorB();
+            int c = registry.pregenCursorC();
+            if (phase == CampRegistry.PREGEN_PHASE_LINKS) {
+                List<int[]> pairs = pregenLinkPairs(level, camps);
+                if (a >= pairs.size()) return null;
+                int[] pair = pairs.get(a);
+                int steps = Math.max(Math.abs(pair[2] - pair[0]), Math.abs(pair[3] - pair[1]));
+                if (b > steps) {
+                    registry.setPregenCursor(a + 1, 0, 0);
+                    continue;
+                }
+                int cx = steps == 0 ? pair[0]
+                        : pair[0] + (int) Math.round((double) (pair[2] - pair[0]) * b / steps);
+                int cz = steps == 0 ? pair[1]
+                        : pair[1] + (int) Math.round((double) (pair[3] - pair[1]) * b / steps);
+                if (b >= steps) registry.setPregenCursor(a + 1, 0, 0);
+                else registry.setPregenCursor(a, b + 1, 0);
+                return new ChunkPos(cx, cz);
+            }
+            // Anelli e risorse condividono il perimetro quadrato.
+            int minRadius = phase == CampRegistry.PREGEN_PHASE_RINGS
+                    ? (NpcLifeConfig.pregenChunksPerCamp >= 9 ? 2 : 1)
+                    : NpcLifeConfig.pregenRingMaxRadiusChunks + 1;
+            int maxRadius = phase == CampRegistry.PREGEN_PHASE_RINGS
+                    ? NpcLifeConfig.pregenRingMaxRadiusChunks
+                    : NpcLifeConfig.pregenResourceMaxRadiusChunks;
+            if (a == 0) {
+                a = minRadius;
+                b = 0;
+                c = 0;
+                registry.setPregenCursor(a, b, c);
+            }
+            if (a > maxRadius) return null;
+            if (b >= camps.size()) {
+                registry.setPregenCursor(a + 1, 0, 0);
+                continue;
+            }
+            int perimeter = 8 * a;
+            if (c >= perimeter) {
+                registry.setPregenCursor(a, b + 1, 0);
+                continue;
+            }
+            int[] offset = perimeterOffset(a, c);
+            // Avanza il cursore prima di restituire (vedi tickPregenQueue).
+            if (c + 1 >= perimeter) registry.setPregenCursor(a, b + 1, 0);
+            else registry.setPregenCursor(a, b, c + 1);
+            // Risorse sparse: un chunk ogni due sul perimetro.
+            if (phase == CampRegistry.PREGEN_PHASE_RESOURCES
+                    && (((offset[0] + offset[1]) & 1) != 0)) {
+                continue;
+            }
+            CampRegistry.Camp camp = camps.get(b);
+            return new ChunkPos((camp.center.getX() >> 4) + offset[0],
+                    (camp.center.getZ() >> 4) + offset[1]);
+        }
+        return null; // guardia anti-loop: si riprova il tick dopo
+    }
+
+    /** Offset (dx,dz) dell'indice i sul perimetro quadrato di raggio r. */
+    private static int[] perimeterOffset(int r, int i) {
+        if (i < 2 * r) return new int[] {-r + i, -r};
+        if (i < 4 * r) return new int[] {r, -r + (i - 2 * r)};
+        if (i < 6 * r) return new int[] {r - (i - 4 * r), r};
+        return new int[] {-r, r - (i - 6 * r)};
+    }
+
+    /**
+     * Coppie di collegamenti (chunk x1,z1,x2,z2): albero di copertura
+     * minimo tra i campi pre-generati e lo spawn, deterministico
+     * (pareggi per indice). Pochi collegamenti, niente ragnatela.
+     */
+    private static List<int[]> pregenLinkPairs(ServerLevel level, List<CampRegistry.Camp> camps) {
+        List<int[]> nodes = new ArrayList<>();
+        BlockPos spawn = level.getSharedSpawnPos();
+        nodes.add(new int[] {spawn.getX() >> 4, spawn.getZ() >> 4});
+        for (CampRegistry.Camp camp : camps) {
+            nodes.add(new int[] {camp.center.getX() >> 4, camp.center.getZ() >> 4});
+        }
+        List<int[]> pairs = new ArrayList<>();
+        boolean[] inTree = new boolean[nodes.size()];
+        inTree[0] = true;
+        for (int added = 1; added < nodes.size(); added++) {
+            long bestDist = Long.MAX_VALUE;
+            int bestFrom = -1;
+            int bestTo = -1;
+            for (int from = 0; from < nodes.size(); from++) {
+                if (!inTree[from]) continue;
+                for (int to = 0; to < nodes.size(); to++) {
+                    if (inTree[to]) continue;
+                    long dx = nodes.get(from)[0] - nodes.get(to)[0];
+                    long dz = nodes.get(from)[1] - nodes.get(to)[1];
+                    long dist = dx * dx + dz * dz;
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        bestFrom = from;
+                        bestTo = to;
+                    }
+                }
+            }
+            if (bestTo < 0) break;
+            inTree[bestTo] = true;
+            pairs.add(new int[] {nodes.get(bestFrom)[0], nodes.get(bestFrom)[1],
+                    nodes.get(bestTo)[0], nodes.get(bestTo)[1]});
+        }
+        return pairs;
+    }
+
+    private static List<CampRegistry.Camp> pregeneratedCampsSorted(CampRegistry registry) {
+        List<CampRegistry.Camp> camps = new ArrayList<>();
+        for (CampRegistry.Camp camp : registry.camps()) {
+            if (camp.pregenerated) camps.add(camp);
+        }
+        camps.sort(Comparator.comparingLong((CampRegistry.Camp camp) -> camp.createdGameTime)
+                .thenComparingInt(camp -> camp.center.getX())
+                .thenComparingInt(camp -> camp.center.getZ()));
+        return camps;
+    }
+
+    // ---------- Watchdog, pacing adattivo, disco/memoria ----------
+
+    /**
+     * Campiona periodo tick (EMA) e memoria: livello 0 normale,
+     * 1 rallenta (pacing x4, 1 chunk in volo, area attiva dimezzata),
+     * 2 cooldown (niente nuove richieste pregen, area attiva minima).
+     * Il periodo tick include l'attesa per i 20 TPS: ~50ms = sano,
+     * sopra 60/90ms il server e' sotto pressione vera.
+     */
+    private static void sampleWatchdog() {
+        long now = System.nanoTime();
+        if (watchdogLastTickNanos > 0) {
+            double periodMs = Math.min(250.0, (now - watchdogLastTickNanos) / 1_000_000.0);
+            if (periodMs > 0 && periodMs < 5000) {
+                tickPeriodEmaMs = tickPeriodEmaMs * 0.95 + periodMs * 0.05;
+            }
+        }
+        watchdogLastTickNanos = now;
+        if (tickCounter % 20 == 0) {
+            Runtime runtime = Runtime.getRuntime();
+            long max = runtime.maxMemory();
+            long used = runtime.totalMemory() - runtime.freeMemory();
+            memoryUsedRatio = max > 0 ? (double) used / (double) max : 0;
+            memoryFreeMb = Math.max(0, (max - used) / (1024 * 1024));
+            if (memoryUsedRatio > 0.97) memoryCriticalTicks += 20;
+            else memoryCriticalTicks = 0;
+        }
+        int level = 0;
+        if (tickPeriodEmaMs > 60 || memoryUsedRatio > 0.88) level = 1;
+        if (tickPeriodEmaMs > 90 || memoryUsedRatio > 0.95
+                || (memoryFreeMb < 64 && memoryUsedRatio > 0.90)) level = 2;
+        if (level != watchdogLevel) {
+            watchdogLevel = level;
+            if (tickCounter - watchdogLastLogTick > 600) {
+                watchdogLastLogTick = tickCounter;
+                NpcLifeMod.LOGGER.info("NPC Life watchdog: livello {} (periodo tick ~{} ms, "
+                                + "memoria {}% usata, {} MB liberi): {}",
+                        level, String.format(Locale.ROOT, "%.0f", tickPeriodEmaMs),
+                        Math.round(memoryUsedRatio * 100), memoryFreeMb,
+                        level == 0 ? "ritmo normale"
+                                : level == 1 ? "rallento pregen e area attiva"
+                                : "pausa richieste pregen, area attiva minima");
+            }
+        }
+    }
+
+    /** Intervallo adattivo tra nuove richieste chunk (tick). */
+    private static int effectivePregenIntervalTicks() {
+        int base = NpcLifeConfig.pregenChunkIntervalTicks;
+        return switch (watchdogLevel) {
+            case 1 -> Math.min(400, base * 4);
+            case 2 -> Math.min(1200, base * 20);
+            default -> Math.max(2, Math.min(10, base / 10));
+        };
+    }
+
+    private static int effectivePregenConcurrency() {
+        return switch (watchdogLevel) {
+            case 1 -> 1;
+            case 2 -> 0;
+            default -> NpcLifeConfig.pregenMaxConcurrentChunks;
+        };
+    }
+
+    /**
+     * Controllo disco (volume del mondo) e memoria critica sostenuta.
+     * Ritorna false se la sessione va messa in pausa persistita
+     * (disco sotto soglia o memoria critica da >30s): si riparte solo
+     * con /npc pregen resume dopo aver risolto. Avvisa anche se il
+     * disco libero non copre stima piano + riserva.
+     */
+    private static boolean checkPregenDiskAndMemory(MinecraftServer server, ServerLevel level,
+                                                    CampRegistry registry) {
+        if (memoryCriticalTicks > 600) {
+            registry.setPregenPaused(true);
+            announcePregen(server, "Pre-generazione messa in PAUSA dal watchdog: memoria quasi "
+                    + "esaurita (" + Math.round(memoryUsedRatio * 100) + "% usata). "
+                    + "Mondo giocabile con quanto generato; libera RAM/assegna piu' memoria "
+                    + "a Minecraft, poi /npc pregen resume.");
+            savePregenState(level);
+            return false;
+        }
+        if (tickCounter - pregenLastDiskCheckTick < 600 && pregenFreeDiskMb >= 0) return true;
+        pregenLastDiskCheckTick = tickCounter;
+        try {
+            Path worldPath = server.getWorldPath(LevelResource.ROOT);
+            long usable = Files.getFileStore(worldPath).getUsableSpace();
+            if (usable > 0) pregenFreeDiskMb = usable / (1024 * 1024);
+        } catch (Exception e) {
+            // Disco non leggibile: niente pausa a vuoto, si segnala in debug.
+            NpcLifeMod.LOGGER.debug("NPC Life pregen: spazio disco non leggibile", e);
+            return true;
+        }
+        if (pregenFreeDiskMb >= 0 && pregenFreeDiskMb < NpcLifeConfig.pregenMinFreeDiskMb) {
+            registry.setPregenPaused(true);
+            announcePregen(server, "Pre-generazione messa in PAUSA: disco libero " + pregenFreeDiskMb
+                    + " MB sotto la soglia di sicurezza " + NpcLifeConfig.pregenMinFreeDiskMb
+                    + " MB. Mondo giocabile con quanto generato; libera spazio, "
+                    + "poi /npc pregen resume.");
+            savePregenState(level);
+            return false;
+        }
+        long planChunks = estimatePregenPlanChunks(registry);
+        long estimateHighMb = Math.round(planChunks * 0.04);
+        if (!pregenDiskWarned && pregenFreeDiskMb >= 0
+                && pregenFreeDiskMb < NpcLifeConfig.pregenMinFreeDiskMb + estimateHighMb) {
+            pregenDiskWarned = true;
+            announcePregen(server, "Attenzione disco: liberi " + pregenFreeDiskMb + " MB, piano "
+                    + "pregen residuo stimato ~" + diskEstimateText(planChunks)
+                    + " piu' riserva " + NpcLifeConfig.pregenMinFreeDiskMb
+                    + " MB: la generazione si fermera' da sola sotto soglia.");
+        }
+        return true;
+    }
+
+    /** Stima prudente chunk del piano residuo dalla fase corrente. */
+    private static long estimatePregenPlanChunks(CampRegistry registry) {
+        int camps = Math.max(registry.pregeneratedCount(), 1);
+        long total = 0;
+        int phase = registry.pregenPhase();
+        if (phase <= CampRegistry.PREGEN_PHASE_CAMPS) {
+            total += (long) Math.max(0, NpcLifeConfig.pregenCamps - registry.pregeneratedCount())
+                    * NpcLifeConfig.pregenChunksPerCamp;
+        }
+        if (phase <= CampRegistry.PREGEN_PHASE_RINGS) {
+            for (int r = 2; r <= NpcLifeConfig.pregenRingMaxRadiusChunks; r++) {
+                total += 8L * r * camps;
+            }
+        }
+        if (phase <= CampRegistry.PREGEN_PHASE_LINKS) {
+            total += 40L * camps; // collegamenti MST: ordine di grandezza
+        }
+        if (phase <= CampRegistry.PREGEN_PHASE_RESOURCES) {
+            for (int r = NpcLifeConfig.pregenRingMaxRadiusChunks + 1;
+                 r <= NpcLifeConfig.pregenResourceMaxRadiusChunks; r++) {
+                total += 4L * r * camps; // perimetro sparso: meta' chunk
+            }
+        }
+        long capRemaining = Math.max(0,
+                NpcLifeConfig.pregenMaxTotalChunks - registry.pregenChunksRequested());
+        return Math.min(total, capRemaining);
+    }
+
+    /** Stima disco: chunk pieno + dipendenze ~20-40 KB effettivi. */
+    private static String diskEstimateText(long chunks) {
+        return String.format(Locale.ROOT, "%.0f-%.0f MB", chunks * 0.02, chunks * 0.04);
+    }
+
+    private static void recordPregenCompletion(ChunkPos chunk) {
+        pregenCompletionTicks.addLast(tickCounter);
+        while (!pregenCompletionTicks.isEmpty()
+                && tickCounter - pregenCompletionTicks.peekFirst() > 1200) {
+            pregenCompletionTicks.removeFirst();
+        }
+        pregenDoneThisRun.add(ChunkPos.asLong(chunk.x, chunk.z));
+    }
+
+    /** Velocita' misurata chunk/minuto (ultimo minuto, scalata all'inizio). */
+    private static double pregenChunksPerMinute() {
+        while (!pregenCompletionTicks.isEmpty()
+                && tickCounter - pregenCompletionTicks.peekFirst() > 1200) {
+            pregenCompletionTicks.removeFirst();
+        }
+        if (pregenCompletionTicks.isEmpty()) return 0;
+        long spanTicks = Math.max(200, tickCounter - pregenCompletionTicks.peekFirst());
+        return pregenCompletionTicks.size() * 1200.0 / spanTicks;
+    }
+
+    /**
+     * Raggio anelli raggiungibile col budget residuo alla velocita'
+     * misurata (o 150 chunk/min assunti prima della misura): adatta
+     * le aspettative/stime alla macchina vera, in log/chat/status.
+     */
+    private static int projectedRingRadiusChunks(CampRegistry registry) {
+        double speed = pregenChunksPerMinute();
+        if (speed <= 0) speed = 150;
+        long budgetSeconds = (long) NpcLifeConfig.pregenBudgetMinutes * 60L;
+        double remainingMinutes = Math.max(0,
+                budgetSeconds - registry.pregenBudgetUsedSeconds()) / 60.0;
+        long affordable = (long) (speed * remainingMinutes);
+        if (registry.pregenPhase() <= CampRegistry.PREGEN_PHASE_CAMPS) {
+            affordable -= (long) Math.max(0,
+                    NpcLifeConfig.pregenCamps - registry.pregeneratedCount())
+                    * NpcLifeConfig.pregenChunksPerCamp;
+        }
+        int camps = Math.max(1, registry.pregeneratedCount());
+        int radius = 1;
+        long cumulative = 0;
+        for (int r = 2; r <= NpcLifeConfig.pregenRingMaxRadiusChunks; r++) {
+            cumulative += 8L * r * camps;
+            if (cumulative <= affordable) radius = r;
+            else break;
+        }
+        return radius;
+    }
+
+    // ---------- Bossbar, messaggi, comandi ----------
+
+    private static void updatePregenBossbar(MinecraftServer server, CampRegistry registry) {
+        if (!NpcLifeConfig.pregenBossbar) return;
+        if (pregenBossbar == null) {
+            pregenBossbar = new ServerBossEvent(Component.literal("Pre-generazione NPC Life"),
+                    BossEvent.BossBarColor.GREEN, BossEvent.BossBarOverlay.PROGRESS);
+        }
+        long budgetSeconds = Math.max(1, (long) NpcLifeConfig.pregenBudgetMinutes * 60L);
+        double fraction = Math.min(1.0,
+                (double) registry.pregenBudgetUsedSeconds() / (double) budgetSeconds);
+        long remainingSeconds = Math.max(0, budgetSeconds - registry.pregenBudgetUsedSeconds());
+        pregenBossbar.setProgress((float) fraction);
+        pregenBossbar.setName(Component.literal(String.format(Locale.ROOT,
+                "Pre-generazione %s: %.0f%% budget, ~%d min rimasti, %.0f chunk/min, %d chunk",
+                pregenPhaseName(registry.pregenPhase()), fraction * 100,
+                remainingSeconds / 60, pregenChunksPerMinute(),
+                registry.pregenChunksRequested())));
+        // Aggiungi chi e' online, rimuovi chi e' uscito.
+        List<ServerPlayer> online = server.getPlayerList().getPlayers();
+        for (ServerPlayer player : new ArrayList<>(pregenBossbar.getPlayers())) {
+            if (!online.contains(player)) pregenBossbar.removePlayer(player);
+        }
+        for (ServerPlayer player : online) {
+            if (!pregenBossbar.getPlayers().contains(player)) pregenBossbar.addPlayer(player);
+        }
+        pregenBossbar.setVisible(true);
+    }
+
+    private static void hidePregenBossbar() {
+        if (pregenBossbar != null) {
+            pregenBossbar.removeAllPlayers();
+            pregenBossbar.setVisible(false);
+            pregenBossbar = null;
+        }
+    }
+
+    /** Log + chat agli operatori (permesso 2): mai spam a tutti. */
+    private static void announcePregen(MinecraftServer server, String message) {
+        NpcLifeMod.LOGGER.info("NPC Life pregen: {}", message);
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player.createCommandSourceStack().hasPermission(2)) {
+                player.sendSystemMessage(Component.literal("[NPC Life] " + message));
+            }
+        }
+    }
+
+    /** Salva subito lo stato pregen (file piccolo del registro). */
+    private static void savePregenState(ServerLevel level) {
+        try {
+            level.getDataStorage().save();
+        } catch (RuntimeException e) {
+            NpcLifeMod.LOGGER.warn("NPC Life pregen: salvataggio stato non riuscito "
+                    + "(riprovo al prossimo giro)", e);
+        }
+    }
+
+    /**
+     * Rilascia ticket candidato + coda: i chunk si scaricano/salvano.
+     * Il candidato campo resta sospeso in memoria (alla ripresa si
+     * ri-richiedono i suoi chunk, gia' generati = solo caricamento,
+     * e il controllo finale riverifica il posto): stop/resume non
+     * spreca tentativi ne' cambia campo. Dopo un riavvio il candidato
+     * si riparte da zero, ma tentativi/budget/cursore sono persistiti.
+     */
+    private static void releaseAllPregenTickets(ServerLevel level) {
+        if (pregenCandidate != null) {
+            releasePregenTickets(level, pregenCandidate);
+            pregenCandidate.pendingChunk = null;
+            pregenCandidate.nextChunkIndex = 0;
+        }
+        for (long packed : pregenInFlight.keySet()) {
+            ChunkPos chunk = new ChunkPos(ChunkPos.getX(packed), ChunkPos.getZ(packed));
+            level.getChunkSource().removeRegionTicket(PREGEN_TICKET, chunk, 0, chunk);
+        }
+        pregenInFlight.clear();
+    }
+
+    private static String pregenStatusText(MinecraftServer server, CampRegistry registry) {
+        long budgetSeconds = (long) NpcLifeConfig.pregenBudgetMinutes * 60L;
+        long used = registry.pregenBudgetUsedSeconds();
+        double percent = budgetSeconds > 0 ? Math.min(100, used * 100.0 / budgetSeconds) : 100;
+        int projectedRadius = projectedRingRadiusChunks(registry);
+        return String.format(Locale.ROOT,
+                "Pre-generazione: fase %s%s, budget %.0f%% (%ds/%ds, ~%d min rimasti), "
+                        + "campi %d/%d, chunk richiesti %d/%d (stima disco totale %s), "
+                        + "velocita' ~%.0f chunk/min, raggio anelli stimato col budget residuo "
+                        + "~%d chunk (%d blocchi), periodo tick ~%.0f ms, memoria %d%%, "
+                        + "disco libero %s, watchdog livello %d, preset %s.",
+                pregenPhaseName(registry.pregenPhase()),
+                registry.pregenPaused() ? " (IN PAUSA)" : "",
+                percent, used, budgetSeconds, Math.max(0, budgetSeconds - used) / 60,
+                registry.pregeneratedCount(), NpcLifeConfig.pregenCamps,
+                registry.pregenChunksRequested(), NpcLifeConfig.pregenMaxTotalChunks,
+                diskEstimateText(registry.pregenChunksRequested()),
+                pregenChunksPerMinute(), projectedRadius, projectedRadius * 16,
+                tickPeriodEmaMs, Math.round(memoryUsedRatio * 100),
+                pregenFreeDiskMb >= 0 ? pregenFreeDiskMb + " MB" : "ignoto",
+                watchdogLevel, NpcLifeConfig.resolvedHardwarePreset);
+    }
+
+    /** /npc pregen stop: interrompe sempre, stato persistito in pausa. */
+    public static String pregenStop(MinecraftServer server) {
+        ServerLevel level = server.overworld();
+        CampRegistry registry = CampRegistry.get(level);
+        registry.setPregenPaused(true);
+        releaseAllPregenTickets(level);
+        hidePregenBossbar();
+        pregenLastActiveNanos = 0;
+        savePregenState(level);
+        String message = "Pre-generazione interrotta e messa in pausa (fase "
+                + pregenPhaseName(registry.pregenPhase()) + ", "
+                + registry.pregenChunksRequested() + " chunk richiesti). "
+                + "Il mondo resta giocabile con quanto generato; "
+                + "/npc pregen resume per riprendere da dove si era fermata.";
+        NpcLifeMod.LOGGER.info("NPC Life pregen: {}", message);
+        return message;
+    }
+
+    /**
+     * /npc pregen resume: toglie la pausa; se il budget era esaurito
+     * concede esplicitamente un nuovo budget (scelta utente). Non
+     * supera mai il tetto assoluto chunk ne' la soglia disco: in quei
+     * casi il watchdog la riferma e lo dice.
+     */
+    public static String pregenResume(MinecraftServer server) {
+        ServerLevel level = server.overworld();
+        CampRegistry registry = CampRegistry.get(level);
+        if (registry.pregenPhase() == CampRegistry.PREGEN_PHASE_DONE
+                && registry.pregeneratedCount() >= NpcLifeConfig.pregenCamps) {
+            return "Pre-generazione gia' completata (" + registry.pregenChunksRequested()
+                    + " chunk richiesti). Per generare di piu' alza pregenCamps/anelli/budget "
+                    + "in config (hardwarePreset=manuale) e riavvia.";
+        }
+        long budgetSeconds = (long) NpcLifeConfig.pregenBudgetMinutes * 60L;
+        boolean newBudget = budgetSeconds > 0
+                && registry.pregenBudgetUsedSeconds() >= budgetSeconds;
+        if (newBudget) {
+            registry.setPregenBudgetUsedSeconds(0);
+            pregenBudgetAccumNanos = 0;
+        }
+        registry.setPregenPaused(false);
+        pregenBudgetAnnounced = false;
+        pregenCapAnnounced = false;
+        pregenDiskWarned = false;
+        pregenLastDiskCheckTick = tickCounter - 600;
+        pregenFreeDiskMb = -1;
+        memoryCriticalTicks = 0;
+        savePregenState(level);
+        String message = "Pre-generazione ripresa dalla fase "
+                + pregenPhaseName(registry.pregenPhase())
+                + (newBudget ? " con un nuovo budget di " + NpcLifeConfig.pregenBudgetMinutes + " min" : "")
+                + ". /npc pregen stop per interrompere, status per i dettagli.";
+        NpcLifeMod.LOGGER.info("NPC Life pregen: {}", message);
+        return message;
+    }
+
+    /** /npc pregen status: fotografia completa, anche da ferma. */
+    public static String pregenStatus(MinecraftServer server) {
+        CampRegistry registry = CampRegistry.get(server.overworld());
+        return pregenStatusText(server, registry)
+                + " Hardware (solo locale): " + NpcLifeConfig.hardwareScanSummary + ".";
     }
 
     /**
@@ -473,7 +1292,7 @@ public final class CampManager {
         spawnCampNpcs(level, spot, true);
         releasePregenTickets(level, candidate);
         pregenCandidate = null;
-        pregenNextChunkTick = tickCounter + NpcLifeConfig.pregenChunkIntervalTicks;
+        pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
         NpcLifeMod.LOGGER.info("NPC Life pregen: campo {}/{} fondato a {} {} {} "
                         + "(non scoperto: vita lenta a rotazione, ritmo x{})",
                 registry.pregeneratedCount(), NpcLifeConfig.pregenCamps,
@@ -485,7 +1304,7 @@ public final class CampManager {
         if (candidate == null) return;
         releasePregenTickets(level, candidate);
         pregenCandidate = null;
-        pregenNextChunkTick = tickCounter + NpcLifeConfig.pregenChunkIntervalTicks;
+        pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
         NpcLifeMod.LOGGER.info("NPC Life pregen: candidato a {} {} abbandonato ({})",
                 candidate.centerX, candidate.centerZ, reason);
     }
@@ -737,6 +1556,16 @@ public final class CampManager {
                 && NpcLifeConfig.activeAreaMaxCamps > 0
                 && NpcLifeConfig.activeAreaMaxChunks > 0
                 && (!NpcLifeConfig.activeAreaOnlyWithPlayers || playersOnline);
+        // Auto-degradazione watchdog: MSPT/memoria sotto pressione ->
+        // area attiva ridotta (mai sotto un campo intero da 9 chunk se
+        // il budget config lo permetteva), rotazione pre-scoperta ferma.
+        int effectiveMaxCamps = watchdogLevel >= 2 ? 1 : NpcLifeConfig.activeAreaMaxCamps;
+        int effectiveMaxChunks = switch (watchdogLevel) {
+            case 1 -> Math.min(NpcLifeConfig.activeAreaMaxChunks,
+                    Math.max(9, NpcLifeConfig.activeAreaMaxChunks / 2));
+            case 2 -> Math.min(NpcLifeConfig.activeAreaMaxChunks, 9);
+            default -> NpcLifeConfig.activeAreaMaxChunks;
+        };
 
         List<CampRegistry.Camp> selected = new ArrayList<>();
         List<CampRegistry.Camp> selectedDiscovered = new ArrayList<>();
@@ -755,11 +1584,11 @@ public final class CampManager {
                     .thenComparingInt(camp -> camp.center.getX())
                     .thenComparingInt(camp -> camp.center.getZ()));
             for (CampRegistry.Camp camp : candidates) {
-                if (selectedDiscovered.size() >= NpcLifeConfig.activeAreaMaxCamps) break;
+                if (selectedDiscovered.size() >= effectiveMaxCamps) break;
                 Set<Long> coverage = coverageChunks(camp.center, NpcLifeConfig.activeAreaRadiusBlocks);
                 // Budget globale: un campo entra solo intero (niente area a metà
                 // che congela gli NPC sul bordo); se non ci sta, si prova il prossimo.
-                if (desired.size() + coverage.size() > NpcLifeConfig.activeAreaMaxChunks) continue;
+                if (desired.size() + coverage.size() > effectiveMaxChunks) continue;
                 selectedDiscovered.add(camp);
                 selected.add(camp);
                 desired.addAll(coverage);
@@ -781,7 +1610,7 @@ public final class CampManager {
                 CampRegistry.Camp rotating = undiscovered.get(slot);
                 Set<Long> coverage = coverageChunks(rotating.center,
                         NpcLifeConfig.activeAreaRadiusBlocks);
-                if (desired.size() + coverage.size() <= NpcLifeConfig.activeAreaMaxChunks) {
+                if (watchdogLevel < 2 && desired.size() + coverage.size() <= effectiveMaxChunks) {
                     selectedPregen = rotating;
                     selected.add(rotating);
                     desired.addAll(coverage);
@@ -827,11 +1656,11 @@ public final class CampManager {
                 NpcLifeMod.LOGGER.debug("NPC Life pregen: turno di vita lenta al campo {} "
                                 + "(chunk desiderati totali {}/{})",
                         selectedPregen.center.toShortString(), desired.size(),
-                        NpcLifeConfig.activeAreaMaxChunks);
+                        effectiveMaxChunks);
             }
         }
         String key = selectedDiscovered.stream().map(camp -> camp.center.toShortString()).toList()
-                + "|" + enabled + "|" + playersOnline;
+                + "|" + enabled + "|" + playersOnline + "|watchdog" + watchdogLevel;
         if (!key.equals(lastActiveAreaKey)) {
             lastActiveAreaKey = key;
             if (selectedDiscovered.isEmpty()) {
