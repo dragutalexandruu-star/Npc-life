@@ -48,7 +48,8 @@ public final class CampManager {
             applyForceloads(overworld);
         }
         // Arrivi viandanti: controllo raro e sfalsato.
-        if (tickCounter % Math.max(1200, NpcLifeConfig.arrivalCheckTicks) == 0 // controllo raro vero (QA)) {
+        // controllo raro vero (QA)
+        if (tickCounter % Math.max(1200, NpcLifeConfig.arrivalCheckTicks) == 0) {
             maybeArrival(overworld);
         }
         // Generazione campi durante esplorazione.
