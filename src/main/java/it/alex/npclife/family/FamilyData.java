@@ -90,6 +90,8 @@ public final class FamilyData {
             new int[ChildhoodInterests.Interest.values().length];
     /** Giocattolo preferito/corrente (id oggetto, solo visuale in mano). */
     public String favoriteToy = "";
+    /** Tick dell'ultimo regalo-giocattolo efficace (cooldown anti-farm). -1 = nessuno. */
+    public long lastGiftTick = -1;
 
     /** Fine del lutto (tick di gioco), -1 = non in lutto. */
     public long griefUntilTick = -1;
@@ -141,6 +143,8 @@ public final class FamilyData {
         if (childId == null) return;
         int existing = childIds.indexOf(childId);
         if (existing >= 0) {
+            // childNames puo' essere piu' corta se le liste si sono desyncate.
+            while (childNames.size() <= existing) childNames.add("");
             if (childName != null && !childName.isEmpty()) childNames.set(existing, childName);
             return;
         }
@@ -251,6 +255,7 @@ public final class FamilyData {
         f.putString("InventedProfession", safe(inventedProfession));
         f.putIntArray("ChildhoodInterests", childhoodInterests);
         f.putString("FavoriteToy", safe(favoriteToy));
+        f.putLong("LastGiftTick", lastGiftTick);
         f.putLong("GriefUntil", griefUntilTick);
         tag.put("NpcFamily", f);
     }
@@ -282,6 +287,7 @@ public final class FamilyData {
         inventedProfession = "";
         Arrays.fill(childhoodInterests, 0);
         favoriteToy = "";
+        lastGiftTick = -1;
         griefUntilTick = -1;
 
         if (!tag.contains("NpcFamily")) return; // mondo v1: adulto single da inizializzare
@@ -292,7 +298,7 @@ public final class FamilyData {
         // (getDouble di default ritorna 0): resta adulto finche' non inizializzato.
         if (f.contains("AgeDays")) {
             ageDays = Math.max(0.0, f.getDouble("AgeDays"));
-            if (Double.isNaN(ageDays)) ageDays = 20;
+            if (!Double.isFinite(ageDays)) ageDays = 20;
         }
         surname = f.getString("Surname");
         partnerName = f.getString("PartnerName");
@@ -342,6 +348,7 @@ public final class FamilyData {
             childhoodInterests[i] = Math.max(0, Math.min(1000, saved[i]));
         }
         favoriteToy = f.getString("FavoriteToy");
+        lastGiftTick = f.contains("LastGiftTick") ? f.getLong("LastGiftTick") : -1;
         griefUntilTick = f.contains("GriefUntil") ? f.getLong("GriefUntil") : -1;
     }
 
