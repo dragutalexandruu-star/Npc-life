@@ -80,3 +80,16 @@ publishing {
 		// retrieving dependencies.
 	}
 }
+
+// Diagnostica CI: espone l'errore di build come annotazione GitHub
+gradle.buildFinished { result ->
+	if (result.failure != null) {
+		def msg = result.failure.toString().replace('\n', ' | ').take(1500)
+		println "::error title=BuildFailure::${msg}"
+		def cause = result.failure.cause
+		while (cause != null) {
+			println "::error title=BuildCause::${cause.toString().replace('\n', ' | ').take(1500)}"
+			cause = cause.cause
+		}
+	}
+}
