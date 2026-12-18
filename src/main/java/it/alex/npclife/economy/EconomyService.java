@@ -43,12 +43,14 @@ public final class EconomyService {
     // ---------- Prezzi e orari ----------
 
     public static boolean isOpenHours(BusinessData b, long dayTime, EconomyConfig cfg) {
+        if (b == null || cfg == null) return false;
         long t = ((dayTime % 24000L) + 24000L) % 24000L;
         long close = b.sector == BusinessData.Sector.INN ? cfg.innCloseDayTime : cfg.shopCloseDayTime;
         return t >= cfg.shopOpenDayTime && t < close;
     }
 
     public static int retailBundlePrice(BusinessData b, PriceCatalog.Offer offer) {
+        if (b == null || offer == null) return 1;
         return PriceEngine.retailBundleEmeralds(b.currentUnitPrice(offer), offer.bundleSize);
     }
 
@@ -68,7 +70,7 @@ public final class EconomyService {
                                           String brandName, BusinessData.Sector sector,
                                           BlockPos campCenter, BlockPos shopPos,
                                           int businessesInCamp, long day, EconomyConfig cfg) {
-        if (ownerId == null || ownerData == null || sector == null
+        if (cfg == null || ownerId == null || ownerData == null || sector == null
                 || campCenter == null || shopPos == null) return null;
         if (ownerData.ownedBusinessId != null || ownerData.isEmployed()) return null;
         if (!BusinessRules.canFoundStall(ownerData.entrepreneurTrait, ownerData.walletEmeralds,
@@ -105,7 +107,8 @@ public final class EconomyService {
     /** Deposita merci vere dall'inventario di un NPC nel magazzino negozio. */
     public static boolean depositFromNpc(NpcEntity npc, BusinessData b, Item item,
                                          int amount, EconomyConfig cfg) {
-        if (npc == null || npc.level().isClientSide() || !b.isOpen()) return false;
+        if (npc == null || b == null || cfg == null || item == null
+                || npc.level().isClientSide() || !b.isOpen()) return false;
         if (amount <= 0 || npc.countItem(item) < amount) return false;
         if (!b.stock.canPut(item, amount, cfg)) return false;
         if (!npc.consumeItem(item, amount)) return false;
@@ -123,19 +126,48 @@ public final class EconomyService {
      * duplicarsi in un inventario senza spazio garantito).
      */
     public static boolean dropStockAt(NpcEntity npc, BusinessData b, Item item, int amount) {
-        if (npc == null || npc.level().isClientSide() || amount <= 0) return false;
+        if (npc == null || b == null || item == null || npc.level().isClientSide() || amount <= 0) return false;
         if (!b.stock.take(item, amount)) return false;
-        ServerLevel level = (ServerLevel) npc.level();
-        level.addFreshEntity(new ItemEntity(level, npc.getX(), npc.getY() + 0.5, npc.getZ(),
-                new ItemStack(item, amount)));
+        dropStackAt(npc, new ItemStack(item, amount));
         return true;
+    }
+
+    /** Droppa una pila spezzandola in stack legali (mai count > maxStack). */
+    private static void dropStackAt(NpcEntity npc, ItemStack stack) {
+        ServerLevel level = (ServerLevel) npc.level();
+        int left = stack.getCount();
+        int maxStack = Math.max(1, stack.getMaxStackSize());
+        while (left > 0) {
+            int chunk = Math.min(left, maxStack);
+            ItemStack part = stack.copy();
+            part.setCount(chunk);
+            level.addFreshEntity(new ItemEntity(level, npc.getX(), npc.getY() + 0.5, npc.getZ(), part));
+            left -= chunk;
+        }
+    }
+
+    /**
+     * Chiusura: rimette nel mondo TUTTE le scorte residue (anche merci fuori
+     * catalogo e materie prime non vendibili), cosi' lo stock vendibile non
+     * resta intrappolato in un'impresa chiusa ne' sparisce. Da chiamare
+     * dopo closeBusiness quando un NPC di riferimento e' caricato; se
+     * nessuno e' caricato, non chiamarla: le scorte restano in BusinessData
+     * (persistite) finche' il campo si ricarica. Ritorna le pile droppate.
+     */
+    public static int dropAllStockAt(NpcEntity npc, BusinessData b) {
+        if (npc == null || b == null || npc.level().isClientSide()) return 0;
+        java.util.List<ItemStack> stacks = b.stock.drainAll();
+        for (ItemStack stack : stacks) {
+            if (!stack.isEmpty() && !stack.is(Items.EMERALD)) dropStackAt(npc, stack);
+        }
+        return stacks.size();
     }
 
     // ---------- Dipendenti e salari (design §5) ----------
 
     public static boolean hire(BusinessData b, UUID employeeId, NpcEconomyData employeeData,
                                BusinessData.Role role, int dailySalary, long day, EconomyConfig cfg) {
-        if (employeeId == null || employeeData == null) return false;
+        if (b == null || cfg == null || employeeId == null || employeeData == null) return false;
         if (employeeId.equals(b.ownerId) || b.isEmployee(employeeId)) return false;
         if (employeeData.isEmployed() || employeeData.ownedBusinessId != null) return false;
         if (!BusinessRules.canHire(b, dailySalary, cfg)) return false;
@@ -149,6 +181,7 @@ public final class EconomyService {
 
     /** Licenziamento/dimissioni: rimuove il contratto e libera l'NPC. */
     public static boolean endEmployment(BusinessData b, UUID employeeId, NpcEconomyData employeeData) {
+        if (b == null) return false;
         BusinessData.EmployeeRecord record = b.employee(employeeId);
         if (record == null) return false;
         b.employees.remove(record);
@@ -169,27 +202,48 @@ public final class EconomyService {
     public static List<UUID> payDailySalaries(BusinessData b, Map<UUID, NpcEconomyData> dataById,
                                               long day, EconomyConfig cfg) {
         List<UUID> quit = new ArrayList<>();
-        if (!b.isOpen() || dataById == null) return quit;
+        if (b == null || cfg == null || !b.isOpen() || dataById == null) return quit;
         for (BusinessData.EmployeeRecord e : new ArrayList<>(b.employees)) {
             if (day <= e.lastPaidDay) continue;
             NpcEconomyData data = dataById.get(e.npcId);
             if (data == null) continue; // non caricato: in pausa, nessuna penalita'
             e.lastPaidDay = day;        // questo giorno e' deciso, pagato o no
-            if (e.dailySalary <= 0) continue;
-            if (b.capitalEmeralds >= e.dailySalary && !data.canEarn(e.dailySalary, cfg)) {
-                // Portafoglio pieno: salario accantonato in cassa, nessun torto.
-                e.unpaidDays = 0;
-                continue;
+            if (e.dailySalary <= 0 && e.owedEmeralds <= 0) continue;
+            // Dovuto totale: salario di oggi + arretrati (portafoglio pieno
+            // ieri non deve far perdere il salario: resta dovuto).
+            long dueLong = (long) Math.max(0, e.owedEmeralds) + Math.max(0, e.dailySalary);
+            int due = (int) Math.min(dueLong, 100000);
+            int payable = Math.min(due, Math.max(0, b.capitalEmeralds));
+            int room = data.walletRoom(cfg);
+            int paid = Math.min(payable, room);
+            if (paid > 0 && data.earn(paid, cfg)) {
+                b.capitalEmeralds -= paid;
+            } else {
+                paid = 0;
             }
-            if (b.capitalEmeralds >= e.dailySalary && data.earn(e.dailySalary, cfg)) {
-                b.capitalEmeralds -= e.dailySalary;
+            e.owedEmeralds = due - paid;
+            if (paid >= due) {
                 e.unpaidDays = 0;
                 e.satisfaction = Math.min(100, e.satisfaction + 2);
+            } else if (payable >= due) {
+                // Cassa sufficiente ma portafoglio pieno: nessun torto del
+                // datore, l'arretrato resta dovuto (owedEmeralds) e verra'
+                // versato appena il dipendente spende qualcosa.
+                e.unpaidDays = 0;
             } else {
+                // Cassa insufficiente: vero salario non pagato.
                 e.unpaidDays++;
                 e.satisfaction = Math.max(-100, e.satisfaction - 10);
                 b.reputation = Math.max(-100, b.reputation - 2);
-                if (e.unpaidDays >= cfg.unpaidDaysBeforeQuit) {
+                if (e.unpaidDays >= Math.max(1, cfg.unpaidDaysBeforeQuit)) {
+                    // Ultimo tentativo di saldare gli arretrati prima
+                    // dell'addio, se cassa e portafoglio lo permettono.
+                    int settle = Math.min(e.owedEmeralds,
+                            Math.min(Math.max(0, b.capitalEmeralds), data.walletRoom(cfg)));
+                    if (settle > 0 && data.earn(settle, cfg)) {
+                        b.capitalEmeralds -= settle;
+                        e.owedEmeralds -= settle;
+                    }
                     endEmployment(b, e.npcId, data);
                     quit.add(e.npcId);
                 }
@@ -210,10 +264,17 @@ public final class EconomyService {
                                                  NpcEconomyData supplierData,
                                                  PriceCatalog.Offer offer, int bundles,
                                                  long day, EconomyConfig cfg) {
-        if (supplier == null || supplierData == null || supplier.level().isClientSide()) return false;
+        if (b == null || cfg == null || supplier == null || supplierData == null
+                || supplier.level().isClientSide()) return false;
         if (supplier.getUUID().equals(b.ownerId)) return false;
         if (bundles <= 0 || bundles > cfg.supplierDeliveryBundles) return false;
-        if (b.supplier != null && supplier.getUUID().equals(b.supplier.npcId)
+        // Una consegna al giorno PER FORNITORE, dalla mappa persistita:
+        // controllare solo l'ultimo fornitore permetteva A-B-A lo stesso
+        // giorno (e il reload azzerava il ricordo).
+        BusinessData.SupplierRecord previous = b.supplierFor(supplier.getUUID());
+        if (previous != null && previous.lastDeliveryDay == day) return false;
+        if (previous == null && b.supplier != null
+                && supplier.getUUID().equals(b.supplier.npcId)
                 && b.supplier.lastDeliveryDay == day) return false;
         if (!BusinessRules.canRestock(b, offer, bundles, cfg)) return false;
 
@@ -236,7 +297,7 @@ public final class EconomyService {
         record.itemId = offer.itemId();
         record.wholesaleBundleEmeralds = wholesaleBundlePrice(b, offer, cfg);
         record.lastDeliveryDay = day;
-        b.supplier = record;
+        b.recordSupplier(record); // mappa per-UUID persistita + ultimo fornitore
         return true;
     }
 
@@ -250,12 +311,12 @@ public final class EconomyService {
      */
     public static boolean npcCustomerBuy(NpcEconomyData customerData, BusinessData b,
                                          PriceCatalog.Offer offer, long dayTime, EconomyConfig cfg) {
-        if (customerData == null || offer == null || !offer.sellable) return false;
+        if (b == null || cfg == null || customerData == null || offer == null || !offer.sellable) return false;
         if (!cfg.economyEnabled || !b.isOpen() || !isOpenHours(b, dayTime, cfg)) return false;
         int price = retailBundlePrice(b, offer);
         if (b.stock.count(offer.item) < offer.bundleSize) return false;
         if (!customerData.canSpend(price)) return false;
-        if (b.capitalEmeralds + price > cfg.maxCapitalEmeralds) return false;
+        if (b.capitalEmeralds > cfg.maxCapitalEmeralds - price) return false;
 
         if (!b.stock.take(offer.item, offer.bundleSize)) return false;
         customerData.spend(price);
@@ -285,6 +346,7 @@ public final class EconomyService {
      */
     public static String playerTrade(Player player, BusinessData b, long nowTick,
                                      long dayTime, long day, EconomyConfig cfg) {
+        if (player == null || b == null || cfg == null) return "Negozio non disponibile.";
         if (!cfg.economyEnabled) return b.brandName + ": l'economia e' disattivata.";
         if (!b.isOpen()) return b.brandName + " ha chiuso.";
         if (nowTick - b.lastPlayerTradeTick < cfg.playerTradeCooldownTicks) {
@@ -296,18 +358,25 @@ public final class EconomyService {
         ItemStack held = player.getMainHandItem();
 
         if (held.is(Items.EMERALD)) {
+            // Prova TUTTE le offerte vendibili in scorta, non solo la prima:
+            // se la prima costa troppo per gli smeraldi in mano (o la cassa
+            // non ha spazio per quel prezzo), una successiva piu' economica
+            // puo' comunque andare a buon fine.
+            PriceCatalog.Offer cheapest = null;
+            int cheapestPrice = Integer.MAX_VALUE;
+            boolean anyInStock = false;
+            boolean capitalFull = false;
             for (PriceCatalog.Offer offer : PriceCatalog.offersFor(b.sector)) {
                 if (!offer.sellable || b.stock.count(offer.item) < offer.bundleSize) continue;
+                anyInStock = true;
                 int price = retailBundlePrice(b, offer);
-                if (held.getCount() < price) {
-                    return b.brandName + ": " + offer.bundleSize + "x "
-                            + offer.item.getDescription().getString() + " costa " + price
-                            + " smeraldi. " + priceList(b);
+                if (price < cheapestPrice) { cheapestPrice = price; cheapest = offer; }
+                if (held.getCount() < price) continue;              // prova la prossima
+                if (b.capitalEmeralds > cfg.maxCapitalEmeralds - price) {
+                    capitalFull = true;
+                    continue;                                       // una piu' economica puo' entrare
                 }
-                if (b.capitalEmeralds + price > cfg.maxCapitalEmeralds) {
-                    return b.brandName + ": la cassa e' piena, non posso vendere adesso.";
-                }
-                if (!b.stock.take(offer.item, offer.bundleSize)) break;
+                if (!b.stock.take(offer.item, offer.bundleSize)) continue;
                 held.shrink(price);
                 b.capitalEmeralds += price;
                 b.lastPlayerTradeTick = nowTick;
@@ -317,12 +386,29 @@ public final class EconomyService {
                 return b.brandName + ": affare fatto! " + offer.bundleSize + "x "
                         + offer.item.getDescription().getString() + " per " + price + " smeraldi.";
             }
-            return b.brandName + ": scaffali vuoti per ora, stiamo aspettando il fornitore.";
+            if (!anyInStock) {
+                return b.brandName + ": scaffali vuoti per ora, stiamo aspettando il fornitore.";
+            }
+            if (capitalFull && held.getCount() >= cheapestPrice) {
+                return b.brandName + ": la cassa e' piena, non posso vendere adesso.";
+            }
+            return b.brandName + ": il pacco piu' economico (" + cheapest.bundleSize + "x "
+                    + cheapest.item.getDescription().getString() + ") costa " + cheapestPrice
+                    + " smeraldi. " + priceList(b);
         }
 
         PriceCatalog.Offer offer = PriceCatalog.offerFor(b.sector, held.getItem());
         if (offer != null && !held.isEmpty()) {
+            int retail = retailBundlePrice(b, offer);
             int wholesale = wholesaleBundlePrice(b, offer, cfg);
+            // Anti wash-trading: all'ingrosso si compra SOLO sotto il prezzo
+            // al dettaglio. A dettaglio 1 smeraldo il margine non esiste:
+            // comprare a 1 e rivendere a 1 sarebbe un loop gratuito che
+            // gonfia la domanda e pompa i prezzi giornalieri.
+            if (wholesale <= 0 || wholesale >= retail) {
+                return b.brandName + ": per " + offer.item.getDescription().getString()
+                        + " il prezzo e' gia' al minimo, non compro all'ingrosso adesso.";
+            }
             if (held.getCount() < offer.bundleSize) {
                 return b.brandName + ": compro pacchi da " + offer.bundleSize + "x "
                         + offer.item.getDescription().getString() + " a " + wholesale + " smeraldi.";
@@ -334,17 +420,23 @@ public final class EconomyService {
                 return b.brandName + ": magazzino pieno di questa merce, grazie comunque.";
             }
             held.shrink(offer.bundleSize);
-            b.stock.put(offer.item, offer.bundleSize, cfg);
+            if (!b.stock.put(offer.item, offer.bundleSize, cfg)) {
+                held.grow(offer.bundleSize); // ripristina: niente sparisce
+                return b.brandName + ": magazzino pieno di questa merce, grazie comunque.";
+            }
             b.capitalEmeralds -= wholesale;
             b.lastPlayerTradeTick = nowTick;
-            if (b.supplier == null || b.supplier.npcId == null) {
-                BusinessData.SupplierRecord record = new BusinessData.SupplierRecord();
-                record.npcId = null; // fornitore player
-                record.itemId = offer.itemId();
-                record.wholesaleBundleEmeralds = wholesale;
-                record.lastDeliveryDay = day;
-                b.supplier = record;
-            }
+            // La rivendita al negozio abbassa la domanda registrata: comprare
+            // e rivendere in loop non deve pompare il prezzo di domani.
+            b.reduceDemand(offer.itemId(), 1);
+            // Player fornitore registrato per UUID nella mappa persistita
+            // (niente tetto giornaliero per il player: vale il cooldown tick).
+            BusinessData.SupplierRecord record = new BusinessData.SupplierRecord();
+            record.npcId = player.getUUID();
+            record.itemId = offer.itemId();
+            record.wholesaleBundleEmeralds = wholesale;
+            record.lastDeliveryDay = day;
+            b.recordSupplier(record);
             ItemStack payment = new ItemStack(Items.EMERALD, wholesale);
             if (!player.getInventory().add(payment)) player.drop(payment, false);
             return b.brandName + ": comprati " + offer.bundleSize + "x "
@@ -357,6 +449,7 @@ public final class EconomyService {
 
     /** Listino leggibile: merci vendibili, pacco, prezzo, scorte in pacchi. */
     public static String priceList(BusinessData b) {
+        if (b == null) return "Negozio non disponibile.";
         StringBuilder sb = new StringBuilder();
         sb.append(b.brandName).append(b.stage == BusinessData.Stage.SHOP ? " (negozio)" : " (bancarella)")
                 .append(" - ");
@@ -382,7 +475,7 @@ public final class EconomyService {
      * giorni in rosso. Ritorna true se ha fatto qualcosa.
      */
     public static boolean dailyUpdate(BusinessData b, long day, EconomyConfig cfg) {
-        if (!cfg.economyEnabled || !b.isOpen() || day <= b.lastPriceUpdateDay) return false;
+        if (b == null || cfg == null || !cfg.economyEnabled || !b.isOpen() || day <= b.lastPriceUpdateDay) return false;
         processStock(b, cfg);
 
         int totalDemand = 0;
@@ -401,7 +494,9 @@ public final class EconomyService {
         if (totalDemand > 0) b.reputation = Math.min(100, b.reputation + 1);
         else if (!anySellableStock) b.reputation = Math.max(-100, b.reputation - 2);
 
-        if (b.capitalEmeralds <= 0 && b.stock.isEmpty()) b.daysInRed++;
+        // In rosso = cassa vuota e niente di vendibile (sole materie prime
+        // non salvano un'impresa senza soldi: vedi BusinessRules.shouldClose).
+        if (b.capitalEmeralds <= 0 && !anySellableStock) b.daysInRed++;
         else b.daysInRed = 0;
 
         b.lastPriceUpdateDay = day;
@@ -414,7 +509,7 @@ public final class EconomyService {
      * ferramenta 1 ferro grezzo + 1 carbone -> 1 lingotto.
      */
     public static int processStock(BusinessData b, EconomyConfig cfg) {
-        if (!b.isOpen()) return 0;
+        if (b == null || cfg == null || !b.isOpen()) return 0;
         int done = 0;
         while (done < cfg.processingPerDay) {
             boolean converted = switch (b.sector) {
@@ -434,7 +529,11 @@ public final class EconomyService {
         if (b.stock.count(input) < inputAmount) return false;
         if (!b.stock.canPut(output, outputAmount, cfg)) return false;
         if (!b.stock.take(input, inputAmount)) return false;
-        return b.stock.put(output, outputAmount, cfg);
+        if (!b.stock.put(output, outputAmount, cfg)) {
+            b.stock.put(input, inputAmount, cfg); // ripristina: niente sparisce
+            return false;
+        }
+        return true;
     }
 
     private static boolean convertTwo(BusinessData b, EconomyConfig cfg,
@@ -447,19 +546,28 @@ public final class EconomyService {
             b.stock.put(inputA, amountA, cfg); // ripristina: niente sparisce
             return false;
         }
-        return b.stock.put(output, outputAmount, cfg);
+        if (!b.stock.put(output, outputAmount, cfg)) {
+            b.stock.put(inputA, amountA, cfg);
+            b.stock.put(inputB, amountB, cfg);
+            return false;
+        }
+        return true;
     }
 
     /**
      * Chiusura (fallimento o scelta): la cassa torna al proprietario fino al
      * tetto del portafoglio (il resto resta registrato nell'impresa chiusa,
      * non duplicato), i dipendenti vengono liberati, le merci restano in
-     * magazzino finche' il chiamante le rimette nel mondo (dropStockAt).
+     * magazzino (persistite) finche' il chiamante le rimette nel mondo con
+     * dropAllStockAt (tutte le pile, anche fuori catalogo: lo stock
+     * vendibile non va perso). Gli arretrati salariali (owedEmeralds) dei
+     * dipendenti non sono pagabili qui senza i loro NpcEconomyData: il
+     * chiamante puo' saldarli dalla cassa prima di chiudere.
      * Ritorna gli id degli ex dipendenti.
      */
     public static List<UUID> closeBusiness(BusinessData b, NpcEconomyData ownerData, EconomyConfig cfg) {
         List<UUID> exEmployees = new ArrayList<>();
-        if (!b.isOpen()) return exEmployees;
+        if (b == null || cfg == null || !b.isOpen()) return exEmployees;
         b.stage = BusinessData.Stage.CLOSED;
         for (BusinessData.EmployeeRecord e : b.employees) exEmployees.add(e.npcId);
         b.employees.clear();
