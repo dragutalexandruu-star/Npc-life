@@ -47,16 +47,64 @@ NPC (nome + mestiere + casa)
   combatte i mob se armato e in salute, altrimenti fugge a casa/luce
 - Saluto quando ti avvicini (max ogni 5 minuti, cambia con ora e mestiere); click destro
   senza smeraldo ti dice anche cosa ha in tasca
-- Scambio: click destro con **1 smeraldo** → prodotto del mestiere (assi, pane, ferro, bussola)
+- Scambio: click destro con **1 smeraldo** → prodotto del mestiere (assi, pane, ferro, bussola), solo se l'NPC ce l'ha davvero in inventario
 - **Crescita graduale vera**: opere ogni ~30-60s di lavoro, casetta rara; arrivi di
   viandanti a piedi dal bordo del campo; rare partenze a piedi (mai campo vuoto)
 - **Config** `config/npclife.properties`: frequenza campi, distanze, LOD, forceload
   (default OFF, max 1 campo 3x3 chunk), tetto popolazione. Registro campi salvato col mondo
 
+## Cosa fa la v2 (integrata nel codice, da verificare in build/playtest)
+Famiglia + economia sono integrate nei file condivisi (`NpcEntity`, `CampManager`,
+`CampRegistry`, `NpcLifeConfig`) a partire da `integrazione_famiglia.patch.md` e
+`integrazione_economia.patch.md`; le classi vivono in `family/` ed `economy/`.
+Compatibile coi mondi v1: chiavi NBT nuove e distinte (`NpcFamily`, `NpcAffinity`,
+`Eco*`, `Businesses` nel registro campi), un NPC v1 diventa adulto single con
+tratto imprenditoriale e dotazione una tantum, nessuna chiave vecchia rinominata.
+
+- **Famiglia**: età e fasi bebè→bambino→adolescente→adulto (scala visiva
+  `Attributes.SCALE` 0.45→1.0, velocità/salute per fase, solo a chunk caricati,
+  niente catch-up), affinità (fondatori +30, viandante +10, falò serale,
+  vicinanza, decadimento), corteggiamento con cuoricini, coppia con cognome
+  comune e casa condivisa, nascita annunciata se ci sono cibo, giacigli/case e
+  posto sotto il tetto popolazione, bebè che segue i genitori e riceve cibo,
+  lutto/vedovanza, adozione degli orfani presenti. I minori non combattono,
+  non minano, non commerciano e non migrano da soli.
+- **Interessi infantili e geni creativi**: ogni bambino gioca con un giocattolo
+  visibile in mano (redstone, assi, fiore, libro, bussola...) e accumula
+  interessi; click destro su un minore = dialogo suo, regalo-giocattolo
+  accettato con cuoricini. Da adolescente: apprendistato, oppure — se genio
+  creativo (~8%, 4 su 50) — professione nuova scelta dalla passione infantile
+  (architetto, ingegnere redstone, inventore, artista, cartografo, alchimista),
+  annunciata e sbloccata per il campo. Kit, tratto e dotazione solo da adulto.
+- **Economia/business**: portafoglio smeraldi per NPC, bancarella→negozio con
+  cassa e magazzino veri (cassa fisica = solo marcatore), prezzi giornalieri
+  domanda/offerta, fornitore locale all'ingrosso, 1 dipendente con salario
+  (tetto config 3), clienti NPC affamati che comprano pane, trasformazione
+  materie prime (grano→pane, tronco→assi, ferro+carbone→lingotto), fallimento
+  con chiusura e merci rimesse nel mondo. Click destro sul titolare = scambio
+  migliorato (compra a pacchi al prezzo corrente / vendi all'ingrosso / listino);
+  scambio v1 rimasto per chi non ha impresa, ma la merce esce dall'inventario
+  vero e lo smeraldo finisce nel portafoglio (niente fabbrica infinita).
+  Titolari, dipendenti, partner e genitori di minori non migrano.
+- **Frequenze**: nessun nuovo loop caldo — famiglia nel think LOD esistente
+  (controllo sociale 1×/giorno sfalsato per UUID), economia centrale ogni
+  1200 tick solo su campi scoperti e caricati, cliente NPC ~1×/minuto.
+- **Config**: stesse `config/npclife.properties`, chiavi famiglia
+  (`familyEnabled`, `babyDays`... `geniusChance`) ed economia
+  (`economyEnabled`, `maxBusinessesPerCamp`, `baseDailySalary`,
+  `startingWalletEmeralds`...) con clamp; 53 chiavi, nessuna duplicata.
+
 ## Cosa manca / tappe
-- **v2**: registro villaggi condiviso (nome, popolazione, magazzino), ruoli per bisogno,
-  economia NPC-NPC, richieste al player, difese.
 - **v3**: più villaggi collegati, carovane, strade, edifici speciali, reputazione e memoria del player.
+- **v3/v4 città, guerre e infezioni** (design pronto, `design_citta_guerre.md` +
+  `staging_citta/`): i villaggi crescono fino a città con quartieri, mura, sindaco e
+  vessillo, si espandono e i confini si toccano; diplomazia tra città (commercio,
+  alleanze, rivalità), guerre limitate con cause vere, ultimatum, trattati e memoria
+  storica; guerra civile da fazioni interne (ricchi/poveri, famiglie, imprese);
+  infezioni che viaggiano con persone e carovane, con medico, quarantena e impatti
+  su popolazione ed economia. Tutto disattivabile in config
+  (`warsEnabled`/`civilWarsEnabled`/`infectionsEnabled`), limiti anti-distruzione
+  totale e anti-lag espliciti. Player: mediatore, alleato, mercenario, medico.
 - **Late-game (tappa dedicata, NON v1)**: portale rovinato trovato nel mondo → riparazione/
   attivazione → spedizione di gruppo nel Nether (preparazione: armatura, cibo, oro per i
   piglin) → materiali Nether (quarzo, blaze, antichi detriti) → **Netherite** per
