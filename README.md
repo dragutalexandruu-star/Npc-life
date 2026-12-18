@@ -92,10 +92,50 @@ tratto imprenditoriale e dotazione una tantum, nessuna chiave vecchia rinominata
 - **Config**: stesse `config/npclife.properties`, chiavi famiglia
   (`familyEnabled`, `babyDays`... `geniusChance`) ed economia
   (`economyEnabled`, `maxBusinessesPerCamp`, `baseDailySalary`,
-  `startingWalletEmeralds`...) con clamp; 53 chiavi, nessuna duplicata.
+  `startingWalletEmeralds`...) con clamp.
+
+## Cultura leggera (v2+, integrata nel codice)
+Da `design_cultura.md`, forma leggera: la cultura nasce dalla storia vera
+del campo, nessuna entità/blocco nuovo registrato (vessillo = stendardo
+vanilla). Classi in `culture/` (`CultureProfile`, `CultureConfig`,
+`CultureService`), profilo persistito nel registro campi (tag `Culture`
+per campo; mondi precedenti senza tag = profilo derivato al primo
+controllo, downgrade ignora il tag).
+
+- **Tratti derivati, deterministici**: territorio dal bioma (costa,
+  montagna, deserto, foresta, pianura, neve, palude), mestiere dominante
+  degli adulti (professione del genio pesa doppio), imprese aperte e
+  cronaca alimentano 6 valori (ospitalità, lavoro, tradizione,
+  innovazione, orgoglio, prudenza) che si muovono piano (max 2/giorno).
+  Ricalcolo 1×/giorno per campo, solo a chunk caricati, nel controllo
+  raro ogni 1200 tick (sfalsato rispetto all'economia).
+- **Colore/vessillo**: colore stabile dalla palette del territorio (seme =
+  centro campo); stendardo vanilla piazzato una sola volta accanto al
+  falò, solo se sicuro (mobGriefing attivo, falò presente, cella libera,
+  suolo solido): se il player lo toglie, non viene ripiazzato.
+- **Frasi tipiche**: saluti e proverbi per territorio/mestiere nei saluti
+  e nei dialoghi (scelta deterministica per giorno+NPC); il dialogo
+  adulto racconta identità, valore dominante, vessillo, piatto tipico e
+  un ricordo di cronaca. **Libro in mano + click destro** = "raccontami
+  di questo posto": cronaca del campo (libro non consumato).
+- **Cronaca/eroi**: eventi veri registrati con giorno — fondazione,
+  scoperta, prima coppia, prima nascita, primo genio (mestiere inventato),
+  prima impresa, difese riuscite vicino a casa (eroe locale, cooldown
+  7 giorni) e feste. Tetto 24 voci/campo, le "prime volte" non si perdono.
+- **Feste rare**: ogni `festivalIntervalDays` giorni (default 21) la sera
+  nei campi scoperti con almeno 2 residenti: annuncio ai player vicini,
+  falò, residenti intorno al fuoco, affinità reciproca
+  (`festivalAffinityBonus`, default 6), cibo vero condiviso con chi ha
+  fame (solo scorte reali), voce in cronaca. Cooldown persistito.
+- **Config**: `cultureEnabled=true`, `festivalsEnabled=true`,
+  `festivalIntervalDays=21`, `festivalAffinityBonus=6`,
+  `chronicleMaxEntries=24` (con clamp).
+- **Rimandato a v3+** (design §8): musica/canti, cucina tipica come item/
+  ricette, monumenti/statue, scambio culturale carovane/matrimoni misti,
+  valori che influenzano diplomazia/economia, toponimi/cartelli, abiti
+  colorati, tabù e tensioni generazionali.
 
 ## Cosa manca / tappe
-- **Cultura (design pronto, `design_cultura.md` + `staging_cultura/`)**: ogni villaggio sviluppa cultura propria da storia reale — tradizioni, feste, musica al falò, colori/vessilli, cucina tipica, monumenti, racconti, valori, frasi tipiche; scambio culturale tra città. Leggera: tratti derivati, eventi rari.
 - **v3**: più villaggi collegati, carovane, strade, edifici speciali, reputazione e memoria del player.
 - **v3/v4 città, guerre e infezioni** (design pronto, `design_citta_guerre.md` +
   `staging_citta/`): i villaggi crescono fino a città con quartieri, mura, sindaco e
@@ -163,7 +203,7 @@ Quindi: **non esiste ancora un jar da mettere in mods/**. Appena compilato su PC
    Guida completa e checklist: `QA_E_INSTALLAZIONE.md`.
 
 ## Decisioni di Alex (18/12/2026)
-1. Niente nuove grandi funzioni per ora: cultura/feste/stagioni/scuola/religione/titoli/missioni rimandate a futuro, la mod è già ricca.
+1. Niente nuove grandi funzioni per ora: stagioni/scuola/religione/titoli/missioni rimandate a futuro, la mod è già ricca. (Cultura leggera poi richiesta e integrata in forma v2+: vedi sezione sopra.)
 2. Dialoghi: migliaia di combinazioni generate da stato/memoria veri, niente LLM.
 3. Città enormi: single-player facilitato con LOD/tetti; scala piena per server.
 4. Costruzioni belle: catalogo ~50 costruzioni diverse pianificate, costruite dagli NPC.
