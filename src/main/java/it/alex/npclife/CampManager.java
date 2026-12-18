@@ -298,6 +298,8 @@ public final class CampManager {
                     + "niente nuove fondazioni", CampRegistry.MAX_REGISTERED_CAMPS);
             return false;
         }
+        BlockPos bestSpot = null;
+        int bestScore = -1;
         for (int attempt = 0; attempt < 16; attempt++) {
             double angle = level.random.nextDouble() * Math.PI * 2;
             int dist = NpcLifeConfig.campMinDistanceFromPlayer
@@ -317,12 +319,32 @@ public final class CampManager {
                 if (other.blockPosition().distSqr(spot) < 48.0 * 48.0) { playerTooClose = true; break; }
             }
             if (playerTooClose) continue;
+            // Preferisci siti ricchi di risorse essenziali (regola Alex);
+            // se nessuno e' ricco, vince il migliore e la semina garantisce il resto.
+            int score = CampResources.resourceScore(level, spot);
+            if (score < 10 && attempt < 15) {
+                if (score > bestScore) { bestScore = score; bestSpot = spot; }
+                continue;
+            }
+            if (bestSpot != null && bestScore > score) spot = bestSpot;
             buildSmallCamp(level, spot);
             CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
             if (founded == null) return false; // tetto (race impossibile, difesa)
             spawnCampNpcs(level, spot, false);
             CultureService.onCampFounded(level, founded); // tratti/cronaca/vessillo da subito
             NpcLifeMod.LOGGER.info("NPC Life: nuovo accampamento a {} {} {}", spot.getX(), spot.getY(), spot.getZ());
+            return true;
+        }
+        // Nessun sito ricco: fonda comunque nel migliore trovato,
+        // la semina in buildSmallCamp garantisce le risorse mancanti.
+        if (bestSpot != null) {
+            buildSmallCamp(level, bestSpot);
+            CampRegistry.Camp founded = registry.addCamp(bestSpot, level.getGameTime());
+            if (founded == null) return false;
+            spawnCampNpcs(level, bestSpot, false);
+            CultureService.onCampFounded(level, founded);
+            NpcLifeMod.LOGGER.info("NPC Life: nuovo accampamento a {} {} {} (sito migliore, risorse seminate)",
+                    bestSpot.getX(), bestSpot.getY(), bestSpot.getZ());
             return true;
         }
         return false;
@@ -1477,6 +1499,9 @@ public final class CampManager {
         placeIfAir(level, tent.offset(-1, 1, -1), Blocks.OAK_FENCE.defaultBlockState());
         placeIfAir(level, tent.offset(1, 1, -1), Blocks.OAK_FENCE.defaultBlockState());
         placeIfAir(level, tent, Blocks.HAY_BLOCK.defaultBlockState());
+        // Garanzia risorse essenziali vicino al campo (regola Alex):
+        // erbe/cibo/legno/minerali/acqua seminati se mancano, limiti in CampResources.
+        CampResources.ensureEssentialResources(level, center);
         // Piccola radura battuta intorno al falò (solo erba -> sentiero).
         for (int dx = -2; dx <= 2; dx++) {
             for (int dz = -2; dz <= 2; dz++) {

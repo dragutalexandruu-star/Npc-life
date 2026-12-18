@@ -29,3 +29,18 @@ nel libro ricette, modelli e texture propri generati via script
 - **Chiave magazzino/casa**: nessun sistema serrature; casse vere aperte.
 - **Trattato diplomatico**: diplomazia tra città v3.
 - **Cura specifica infezioni**: con le epidemie v3 (il rimedio anticipa).
+
+## Garanzia risorse vicino ai campi (regola Alex)
+Ogni risorsa naturale non craftabile necessaria a espansione/evoluzione
+deve stare vicino agli accampamenti, o gli accampamenti nascono vicino a
+lei. Implementato in `CampResources`:
+- scelta sito: tra i punti idonei vince quello con più risorse vere
+  intorno (acqua, legno, cibo, erbe medicinali, pietra, carbone, ferro);
+- semina controllata alla fondazione (anche campi pre-generati): ciò che
+  manca entro 6–14 blocchi viene seminato in piccola quantità — erbe
+  medicinali mature, bacche dolci, alberelli di quercia, affioramento
+  pietra/carbone/ferro, minuscolo stagno 2×2 — solo aria libera sopra
+  erba/terra, solo chunk già caricati, mai su costruzioni player,
+  tetto 28 blocchi per campo.
+- Nessun villaggio condannato perché la risorsa chiave è introvabile.
+  Ogni futura risorsa essenziale va aggiunta a `CampResources`.
