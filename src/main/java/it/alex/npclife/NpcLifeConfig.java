@@ -35,14 +35,35 @@ public final class NpcLifeConfig {
     public static int campMinNpcs = 2;
     public static int campMaxNpcs = 4;
 
-    // --- Vita a distanza (leggera) ---
-    /** Forza il caricamento dei chunk dei campi scoperti (vita vera anche lontano).
-     *  Default OFF: si attiva solo se il PC regge; comunque con tetto massimo. */
-    public static boolean forceLoadCamps = false;
-    /** Massimo numero di accampamenti tenuti caricati in forceload. */
-    public static int forceLoadMaxCamps = 1; // ricerca/QA: max 1 campo, 3x3 chunk
-    /** Raggio in chunk intorno al centro campo da forzare (0 = solo chunk centrale, 1 = 3x3). */
-    public static int forceLoadRadiusChunks = 1; // 3x3: 1 chunk solo congela gli NPC ai bordi
+    // --- Area attiva: vita vera nelle zone gia' generate (regola di Alex) ---
+    // Il terreno gia' generato e' dove il player e' gia' passato: un campo
+    // scoperto resta "vivo" in una piccola area attiva condivisa (~+/-12
+    // blocchi dal centro) anche se il player si allontana di 10.000 blocchi.
+    // Si forzano SOLO i chunk che coprono centro+/-raggio di campi gia'
+    // scoperti (quindi gia' generati): niente terreno nuovo, budget globale.
+    /** Area attiva accesa (default ON). */
+    public static boolean activeAreaEnabled = true;
+    /** Raggio in blocchi dell'area attiva intorno al centro campo (clamp 8..16). */
+    public static int activeAreaRadiusBlocks = 12;
+    /** Massimo numero di campi attivi contemporaneamente (clamp 0..2). */
+    public static int activeAreaMaxCamps = 1;
+    /** Budget globale: massimo chunk forzati in totale da noi (clamp 0..18). */
+    public static int activeAreaMaxChunks = 18;
+    /** Se true, l'area attiva si spegne (rilasciando i nostri chunk) quando
+     *  nessun player e' online: a server vuoto non si simula nulla. */
+    public static boolean activeAreaOnlyWithPlayers = true;
+
+    // Alias storici forceLoad* (config vecchie / downgrade): letti solo se le
+    // chiavi activeArea* sono assenti, riscritti come specchio dei valori nuovi.
+    /** @deprecated alias di {@link #activeAreaEnabled}. */
+    @Deprecated
+    public static boolean forceLoadCamps = true;
+    /** @deprecated alias di {@link #activeAreaMaxCamps}. */
+    @Deprecated
+    public static int forceLoadMaxCamps = 1;
+    /** @deprecated vecchio raggio in chunk; l'area attiva usa i blocchi. */
+    @Deprecated
+    public static int forceLoadRadiusChunks = 1;
 
     // --- LOD comportamentale ---
     /** Oltre questa distanza dal player piu' vicino: AI ridotta (pensiero raro, niente saluti). */
@@ -77,7 +98,7 @@ public final class NpcLifeConfig {
     public static int baseDailySalary = 2;
     public static int entrepreneurTraitThreshold = 65;
     /** Dotazione iniziale una tantum di un NPC nuovo (risparmi di viaggio). */
-    public static int startingWalletEmeralds = 6;
+    public static int startingWalletEmeralds = 8; // bootstrap: copre il capitale bancarella (8), cosi' un fondatore puo' partire
 
     /** Vista economia della config, con i default v2 per il resto. */
     public static EconomyConfig economyConfig() {
@@ -107,23 +128,36 @@ public final class NpcLifeConfig {
         campSpawnEnabled = getBool(props, "campSpawnEnabled", campSpawnEnabled);
         campCheckIntervalTicks = clamp(getInt(props, "campCheckIntervalTicks", campCheckIntervalTicks), 20, 72000);
         campMinTravelBlocks = clamp(getInt(props, "campMinTravelBlocks", campMinTravelBlocks), 32, 4096);
-        campSpawnChance = clamp01(getDouble(props, "campSpawnChance", campSpawnChance));
+        campSpawnChance = clamp01(getDouble(props, "campSpawnChance", campSpawnChance), campSpawnChance);
         campMinDistanceFromPlayer = clamp(getInt(props, "campMinDistanceFromPlayer", campMinDistanceFromPlayer), 24, 256);
         campMaxDistanceFromPlayer = Math.max(campMinDistanceFromPlayer,
                 clamp(getInt(props, "campMaxDistanceFromPlayer", campMaxDistanceFromPlayer), 32, 320));
         campMinDistanceBetweenCamps = clamp(getInt(props, "campMinDistanceBetweenCamps", campMinDistanceBetweenCamps), 64, 8192);
         campMinNpcs = clamp(getInt(props, "campMinNpcs", campMinNpcs), 1, 8);
         campMaxNpcs = Math.max(campMinNpcs, clamp(getInt(props, "campMaxNpcs", campMaxNpcs), 1, 12));
-        forceLoadCamps = getBool(props, "forceLoadCamps", forceLoadCamps);
-        forceLoadMaxCamps = clamp(getInt(props, "forceLoadMaxCamps", forceLoadMaxCamps), 0, 4); // tetto rigido QA
-        forceLoadRadiusChunks = clamp(getInt(props, "forceLoadRadiusChunks", forceLoadRadiusChunks), 0, 1); // max 3x3 per campo
+        // Area attiva: chiavi nuove vincono, vecchie forceLoad* sono alias.
+        activeAreaEnabled = getBoolAlias(props, "activeAreaEnabled", "forceLoadCamps", activeAreaEnabled);
+        activeAreaRadiusBlocks = clamp(getIntAlias(props, "activeAreaRadiusBlocks", "activeAreaRadius",
+                // alias storico: raggio 0 chunk -> area minima 8, >=1 -> default 12
+                props.getProperty("forceLoadRadiusChunks") != null
+                        && getInt(props, "forceLoadRadiusChunks", 1) <= 0 ? 8 : activeAreaRadiusBlocks), 8, 16);
+        activeAreaMaxCamps = clamp(getIntAlias(props, "activeAreaMaxCamps", "forceLoadMaxCamps",
+                activeAreaMaxCamps), 0, 2); // tetto rigido QA
+        activeAreaMaxChunks = clamp(getIntAlias(props, "activeAreaMaxChunks", "forceLoadMaxChunks",
+                activeAreaMaxChunks), 0, 18); // budget globale chunk forzati da noi
+        activeAreaOnlyWithPlayers = getBoolAlias(props, "activeAreaOnlyWithPlayers",
+                "forceLoadOnlyWithPlayers", activeAreaOnlyWithPlayers);
+        // Specchio alias storici (compat config vecchie e downgrade).
+        forceLoadCamps = activeAreaEnabled;
+        forceLoadMaxCamps = activeAreaMaxCamps;
+        forceLoadRadiusChunks = 1;
         lodFarDistance = clamp(getInt(props, "lodFarDistance", lodFarDistance), 16, 256);
         lodFarThinkTicks = clamp(getInt(props, "lodFarThinkTicks", lodFarThinkTicks), 20, 12000);
         lodNearThinkTicks = clamp(getInt(props, "lodNearThinkTicks", lodNearThinkTicks), 2, 200);
         maxNpcsPerCamp = clamp(getInt(props, "maxNpcsPerCamp", maxNpcsPerCamp), 1, 32);
         arrivalCheckTicks = clamp(getInt(props, "arrivalCheckTicks", arrivalCheckTicks), 1200, 240000);
-        arrivalChance = clamp01(getDouble(props, "arrivalChance", arrivalChance));
-        migrationChance = clamp01(getDouble(props, "migrationChance", migrationChance));
+        arrivalChance = clamp01(getDouble(props, "arrivalChance", arrivalChance), arrivalChance);
+        migrationChance = clamp01(getDouble(props, "migrationChance", migrationChance), migrationChance);
         naturalSingleSpawn = getBool(props, "naturalSingleSpawn", naturalSingleSpawn);
         catchUpEnabled = getBool(props, "catchUpEnabled", catchUpEnabled);
         FamilyConfig.load(props); // chiavi famiglia/geni/interessi, clamp in FamilyConfig
@@ -134,7 +168,8 @@ public final class NpcLifeConfig {
         shopCapitalEmeralds = clamp(getInt(props, "shopCapitalEmeralds", shopCapitalEmeralds), 1, 1024);
         baseDailySalary = clamp(getInt(props, "baseDailySalary", baseDailySalary), 0, 64);
         entrepreneurTraitThreshold = clamp(getInt(props, "entrepreneurTraitThreshold", entrepreneurTraitThreshold), 0, 100);
-        startingWalletEmeralds = clamp(getInt(props, "startingWalletEmeralds", startingWalletEmeralds), 0, 64);
+        startingWalletEmeralds = clamp(getIntAlias(props, "startingWalletEmeralds", "startingWallet",
+                startingWalletEmeralds), 0, 64);
 
         // Riscrive il file con tutti i valori correnti (cosi' Alex vede le opzioni).
         Properties out = new Properties();
@@ -147,6 +182,12 @@ public final class NpcLifeConfig {
         out.setProperty("campMinDistanceBetweenCamps", Integer.toString(campMinDistanceBetweenCamps));
         out.setProperty("campMinNpcs", Integer.toString(campMinNpcs));
         out.setProperty("campMaxNpcs", Integer.toString(campMaxNpcs));
+        out.setProperty("activeAreaEnabled", Boolean.toString(activeAreaEnabled));
+        out.setProperty("activeAreaRadiusBlocks", Integer.toString(activeAreaRadiusBlocks));
+        out.setProperty("activeAreaMaxCamps", Integer.toString(activeAreaMaxCamps));
+        out.setProperty("activeAreaMaxChunks", Integer.toString(activeAreaMaxChunks));
+        out.setProperty("activeAreaOnlyWithPlayers", Boolean.toString(activeAreaOnlyWithPlayers));
+        // Alias storici come specchio (le chiavi activeArea* vincono in lettura).
         out.setProperty("forceLoadCamps", Boolean.toString(forceLoadCamps));
         out.setProperty("forceLoadMaxCamps", Integer.toString(forceLoadMaxCamps));
         out.setProperty("forceLoadRadiusChunks", Integer.toString(forceLoadRadiusChunks));
@@ -168,6 +209,7 @@ public final class NpcLifeConfig {
         out.setProperty("baseDailySalary", Integer.toString(baseDailySalary));
         out.setProperty("entrepreneurTraitThreshold", Integer.toString(entrepreneurTraitThreshold));
         out.setProperty("startingWalletEmeralds", Integer.toString(startingWalletEmeralds));
+        out.setProperty("startingWallet", Integer.toString(startingWalletEmeralds)); // alias
         try (OutputStream os = Files.newOutputStream(file)) {
             out.store(os, "NPC Life - limiti e comportamento. Vita vera graduale, niente catch-up tempo passato.");
         } catch (IOException e) {
@@ -184,9 +226,29 @@ public final class NpcLifeConfig {
         catch (NumberFormatException e) { return def; }
     }
     private static double getDouble(Properties p, String k, double def) {
-        try { String v = p.getProperty(k); return v == null ? def : Double.parseDouble(v.trim()); }
-        catch (NumberFormatException e) { return def; }
+        try {
+            String v = p.getProperty(k);
+            if (v == null) return def;
+            double parsed = Double.parseDouble(v.trim());
+            // NaN/Infinity in config (es. "NaN", "1e999") non devono passare:
+            // con NaN ogni confronto chance fallirebbe nel verso sbagliato.
+            return Double.isFinite(parsed) ? parsed : def;
+        } catch (NumberFormatException e) { return def; }
+    }
+    /** Legge la chiave nuova; se assente, l'alias storico; altrimenti il default. */
+    private static boolean getBoolAlias(Properties p, String key, String alias, boolean def) {
+        if (p.getProperty(key) != null) return getBool(p, key, def);
+        if (p.getProperty(alias) != null) return getBool(p, alias, def);
+        return def;
+    }
+    private static int getIntAlias(Properties p, String key, String alias, int def) {
+        if (p.getProperty(key) != null) return getInt(p, key, def);
+        if (p.getProperty(alias) != null) return getInt(p, alias, def);
+        return def;
     }
     private static int clamp(int v, int min, int max) { return Math.max(min, Math.min(max, v)); }
-    private static double clamp01(double v) { return Math.max(0.0, Math.min(1.0, v)); }
+    private static double clamp01(double v, double def) {
+        if (!Double.isFinite(v)) return def; // NaN guard
+        return Math.max(0.0, Math.min(1.0, v));
+    }
 }
