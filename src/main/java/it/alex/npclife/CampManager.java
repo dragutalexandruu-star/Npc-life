@@ -213,6 +213,15 @@ public final class CampManager {
         });
     }
 
+    /** Isolamento: un errore in un sottosistema non deve crashare il mondo a ogni ingresso. */
+    private static void guard(String subsystem, Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException e) {
+            NpcLifeMod.LOGGER.error("NPC Life: errore in {} (sottosistema saltato questo tick, mondo giocabile)", subsystem, e);
+        }
+    }
+
     private static void onServerTick(MinecraftServer server) {
         tickCounter++;
         sampleWatchdog();
@@ -220,11 +229,11 @@ public final class CampManager {
 
         // Pre-generazione progressiva: polling leggero ogni tick (un solo
         // chunk in volo), nuove richieste paced da config. Solo overworld.
-        tickPregen(server, overworld);
+        guard("pregen", () -> tickPregen(server, overworld));
         // Scoperta campi + area attiva: controllo leggero ogni 5 secondi.
         if (tickCounter % 100 == 0) {
-            checkDiscovery(server, overworld);
-            applyActiveAreas(server, overworld);
+            guard("scoperta campi", () -> checkDiscovery(server, overworld));
+            guard("area attiva", () -> applyActiveAreas(server, overworld));
         }
         // Arrivi viandanti: scadenza con jitter, di notte riprova presto
         // (un periodo multiplo del giorno non deve bloccare la fase di notte).
@@ -235,18 +244,18 @@ public final class CampManager {
             if ((overworld.getDayTime() % 24000L) > 11000) {
                 nextArrivalGameTime = gameTime + ARRIVAL_NIGHT_RETRY_TICKS;
             } else {
-                maybeArrival(server, overworld);
+                guard("arrivi", () -> maybeArrival(server, overworld));
                 nextArrivalGameTime = gameTime + arrivalInterval(overworld);
             }
         }
         // Economia v2: pensiero raro, un controllo al minuto.
         if (tickCounter % 1200 == 0) {
-            tickEconomy(server, overworld);
+            guard("economia", () -> tickEconomy(server, overworld));
         }
         // Cultura leggera: stesso ritmo raro, sfalsato di mezzo minuto;
         // dentro, derivazione 1x/giorno/campo e feste con cooldown lungo.
         if (tickCounter % 1200 == 600) {
-            CultureService.tick(server, overworld);
+            guard("cultura", () -> CultureService.tick(server, overworld));
         }
         // Generazione campi durante esplorazione.
         if (tickCounter % Math.max(20, NpcLifeConfig.campCheckIntervalTicks) != 0) return;
@@ -270,7 +279,7 @@ public final class CampManager {
             if (travelled < NpcLifeConfig.campMinTravelBlocks) continue;
             LAST_ANCHOR.put(player.getUUID(), pos.immutable());
             if (overworld.random.nextDouble() > NpcLifeConfig.campSpawnChance) continue;
-            trySpawnCampNear(overworld, player);
+            guard("spawn campo esplorazione", () -> trySpawnCampNear(overworld, player));
         }
     }
 
@@ -879,7 +888,7 @@ public final class CampManager {
         return switch (watchdogLevel) {
             case 1 -> Math.min(400, base * 4);
             case 2 -> Math.min(1200, base * 20);
-            default -> Math.max(2, Math.min(10, base / 10));
+            default -> Math.max(2, base); // ritmo sano = valore config, mai 10x piu veloce
         };
     }
 
@@ -914,11 +923,13 @@ public final class CampManager {
         try {
             Path worldPath = server.getWorldPath(LevelResource.ROOT);
             long usable = Files.getFileStore(worldPath).getUsableSpace();
-            if (usable > 0) pregenFreeDiskMb = usable / (1024 * 1024);
+            pregenFreeDiskMb = usable / (1024 * 1024); // 0 = disco pieno vero: pausa sotto
         } catch (Exception e) {
-            // Disco non leggibile: niente pausa a vuoto, si segnala in debug.
-            NpcLifeMod.LOGGER.debug("NPC Life pregen: spazio disco non leggibile", e);
-            return true;
+            // Disco non leggibile: fail-closed, niente nuove richieste finche
+            // non torna leggibile (mondo resta giocabile).
+            NpcLifeMod.LOGGER.debug("NPC Life pregen: spazio disco non leggibile, richieste sospese", e);
+            pregenFreeDiskMb = -1;
+            return false;
         }
         if (pregenFreeDiskMb >= 0 && pregenFreeDiskMb < NpcLifeConfig.pregenMinFreeDiskMb) {
             registry.setPregenPaused(true);
@@ -2015,6 +2026,7 @@ public final class CampManager {
     }
 
     private static boolean placeIfAir(ServerLevel level, BlockPos pos, BlockState state) {
+        if (!level.hasChunkAt(pos)) return false; // mai caricare/generare chunk in sincrono
         if (!level.getBlockState(pos).isAir()) return false;
         return level.setBlock(pos, state, 3);
     }
