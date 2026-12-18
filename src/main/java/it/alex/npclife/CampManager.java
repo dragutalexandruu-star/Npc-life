@@ -1,5 +1,6 @@
 package it.alex.npclife;
 
+import it.alex.npclife.culture.CultureService;
 import it.alex.npclife.economy.BusinessData;
 import it.alex.npclife.economy.BusinessRules;
 import it.alex.npclife.economy.EconomyConfig;
@@ -242,6 +243,11 @@ public final class CampManager {
         if (tickCounter % 1200 == 0) {
             tickEconomy(server, overworld);
         }
+        // Cultura leggera: stesso ritmo raro, sfalsato di mezzo minuto;
+        // dentro, derivazione 1x/giorno/campo e feste con cooldown lungo.
+        if (tickCounter % 1200 == 600) {
+            CultureService.tick(server, overworld);
+        }
         // Generazione campi durante esplorazione.
         if (tickCounter % Math.max(20, NpcLifeConfig.campCheckIntervalTicks) != 0) return;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
@@ -303,8 +309,10 @@ public final class CampManager {
             }
             if (playerTooClose) continue;
             buildSmallCamp(level, spot);
-            if (registry.addCamp(spot, level.getGameTime()) == null) return false; // tetto (race impossibile, difesa)
+            CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
+            if (founded == null) return false; // tetto (race impossibile, difesa)
             spawnCampNpcs(level, spot, false);
+            CultureService.onCampFounded(level, founded); // tratti/cronaca/vessillo da subito
             NpcLifeMod.LOGGER.info("NPC Life: nuovo accampamento a {} {} {}", spot.getX(), spot.getY(), spot.getZ());
             return true;
         }
@@ -1290,6 +1298,7 @@ public final class CampManager {
             return;
         }
         spawnCampNpcs(level, spot, true);
+        CultureService.onCampFounded(level, camp); // cultura anche pre-scoperta
         releasePregenTickets(level, candidate);
         pregenCandidate = null;
         pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
@@ -1512,6 +1521,7 @@ public final class CampManager {
                 registry.markDiscovered(camp, gameTime);
             }
             if (firstDiscovery) {
+                CultureService.recordDiscovery(level, camp); // cronaca: scoperta
                 // Ritmo normale da subito: sveglia gli NPC dal pensiero lento.
                 for (NpcEntity npc : level.getEntitiesOfClass(NpcEntity.class,
                         new AABB(camp.center).inflate(48))) {
@@ -1985,6 +1995,9 @@ public final class CampManager {
                         business.brandName, seed);
             }
             registry.addBusiness(business);
+            CultureService.record(level, camp.center, "prima_impresa",
+                    founder.getDisplayName().getString() + " ha aperto la prima impresa: "
+                            + business.brandName + ".");
             announceNear(server, camp.center, "<" + founder.getDisplayName().getString()
                     + "> Mo faccio business: apro " + business.brandName + "!");
             return; // una fondazione per campo a controllo
