@@ -28,6 +28,7 @@ public final class ShopInventory {
     private final SimpleContainer container = new SimpleContainer(SIZE);
 
     public int count(Item item) {
+        if (item == null) return 0;
         int total = 0;
         for (int i = 0; i < container.getContainerSize(); i++) {
             ItemStack s = container.getItem(i);
@@ -49,7 +50,7 @@ public final class ShopInventory {
      * inserimenti parziali da dover annullare.
      */
     public int spaceFor(Item item, EconomyConfig cfg) {
-        if (item == null || item == Items.AIR || item == Items.EMERALD) return 0;
+        if (item == null || cfg == null || item == Items.AIR || item == Items.EMERALD) return 0;
         int maxStack = new ItemStack(item).getMaxStackSize();
         int space = 0;
         for (int i = 0; i < container.getContainerSize(); i++) {
@@ -90,7 +91,7 @@ public final class ShopInventory {
 
     /** Toglie amount unita'. false (senza mutare) se le scorte non bastano. */
     public boolean take(Item item, int amount) {
-        if (amount <= 0 || count(item) < amount) return false;
+        if (item == null || amount <= 0 || count(item) < amount) return false;
         int left = amount;
         for (int i = 0; i < container.getContainerSize() && left > 0; i++) {
             ItemStack s = container.getItem(i);
@@ -118,19 +119,52 @@ public final class ShopInventory {
         return list;
     }
 
+    /** Copia di tutte le pile presenti (per chiusura/drop, senza mutare). */
+    public java.util.List<ItemStack> snapshot() {
+        java.util.List<ItemStack> stacks = new java.util.ArrayList<>();
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack s = container.getItem(i);
+            if (!s.isEmpty()) stacks.add(s.copy());
+        }
+        return stacks;
+    }
+
+    /**
+     * Svuota il magazzino restituendo le pile: alla chiusura le merci
+     * tornano nel mondo (drop) invece di restare intrappolate in
+     * un'impresa chiusa o sparire. Chi chiama deve droppare TUTTO cio'
+     * che ritorna, anche merci fuori catalogo.
+     */
+    public java.util.List<ItemStack> drainAll() {
+        java.util.List<ItemStack> stacks = snapshot();
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            container.setItem(i, ItemStack.EMPTY);
+        }
+        return stacks;
+    }
+
     public void load(ListTag list, HolderLookup.Provider registries) {
         for (int i = 0; i < container.getContainerSize(); i++) {
             container.setItem(i, ItemStack.EMPTY);
         }
         if (list == null) return;
+        // Slot duplicati in NBT (corrotto/manomesso): vince la prima entry,
+        // le successive si scartano invece di sovrascrivere/duplicare merci.
+        boolean[] seenSlot = new boolean[container.getContainerSize()];
         for (int i = 0; i < list.size(); i++) {
             CompoundTag entry = list.getCompound(i);
             int slot = entry.getByte("Slot") & 0xFF;
-            if (slot >= container.getContainerSize()) continue;
+            if (slot >= container.getContainerSize() || seenSlot[slot]) continue;
+            seenSlot[slot] = true;
             ItemStack.parse(registries, entry.getCompound("Stack"))
                     .ifPresent(stack -> {
-                        // Difesa anti-duplicazione: mai smeraldi-item in magazzino.
-                        if (!stack.is(Items.EMERALD)) container.setItem(slot, stack);
+                        // Difesa anti-duplicazione: mai smeraldi-item o aria
+                        // in magazzino, mai pile oltre lo stack massimo.
+                        if (stack.isEmpty() || stack.is(Items.AIR) || stack.is(Items.EMERALD)) return;
+                        if (stack.getCount() > stack.getMaxStackSize()) {
+                            stack.setCount(stack.getMaxStackSize());
+                        }
+                        container.setItem(slot, stack);
                     });
         }
     }
