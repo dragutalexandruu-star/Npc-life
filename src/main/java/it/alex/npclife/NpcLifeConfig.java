@@ -339,14 +339,20 @@ public final class NpcLifeConfig {
         forceLoadMaxCamps = activeAreaMaxCamps;
     }
 
+    private static boolean configLoadFailed;
+
     public static void load() {
         Path file = FabricLoader.getInstance().getConfigDir().resolve("npclife.properties");
         Properties props = new Properties();
         if (Files.exists(file)) {
             try (InputStream in = Files.newInputStream(file)) {
                 props.load(in);
-            } catch (IOException e) {
-                NpcLifeMod.LOGGER.warn("NPC Life: config non leggibile, uso i default", e);
+            } catch (IOException | IllegalArgumentException e) {
+                // Escape unicode malformato o file illeggibile: mai crash
+                // all'avvio, default prudenti e file originale intatto.
+                NpcLifeMod.LOGGER.warn("NPC Life: config non leggibile ({}), uso i default senza sovrascriverla",
+                        e.getMessage());
+                configLoadFailed = true;
             }
         }
         String presetSetting = props.getProperty("hardwarePreset", hardwarePreset);
@@ -515,8 +521,19 @@ public final class NpcLifeConfig {
         out.setProperty("entrepreneurTraitThreshold", Integer.toString(entrepreneurTraitThreshold));
         out.setProperty("startingWalletEmeralds", Integer.toString(startingWalletEmeralds));
         out.setProperty("startingWallet", Integer.toString(startingWalletEmeralds)); // alias
-        try (OutputStream os = Files.newOutputStream(file)) {
-            out.store(os, "NPC Life - limiti e comportamento. Vita vera graduale, niente catch-up tempo passato.");
+        if (configLoadFailed) return; // mai distruggere una config illeggibile
+        // Scrittura atomica: temp + rename, un crash non tronca la config.
+        try {
+            Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+            try (OutputStream os = Files.newOutputStream(tmp)) {
+                out.store(os, "NPC Life - limiti e comportamento. Vita vera graduale, niente catch-up tempo passato.");
+            }
+            try {
+                Files.move(tmp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             NpcLifeMod.LOGGER.warn("NPC Life: config non scrivibile", e);
         }
