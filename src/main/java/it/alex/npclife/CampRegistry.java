@@ -3,6 +3,12 @@ package it.alex.npclife;
 import it.alex.npclife.economy.BusinessData;
 import it.alex.npclife.economy.EconomyService;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
@@ -10,28 +16,46 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.saveddata.SavedData;
-
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * Registro persistente degli accampamenti (salvato col mondo, data/npclife_camps.dat).
  * Serve a: non generare campi troppo vicini tra loro, sapere quali sono stati
- * scoperti dal player e quali chunk stiamo tenendo caricati (forceload limitato).
+ * scoperti dal player (e quando per ultimo, per l'area attiva) e quali chunk
+ * stiamo tenendo caricati NOI (proprieta' dei forceload, separata da quelli
+ * messi dal player con /forceload).
+ *
+ * Compatibilita' NBT v1: tag senza "LastDiscovered" ricade sulla creazione
+ * (se scoperto), tag senza "OwnedForcedChunks" ricostruisce la proprieta'
+ * dai vecchi campi forced (3x3 intorno al centro, come faceva la v1).
  */
 public class CampRegistry extends SavedData {
+    /** Tetto rigido campi registrati: oltre, niente nuove fondazioni. */
+    public static final int MAX_REGISTERED_CAMPS = 64;
+
     public static class Camp {
         public final BlockPos center;
         public boolean discovered;
+        /** true se il campo e' selezionato per l'area attiva (chunk forzati da noi). */
         public boolean forced;
         public final long createdGameTime;
+        /** Ultima volta che un player e' stato vicino al campo scoperto.
+         *  L'area attiva segue il campo scoperto/visitato piu' di recente. */
+        public long lastDiscoveredGameTime;
 
-        Camp(BlockPos center, boolean discovered, boolean forced, long createdGameTime) {
+        Camp(BlockPos center, boolean discovered, boolean forced,
+             long createdGameTime, long lastDiscoveredGameTime) {
             this.center = center.immutable();
             this.discovered = discovered;
             this.forced = forced;
             this.createdGameTime = createdGameTime;
+            this.lastDiscoveredGameTime = lastDiscoveredGameTime;
+        }
+
+        Camp(BlockPos center, boolean discovered, boolean forced, long createdGameTime) {
+            this(center, discovered, forced, createdGameTime,
+                    discovered ? createdGameTime : 0L);
         }
     }
 
@@ -40,12 +64,34 @@ public class CampRegistry extends SavedData {
 
     private final List<Camp> camps = new ArrayList<>();
     private final List<BusinessData> businesses = new ArrayList<>();
+    /** Chunk (packed ChunkPos) forzati da NOI per l'area attiva. Persistiti:
+     *  al riavvio sappiamo cosa rilasciare senza toccare i /forceload del player. */
+    private final Set<Long> ownedForcedChunks = new LinkedHashSet<>();
 
     public List<BusinessData> businesses() { return businesses; }
 
     public void addBusiness(BusinessData business) {
         businesses.add(business);
         setDirty();
+    }
+
+    public boolean removeBusiness(BusinessData business) {
+        boolean removed = businesses.remove(business);
+        if (removed) setDirty();
+        return removed;
+    }
+
+    /**
+     * Pulizia record: imprese chiuse senza cassa ne' scorte non contengono
+     * piu' nulla da conservare (niente denaro/merci da perdere), si rimuovono
+     * dal registro cosi' non si accumulano per sempre. Ritorna quante.
+     */
+    public int pruneClosedEmptyBusinesses() {
+        int before = businesses.size();
+        businesses.removeIf(b -> !b.isOpen() && b.capitalEmeralds <= 0 && b.stock.isEmpty());
+        int removed = before - businesses.size();
+        if (removed > 0) setDirty();
+        return removed;
     }
 
     public BusinessData businessById(UUID id) {
@@ -65,7 +111,12 @@ public class CampRegistry extends SavedData {
 
     public List<Camp> camps() { return camps; }
 
+    /** Registra un campo; null se il tetto di {@link #MAX_REGISTERED_CAMPS} e' pieno. */
     public Camp addCamp(BlockPos center, long gameTime) {
+        for (Camp existing : camps) {
+            if (existing.center.equals(center)) return existing; // niente doppioni
+        }
+        if (camps.size() >= MAX_REGISTERED_CAMPS) return null;
         Camp camp = new Camp(center, false, false, gameTime);
         camps.add(camp);
         setDirty();
@@ -94,11 +145,26 @@ public class CampRegistry extends SavedData {
         return best;
     }
 
-    public void markDiscovered(Camp camp) {
+    /**
+     * Segna il campo scoperto e aggiorna l'ultimo passaggio del player
+     * (l'area attiva segue l'ultimo campo scoperto/visitato). Il chiamante
+     * limita la frequenza degli aggiornamenti per non sporcare il salvataggio.
+     */
+    public void markDiscovered(Camp camp, long gameTime) {
+        boolean changed = false;
         if (!camp.discovered) {
             camp.discovered = true;
-            setDirty();
+            changed = true;
         }
+        if (gameTime > camp.lastDiscoveredGameTime) {
+            camp.lastDiscoveredGameTime = gameTime;
+            changed = true;
+        }
+        if (changed) setDirty();
+    }
+
+    public void markDiscovered(Camp camp) {
+        markDiscovered(camp, Math.max(camp.lastDiscoveredGameTime, camp.createdGameTime));
     }
 
     public void markForced(Camp camp, boolean forced) {
@@ -106,6 +172,25 @@ public class CampRegistry extends SavedData {
             camp.forced = forced;
             setDirty();
         }
+    }
+
+    // ---------- Proprieta' chunk forzati (area attiva) ----------
+
+    /** Copia dei chunk forzati da noi (packed ChunkPos). */
+    public Set<Long> ownedForcedChunks() {
+        return new LinkedHashSet<>(ownedForcedChunks);
+    }
+
+    public boolean addOwnedForcedChunk(long packedChunkPos) {
+        boolean added = ownedForcedChunks.add(packedChunkPos);
+        if (added) setDirty();
+        return added;
+    }
+
+    public boolean removeOwnedForcedChunk(long packedChunkPos) {
+        boolean removed = ownedForcedChunks.remove(packedChunkPos);
+        if (removed) setDirty();
+        return removed;
     }
 
     @Override
@@ -119,9 +204,12 @@ public class CampRegistry extends SavedData {
             c.putBoolean("Discovered", camp.discovered);
             c.putBoolean("Forced", camp.forced);
             c.putLong("Created", camp.createdGameTime);
+            c.putLong("LastDiscovered", camp.lastDiscoveredGameTime);
             list.add(c);
         }
         tag.put("Camps", list);
+        long[] owned = ownedForcedChunks.stream().mapToLong(Long::longValue).sorted().toArray();
+        tag.putLongArray("OwnedForcedChunks", owned);
         ListTag biz = new ListTag();
         for (BusinessData business : businesses) {
             biz.add(business.save(registries));
@@ -135,15 +223,72 @@ public class CampRegistry extends SavedData {
         ListTag list = tag.getList("Camps", Tag.TAG_COMPOUND);
         for (int i = 0; i < list.size(); i++) {
             CompoundTag c = list.getCompound(i);
-            registry.camps.add(new Camp(
+            boolean discovered = c.getBoolean("Discovered");
+            long created = c.getLong("Created");
+            // v1: niente LastDiscovered -> la creazione fa da ultimo passaggio noto.
+            long lastDiscovered = c.contains("LastDiscovered")
+                    ? c.getLong("LastDiscovered")
+                    : (discovered ? created : 0L);
+            Camp camp = new Camp(
                     new BlockPos(c.getInt("X"), c.getInt("Y"), c.getInt("Z")),
-                    c.getBoolean("Discovered"),
+                    discovered,
                     c.getBoolean("Forced"),
-                    c.getLong("Created")));
+                    created,
+                    lastDiscovered);
+            // Dedupe per centro (salvataggi vecchi/manomessi): fonde i flag.
+            Camp duplicate = null;
+            for (Camp existing : registry.camps) {
+                if (existing.center.equals(camp.center)) { duplicate = existing; break; }
+            }
+            if (duplicate == null) {
+                registry.camps.add(camp);
+            } else {
+                duplicate.discovered |= camp.discovered;
+                duplicate.forced |= camp.forced;
+                duplicate.lastDiscoveredGameTime = Math.max(
+                        duplicate.lastDiscoveredGameTime, camp.lastDiscoveredGameTime);
+            }
+        }
+        // Cap campi registrati anche in lettura: restano scoperti e recenti.
+        if (registry.camps.size() > MAX_REGISTERED_CAMPS) {
+            List<Camp> byPriority = new ArrayList<>(registry.camps);
+            byPriority.sort(Comparator
+                    .comparing((Camp camp) -> !camp.discovered)
+                    .thenComparing(Comparator.comparingLong(
+                            (Camp camp) -> camp.lastDiscoveredGameTime).reversed())
+                    .thenComparing(Comparator.comparingLong(
+                            (Camp camp) -> camp.createdGameTime).reversed()));
+            Set<Camp> keep = new HashSet<>(byPriority.subList(0, MAX_REGISTERED_CAMPS));
+            int dropped = registry.camps.size() - MAX_REGISTERED_CAMPS;
+            registry.camps.removeIf(camp -> !keep.contains(camp));
+            NpcLifeMod.LOGGER.warn("NPC Life: registro campi oltre il tetto ({}), "
+                    + "rimossi {} campi non scoperti/vecchi dal registro", MAX_REGISTERED_CAMPS, dropped);
+        }
+        if (tag.contains("OwnedForcedChunks")) {
+            for (long packed : tag.getLongArray("OwnedForcedChunks")) {
+                registry.ownedForcedChunks.add(packed);
+            }
+        } else {
+            // v1: i chunk forzati erano il 3x3 intorno ai campi forced.
+            // Li rivendichiamo come nostri cosi' l'area attiva puo' rilasciarli
+            // invece di lasciarli forzati per sempre.
+            for (Camp camp : registry.camps) {
+                if (!camp.forced) continue;
+                int cx = camp.center.getX() >> 4;
+                int cz = camp.center.getZ() >> 4;
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        registry.ownedForcedChunks.add(ChunkPos.asLong(cx + dx, cz + dz));
+                    }
+                }
+            }
         }
         ListTag biz = tag.getList("Businesses", Tag.TAG_COMPOUND);
+        Set<UUID> seenBusinessIds = new HashSet<>();
         for (int i = 0; i < biz.size(); i++) {
-            registry.businesses.add(BusinessData.load(biz.getCompound(i), registries));
+            BusinessData business = BusinessData.load(biz.getCompound(i), registries);
+            if (business.id != null && !seenBusinessIds.add(business.id)) continue; // doppione
+            registry.businesses.add(business);
         }
         return registry;
     }
