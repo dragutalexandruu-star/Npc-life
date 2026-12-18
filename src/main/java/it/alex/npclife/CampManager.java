@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.List;
@@ -77,6 +78,8 @@ import net.minecraft.world.phys.AABB;
 public final class CampManager {
     private static final Map<UUID, BlockPos> LAST_ANCHOR = new HashMap<>();
     private static final String[] JOBS = {"costruttore", "mercante", "raccoglitore", "esploratore"};
+    private static final int[][] SLOPE_CORNERS = {{-4, -4}, {4, -4}, {-4, 4}, {4, 4}};
+    private static String lastPregenBossbarName = null;
     /** Riprova arrivi dopo la notte: mai una fase bloccata sul periodo. */
     private static final long ARRIVAL_NIGHT_RETRY_TICKS = 600;
     private static long tickCounter = 0;
@@ -1074,16 +1077,23 @@ public final class CampManager {
         double fraction = Math.min(1.0,
                 (double) registry.pregenBudgetUsedSeconds() / (double) budgetSeconds);
         long remainingSeconds = Math.max(0, budgetSeconds - registry.pregenBudgetUsedSeconds());
-        pregenBossbar.setProgress((float) fraction);
-        pregenBossbar.setName(Component.literal(String.format(Locale.ROOT,
+        if (Math.abs(pregenBossbar.getProgress() - (float) fraction) > 0.001f) {
+            pregenBossbar.setProgress((float) fraction);
+        }
+        String bossbarName = String.format(Locale.ROOT,
                 "Pre-generazione %s: %.0f%% budget, ~%d min rimasti, %.0f chunk/min, %d chunk",
                 pregenPhaseName(registry.pregenPhase()), fraction * 100,
                 remainingSeconds / 60, pregenChunksPerMinute(),
-                registry.pregenChunksRequested())));
+                registry.pregenChunksRequested());
+        if (!bossbarName.equals(lastPregenBossbarName)) {
+            lastPregenBossbarName = bossbarName;
+            pregenBossbar.setName(Component.literal(bossbarName));
+        }
         // Aggiungi chi e' online, rimuovi chi e' uscito.
         List<ServerPlayer> online = server.getPlayerList().getPlayers();
+        Set<ServerPlayer> onlineSet = new HashSet<>(online);
         for (ServerPlayer player : new ArrayList<>(pregenBossbar.getPlayers())) {
-            if (!online.contains(player)) pregenBossbar.removePlayer(player);
+            if (!onlineSet.contains(player)) pregenBossbar.removePlayer(player);
         }
         for (ServerPlayer player : online) {
             if (!pregenBossbar.getPlayers().contains(player)) pregenBossbar.addPlayer(player);
@@ -1093,6 +1103,7 @@ public final class CampManager {
 
     private static void hidePregenBossbar() {
         if (pregenBossbar != null) {
+            lastPregenBossbarName = null;
             pregenBossbar.removeAllPlayers();
             pregenBossbar.setVisible(false);
             pregenBossbar = null;
@@ -1385,7 +1396,7 @@ public final class CampManager {
      */
     private static BlockPos surfaceSpot(ServerLevel level, int x, int z, BlockPos exemptCenter,
                                         boolean requireNeighborChunks) {
-        if (!level.hasChunkAt(new BlockPos(x, 0, z))) return null;
+        if (!level.hasChunk(x >> 4, z >> 4)) return null;
         int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
         BlockPos pos = new BlockPos(x, y, z);
         BlockState ground = level.getBlockState(pos.below());
@@ -1397,10 +1408,9 @@ public final class CampManager {
         if (!level.getBlockState(pos).isAir() || !level.getBlockState(pos.above()).isAir()) return null;
         if (!level.canSeeSky(pos)) return null;
         // Pendenza dolce: angoli entro 3 blocchi di altezza.
-        int[][] corners = {{-4, -4}, {4, -4}, {-4, 4}, {4, 4}};
-        for (int[] c : corners) {
+        for (int[] c : SLOPE_CORNERS) {
             if (requireNeighborChunks) {
-                if (!level.hasChunkAt(new BlockPos(x + c[0], 0, z + c[1]))) return null;
+                if (!level.hasChunk((x + c[0]) >> 4, (z + c[1]) >> 4)) return null;
             } else if (((x + c[0]) >> 4) != (x >> 4) || ((z + c[1]) >> 4) != (z >> 4)) {
                 return null; // angolo fuori dal chunk centrale: non valutabile senza generare
             }
@@ -1447,8 +1457,22 @@ public final class CampManager {
         return false;
     }
 
+    // Cache classificazione per tipo di blocco: le ~55 is() si pagano una
+    // volta per Block, non per ogni cella scansionata. Tag e blocchi sono
+    // statici a datapack caricato; stessa predicate, stesso risultato.
+    private static final Map<net.minecraft.world.level.block.Block, Boolean> ARTIFICIAL_CACHE =
+            new IdentityHashMap<>();
+
     /** Blocchi che in superficie significano "qui vive/costruisce qualcuno". */
     private static boolean isArtificial(BlockState state) {
+        Boolean cached = ARTIFICIAL_CACHE.get(state.getBlock());
+        if (cached != null) return cached;
+        boolean result = isArtificialUncached(state);
+        ARTIFICIAL_CACHE.put(state.getBlock(), result);
+        return result;
+    }
+
+    private static boolean isArtificialUncached(BlockState state) {
         if (state.is(BlockTags.PLANKS) || state.is(BlockTags.DOORS)
                 || state.is(BlockTags.TRAPDOORS) || state.is(BlockTags.FENCE_GATES)
                 || state.is(BlockTags.FENCES) || state.is(BlockTags.BEDS)
@@ -2011,7 +2035,7 @@ public final class CampManager {
             for (int[] offset : offsets) {
                 int x = camp.center.getX() + offset[0];
                 int z = camp.center.getZ() + offset[1];
-                if (!level.hasChunkAt(new BlockPos(x, 0, z))) continue;
+                if (!level.hasChunk(x >> 4, z >> 4)) continue;
                 int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
                 BlockPos pos = new BlockPos(x, y, z);
                 if (level.getBlockState(pos).isAir()

@@ -181,6 +181,8 @@ public class NpcEntity extends PathfinderMob {
     // --- Effetti visivi leggeri (transienti, mai in NBT) ---
     private long nextVisualTick = 0;      // cadenza particelle sfalsata per NPC
     private String lastNameplate = "";    // cache targhetta: niente sync a vuoto
+    private String lastPlateName = null;
+    private String lastPlateLabel = null;
     // --- Animazioni (transienti, mai in NBT) ---
     private int animAction = ANIM_NONE;   // azione corrente lato server
     private long animActionUntilTick = 0; // scadenza azione (server)
@@ -713,10 +715,10 @@ public class NpcEntity extends PathfinderMob {
     /** Chunk caricato? Mai getHeight/getBlockState/setBlock fuori dai chunk caricati:
      *  farlo genererebbe/caricherebbe terreno nuovo. */
     private boolean chunkLoaded(ServerLevel level, BlockPos pos) {
-        return level.hasChunkAt(pos);
+        return level.hasChunk(pos.getX() >> 4, pos.getZ() >> 4);
     }
     private boolean chunkLoaded(ServerLevel level, int x, int z) {
-        return level.hasChunkAt(new BlockPos(x, 0, z));
+        return level.hasChunk(x >> 4, z >> 4); // niente allocazione BlockPos
     }
     private boolean canModifyWorld(ServerLevel level) {
         return level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING);
@@ -938,8 +940,20 @@ public class NpcEntity extends PathfinderMob {
     }
 
     private int countLogs() {
-        return countItem(Items.OAK_LOG) + countItem(Items.BIRCH_LOG) + countItem(Items.SPRUCE_LOG)
-                + countItem(Items.JUNGLE_LOG) + countItem(Items.ACACIA_LOG) + countItem(Items.DARK_OAK_LOG);
+        // Una sola passata sui 18 slot (prima: 6 countItem = 108 controlli).
+        // Stesso insieme di tronchi di prima, stesso totale.
+        int total = 0;
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (stack.isEmpty()) continue;
+            Item item = stack.getItem();
+            if (item == Items.OAK_LOG || item == Items.BIRCH_LOG || item == Items.SPRUCE_LOG
+                    || item == Items.JUNGLE_LOG || item == Items.ACACIA_LOG
+                    || item == Items.DARK_OAK_LOG) {
+                total += stack.getCount();
+            }
+        }
+        return total;
     }
 
     @Override
@@ -1053,7 +1067,7 @@ public class NpcEntity extends PathfinderMob {
             // Se sta minando un blocco, continua finche' non lo rompe (azione vera).
             if (mineTarget != null) { tickMining(level, now); return; }
             // Appena minato: resta vicino finche' scade il pickup delay dei drop.
-            if (now < pendingCollectUntilTick) { collectNearbyDrops(level); return; }
+            if (now < pendingCollectUntilTick) { return; } // collect gia' fatto sopra in questo think
         }
 
         // Giorno: vita vera, secondo il mestiere.
@@ -1101,8 +1115,8 @@ public class NpcEntity extends PathfinderMob {
         switch (job) {
             case "costruttore" -> {
                 int plankGoal = housesBuilt < effectiveHouseCap() ? HOUSE_PLANK_COST : 16;
-                if (countItem(Items.OAK_PLANKS) + countLogs() * 4 < plankGoal
-                        && now >= nextActionTick) {
+                if (now >= nextActionTick
+                        && countItem(Items.OAK_PLANKS) + countLogs() * 4 < plankGoal) {
                     nextActionTick = now + 100;
                     if (startMining(level, "log")) return;
                 }
@@ -1115,7 +1129,7 @@ public class NpcEntity extends PathfinderMob {
                 }
             }
             case "raccoglitore" -> {
-                if ((countLogs() < 4 || foodLevel < 10) && now >= nextActionTick) {
+                if (now >= nextActionTick && (countLogs() < 4 || foodLevel < 10)) {
                     nextActionTick = now + 100;
                     if (startMining(level, "log")) return;
                 }
@@ -1157,8 +1171,9 @@ public class NpcEntity extends PathfinderMob {
 
     /** Sta accumulando assi per una casa: non le spreca in piccole cose. */
     private boolean savingForHouse() {
-        return housesBuilt < effectiveHouseCap() && countItem(Items.OAK_PLANKS) >= 48
-                && countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST;
+        if (housesBuilt >= effectiveHouseCap()) return false;
+        int planks = countItem(Items.OAK_PLANKS);
+        return planks >= 48 && planks < HOUSE_PLANK_COST;
     }
 
     /**
@@ -1515,6 +1530,7 @@ public class NpcEntity extends PathfinderMob {
                 this.getBoundingBox().inflate(3.5))) {
             ItemStack stack = drop.getItem();
             if (stack.isEmpty() || stack.is(Items.EMERALD)) continue;
+            if (drop.hasPickUpDelay()) continue; // niente serializzazione NBT per questo
             CompoundTag tag = drop.saveWithoutId(new CompoundTag());
             if (tag.getShort("PickupDelay") > 0) continue; // appena caduto: non ancora raccoglibile
             if (tag.hasUUID("Owner") && !this.getUUID().equals(tag.getUUID("Owner"))) continue;
@@ -2245,15 +2261,23 @@ public class NpcEntity extends PathfinderMob {
      *  da casa, solo in chunk caricati (mai generare terreno per contare). */
     private int countFreeSleepingSpots(ServerLevel level, int population) {
         if (home == null) return 0;
+        // Il chiamante usa solo la soglia "almeno 1 posto libero":
+        // fermarsi appena la capacita' supera la popolazione (risultato
+        // cappato alla soglia utile, esito identico per il gate nascite).
+        int needed = population <= 1 ? 0 : (population - 2) / 3 + 1;
+        if (needed == 0) return 1;
         int spots = 0;
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        outer:
         for (int x = home.getX() - 12; x <= home.getX() + 12; x++) {
             for (int z = home.getZ() - 12; z <= home.getZ() + 12; z++) {
                 if (!chunkLoaded(level, x, z)) continue;
                 for (int y = home.getY() - 2; y <= home.getY() + 4; y++) {
-                    BlockState state = level.getBlockState(new BlockPos(x, y, z));
+                    BlockState state = level.getBlockState(pos.set(x, y, z));
                     if (state.is(Blocks.HAY_BLOCK)) spots++;
                     else if (state.is(BlockTags.BEDS)
                             && state.getValue(BedBlock.PART) == BedPart.HEAD) spots++;
+                    if (spots >= needed) break outer;
                 }
             }
         }
@@ -2415,6 +2439,11 @@ public class NpcEntity extends PathfinderMob {
         String name = family.fullName();
         String label = family.stage().isChild() ? "" : jobLabel();
         if (label == null || label.isBlank() || label.equals("nessuno")) label = "";
+        // Cache sugli input: niente costruzione stringhe a ogni think.
+        if (name.equals(lastPlateName) && label.equals(lastPlateLabel)
+                && this.getCustomName() != null) return;
+        lastPlateName = name;
+        lastPlateLabel = label;
         String plate = label.isEmpty() ? name : name + " \u00b7 " + label;
         if (plate.equals(lastNameplate)
                 && this.getCustomName() != null

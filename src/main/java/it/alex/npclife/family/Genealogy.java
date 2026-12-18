@@ -1,8 +1,6 @@
 package it.alex.npclife.family;
 
 import net.minecraft.util.RandomSource;
-import java.util.HashSet;
-import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -27,19 +25,17 @@ public final class Genealogy {
     public static boolean isCloseRelative(UUID aId, FamilyData a, UUID bId, FamilyData b) {
         if (aId == null || bId == null || a == null || b == null) return true;
         if (aId.equals(bId)) return true;
-        Set<UUID> aParents = parentsOf(a);   // nascita + adottivo
-        Set<UUID> bParents = parentsOf(b);
-        // Genitore/figlio, entrambe le direzioni (nascita e adozione).
-        if (aParents.contains(bId) || bParents.contains(aId)) return true;
+        // Niente HashSet per coppia: confronti diretti sui max 3 genitori
+        // noti (2 di nascita + adottivo), stesse regole di prima.
+        if (isParentOf(a, bId) || isParentOf(b, aId)) return true;
         if (a.childIds.contains(bId) || b.childIds.contains(aId)) return true;
-        // Genitore acquisito: A e' il partner di un genitore di B (o viceversa).
-        if (a.partnerId != null && bParents.contains(a.partnerId)) return true;
-        if (b.partnerId != null && aParents.contains(b.partnerId)) return true;
-        // Fratelli: almeno un genitore noto in comune, adottivo incluso
-        // (copre adottati nella stessa famiglia e figliastri adottati).
-        for (UUID p : aParents) {
-            if (bParents.contains(p)) return true;
+        if (a.partnerId != null && isParentOf(b, a.partnerId)) return true;
+        if (b.partnerId != null && isParentOf(a, b.partnerId)) return true;
+        // Fratelli: almeno un genitore noto in comune, adottivo incluso.
+        for (UUID p : a.parentIds) {
+            if (p != null && isParentOf(b, p)) return true;
         }
+        if (a.adoptiveParentId != null && isParentOf(b, a.adoptiveParentId)) return true;
         // Nonno/nipote di nascita (nonni catturati alla nascita).
         for (UUID g : a.grandparentIds) {
             if (bId.equals(g)) return true;
@@ -49,20 +45,19 @@ public final class Genealogy {
         }
         // Nonno adottivo/acquisito: B e' genitore (childIds) di un genitore
         // di A, oppure partner di un nonno noto di A (e viceversa).
-        if (isGrandparentOf(bId, b, a, aParents)) return true;
-        if (isGrandparentOf(aId, a, b, bParents)) return true;
+        if (isGrandparentOf(b, a)) return true;
+        if (isGrandparentOf(a, b)) return true;
         // Gia' partner: comunque famiglia.
         return aId.equals(b.partnerId) || bId.equals(a.partnerId);
     }
 
-    /** Genitori noti: i due di nascita piu' l'eventuale adottivo. */
-    private static Set<UUID> parentsOf(FamilyData data) {
-        Set<UUID> parents = new HashSet<>();
+    /** id e' un genitore noto (nascita o adottivo) di data? */
+    private static boolean isParentOf(FamilyData data, UUID id) {
+        if (id == null) return false;
         for (UUID p : data.parentIds) {
-            if (p != null) parents.add(p);
+            if (id.equals(p)) return true;
         }
-        if (data.adoptiveParentId != null) parents.add(data.adoptiveParentId);
-        return parents;
+        return id.equals(data.adoptiveParentId);
     }
 
     /**
@@ -70,11 +65,12 @@ public final class Genealogy {
      * {@code child}: ha tra i figli registrati un genitore del bambino,
      * oppure e' il partner di un suo nonno noto.
      */
-    private static boolean isGrandparentOf(UUID maybeGrandparentId, FamilyData maybeGrandparent,
-                                           FamilyData child, Set<UUID> childParents) {
-        for (UUID parent : childParents) {
-            if (maybeGrandparent.childIds.contains(parent)) return true;
+    private static boolean isGrandparentOf(FamilyData maybeGrandparent, FamilyData child) {
+        for (UUID parent : child.parentIds) {
+            if (parent != null && maybeGrandparent.childIds.contains(parent)) return true;
         }
+        if (child.adoptiveParentId != null
+                && maybeGrandparent.childIds.contains(child.adoptiveParentId)) return true;
         if (maybeGrandparent.partnerId != null) {
             for (UUID g : child.grandparentIds) {
                 if (maybeGrandparent.partnerId.equals(g)) return true;

@@ -40,9 +40,15 @@ public final class PriceCatalog {
             this.sellable = sellable;
         }
 
+        private String cachedItemId = null;
+
         public String itemId() {
-            ResourceLocation id = BuiltInRegistries.ITEM.getKey(item);
-            return id == null ? "" : id.toString();
+            // Cache pigra: niente lookup registro + toString a ogni chiamata.
+            if (cachedItemId == null) {
+                ResourceLocation id = BuiltInRegistries.ITEM.getKey(item);
+                cachedItemId = id == null ? "" : id.toString();
+            }
+            return cachedItemId;
         }
     }
 

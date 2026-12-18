@@ -11,6 +11,7 @@ import net.minecraft.client.renderer.entity.layers.RenderLayer;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
+import org.joml.Quaternionf;
 
 /**
  * Zaino sulle spalle per i gruppi che commerciano tra biomi: quando
@@ -22,6 +23,9 @@ import net.minecraft.world.item.ItemStack;
 public class BackpackLayer extends RenderLayer<NpcEntity, NpcModel<NpcEntity>> {
     private final ItemRenderer itemRenderer;
     private final ItemStack backpack = new ItemStack(NpcLifeItems.BACKPACK);
+    // Rotazioni precalcolate: niente allocazioni per frame per portatore.
+    private static final Quaternionf ROT_Y_180 = Axis.YP.rotationDegrees(180.0f);
+    private static final Quaternionf ROT_X_8 = Axis.XP.rotationDegrees(8.0f);
 
     public BackpackLayer(RenderLayerParent<NpcEntity, NpcModel<NpcEntity>> parent,
                          ItemRenderer itemRenderer) {
@@ -40,8 +44,8 @@ public class BackpackLayer extends RenderLayer<NpcEntity, NpcModel<NpcEntity>> {
         // Dietro la schiena (z positivo = retro nel modello umanoide),
         // a meta' busto, leggermente inclinato come uno zaino vero.
         poseStack.translate(0.0, 0.28, 0.24);
-        poseStack.mulPose(Axis.YP.rotationDegrees(180.0f));
-        poseStack.mulPose(Axis.XP.rotationDegrees(8.0f));
+        poseStack.mulPose(ROT_Y_180);
+        poseStack.mulPose(ROT_X_8);
         poseStack.scale(1.15f, 1.15f, 1.15f);
         this.itemRenderer.renderStatic(entity, backpack, ItemDisplayContext.FIXED,
                 false, poseStack, buffer, entity.level(), packedLight,

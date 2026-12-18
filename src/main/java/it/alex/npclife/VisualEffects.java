@@ -45,9 +45,16 @@ public final class VisualEffects {
                                int count, double spread, double speed) {
         if (level == null || particle == null || count <= 0) return false;
         if (!playerCanSee(level, x, y, z)) return false;
+        emitChecked(level, particle, x, y, z, count, spread, speed);
+        return true;
+    }
+
+    /** Emissione gia' guardata dal chiamante: niente seconda scansione player. */
+    private static void emitChecked(ServerLevel level, ParticleOptions particle,
+                                    double x, double y, double z,
+                                    int count, double spread, double speed) {
         level.sendParticles(particle, x, y, z,
                 Math.min(count, MAX_COUNT), spread, spread, spread, speed);
-        return true;
     }
 
     /** Cuoricini sopra la testa (coppie, corteggiamento, nascite, regali). */
@@ -97,18 +104,19 @@ public final class VisualEffects {
      */
     public static void campfire(ServerLevel level, BlockPos pos) {
         if (pos == null) return;
-        emit(level, ParticleTypes.FLAME, pos.getX() + 0.5,
-                pos.getY() + 0.6, pos.getZ() + 0.5, 1, 0.2, 0.01);
-        emit(level, ParticleTypes.CAMPFIRE_COSY_SMOKE, pos.getX() + 0.5,
-                pos.getY() + 0.9, pos.getZ() + 0.5, 1, 0.15, 0.01);
+        double x = pos.getX() + 0.5, z = pos.getZ() + 0.5;
+        if (!playerCanSee(level, x, pos.getY() + 0.6, z)) return;
+        emitChecked(level, ParticleTypes.FLAME, x, pos.getY() + 0.6, z, 1, 0.2, 0.01);
+        emitChecked(level, ParticleTypes.CAMPFIRE_COSY_SMOKE, x, pos.getY() + 0.9, z, 1, 0.15, 0.01);
     }
 
     /** Festa del campo: note + stelline sopra un residente, una volta sola. */
     public static void festival(ServerLevel level, NpcEntity npc) {
         if (npc == null) return;
         double y = npc.getY() + npc.getBbHeight() + 0.3;
-        emit(level, ParticleTypes.HAPPY_VILLAGER, npc.getX(), y, npc.getZ(), 3, 0.3, 0.0);
-        emit(level, ParticleTypes.NOTE, npc.getX(), y + 0.2, npc.getZ(), 1, 0.3, 0.0);
+        if (!playerCanSee(level, npc.getX(), y, npc.getZ())) return;
+        emitChecked(level, ParticleTypes.HAPPY_VILLAGER, npc.getX(), y, npc.getZ(), 3, 0.3, 0.0);
+        emitChecked(level, ParticleTypes.NOTE, npc.getX(), y + 0.2, npc.getZ(), 1, 0.3, 0.0);
     }
 
     /** Vessillo/cultura: scintille d'incanto rare intorno allo stendardo. */

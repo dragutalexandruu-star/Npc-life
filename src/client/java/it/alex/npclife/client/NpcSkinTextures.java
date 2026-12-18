@@ -47,7 +47,7 @@ import java.util.UUID;
 final class NpcSkinTextures {
 
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final int MAX_CACHED = 128;
+    private static final int MAX_CACHED = 512; // anti-thrash oltre 128 NPC visibili (~8MB GPU)
 
     // Fallback vanilla sempre presente: nessuno asset binario da distribuire,
     // nessun missing-texture se la generazione procedurale fallisse.
@@ -142,7 +142,9 @@ final class NpcSkinTextures {
 
     private static boolean isFemale(NpcEntity entity, long seed) {
         if (entity.getCustomName() != null) {
-            String first = entity.getCustomName().getString().split(" ")[0];
+            String full = entity.getCustomName().getString();
+            int space = full.indexOf(' ');
+            String first = space < 0 ? full : full.substring(0, space);
             if (FEMALE_NAMES.contains(first)) return true;
             if (MALE_NAMES.contains(first)) return false;
         }
@@ -185,8 +187,9 @@ final class NpcSkinTextures {
     }
 
     private static boolean isAny(ItemStack stack, Item... items) {
+        Item held = stack.getItem();
         for (Item item : items) {
-            if (stack.is(item)) return true;
+            if (held == item) return true; // identita': stessi item, niente tag lookup
         }
         return false;
     }

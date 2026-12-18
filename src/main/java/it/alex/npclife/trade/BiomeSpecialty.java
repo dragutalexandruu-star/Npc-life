@@ -162,6 +162,15 @@ public final class BiomeSpecialty {
     /** Normalizza un id merce: minuscolo, namespace minecraft se assente; null se vuoto. */
     public static String normalizeItemId(String itemId) {
         if (itemId == null) return null;
+        // Fast-path: id interni gia' normalizzati (minuscoli, con namespace).
+        if (!itemId.isEmpty() && itemId.indexOf(':') > 0) {
+            boolean normalized = true;
+            for (int i = 0; i < itemId.length(); i++) {
+                char ch = itemId.charAt(i);
+                if (ch <= ' ' || (ch >= 'A' && ch <= 'Z')) { normalized = false; break; }
+            }
+            if (normalized) return itemId;
+        }
         String id = itemId.trim().toLowerCase(Locale.ROOT);
         if (id.isEmpty()) return null;
         return id.indexOf(':') >= 0 ? id : "minecraft:" + id;

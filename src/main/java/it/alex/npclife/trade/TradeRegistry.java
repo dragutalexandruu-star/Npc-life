@@ -10,7 +10,9 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.saveddata.SavedData;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Registro persistente del commercio tra biomi (data/npclife_trade.dat).
@@ -59,6 +61,14 @@ public class TradeRegistry extends SavedData {
             new SavedData.Factory<>(TradeRegistry::new, TradeRegistry::load, null);
 
     private final List<Route> routes = new ArrayList<>();
+    // Indice ricerche: routeBetween O(1) invece di scansione lineare.
+    // La lista resta la verita' per salvataggio/iterazione.
+    private final Map<BlockPos, Map<BlockPos, Route>> routeIndex = new HashMap<>();
+
+    private void indexRoute(Route r) {
+        routeIndex.computeIfAbsent(r.a, k -> new HashMap<>()).put(r.b, r);
+        routeIndex.computeIfAbsent(r.b, k -> new HashMap<>()).put(r.a, r);
+    }
 
     public static TradeRegistry get(ServerLevel level) {
         return level.getDataStorage().computeIfAbsent(FACTORY, "npclife_trade");
@@ -68,8 +78,8 @@ public class TradeRegistry extends SavedData {
 
     public Route routeBetween(BlockPos x, BlockPos y) {
         if (x == null || y == null) return null;
-        for (Route r : routes) if (r.connects(x, y)) return r;
-        return null;
+        Map<BlockPos, Route> byOther = routeIndex.get(x);
+        return byOther == null ? null : byOther.get(y);
     }
 
     public boolean knows(BlockPos x, BlockPos y) {
@@ -83,6 +93,7 @@ public class TradeRegistry extends SavedData {
         if (routes.size() >= MAX_ROUTES) return null;
         Route route = new Route(x, y, day);
         routes.add(route);
+        indexRoute(route);
         setDirty();
         return route;
     }
@@ -129,6 +140,7 @@ public class TradeRegistry extends SavedData {
                 r.lastTripDay = c.contains("LastTripDay") ? c.getLong("LastTripDay") : -1;
                 r.lastTradeDay = c.contains("LastTradeDay") ? c.getLong("LastTradeDay") : -1;
                 registry.routes.add(r);
+                registry.indexRoute(r);
             } catch (RuntimeException e) {
                 NpcLifeMod.LOGGER.warn("NPC Life: rotta commerciale {} illeggibile, saltata", i, e);
             }

@@ -92,19 +92,25 @@ public final class CampResources {
                 for (int dy = -6; dy <= 4; dy++) {
                     pos.set(x, y + dy, z);
                     BlockState state = level.getBlockState(pos);
-                    if (state.is(Blocks.WATER)) c.water++;
+                    // Identita' di blocco prima del tag: stesse categorie,
+                    // niente catene is() per i blocchi comuni (terra/erba/aria).
+                    net.minecraft.world.level.block.Block block = state.getBlock();
+                    if (block == Blocks.WATER) c.water++;
+                    else if (block == NpcLifeItems.MEDICINAL_HERB_BLOCK) c.herbs++;
+                    else if (block == Blocks.SWEET_BERRY_BUSH || block == Blocks.WHEAT
+                            || block == Blocks.CARROTS || block == Blocks.POTATOES
+                            || block == Blocks.BEETROOTS || block == Blocks.MELON
+                            || block == Blocks.PUMPKIN) c.food++;
+                    else if (block == Blocks.STONE || block == Blocks.COBBLESTONE
+                            || block == Blocks.ANDESITE || block == Blocks.DIORITE
+                            || block == Blocks.GRANITE) c.stone++;
+                    else if (block == Blocks.COAL_ORE || block == Blocks.DEEPSLATE_COAL_ORE) c.coal++;
+                    else if (block == Blocks.IRON_ORE || block == Blocks.DEEPSLATE_IRON_ORE) c.iron++;
                     else if (state.is(BlockTags.LOGS)) c.logs++;
-                    else if (state.is(NpcLifeItems.MEDICINAL_HERB_BLOCK)) c.herbs++;
-                    else if (state.is(Blocks.SWEET_BERRY_BUSH) || state.is(Blocks.WHEAT)
-                            || state.is(Blocks.CARROTS) || state.is(Blocks.POTATOES)
-                            || state.is(Blocks.BEETROOTS) || state.is(Blocks.MELON)
-                            || state.is(Blocks.PUMPKIN)) c.food++;
-                    else if (state.is(Blocks.STONE) || state.is(Blocks.COBBLESTONE)
-                            || state.is(Blocks.ANDESITE) || state.is(Blocks.DIORITE)
-                            || state.is(Blocks.GRANITE)) c.stone++;
-                    else if (state.is(Blocks.COAL_ORE) || state.is(Blocks.DEEPSLATE_COAL_ORE)) c.coal++;
-                    else if (state.is(Blocks.IRON_ORE) || state.is(Blocks.DEEPSLATE_IRON_ORE)) c.iron++;
                 }
+                // Early-exit a soglie saturate (score+ensure): risultato identico.
+                if (c.water > 0 && c.logs >= 4 && c.food >= 2 && c.herbs >= 4
+                        && c.stone > 0 && c.coal > 0 && c.iron > 0) return c;
             }
         }
         return c;

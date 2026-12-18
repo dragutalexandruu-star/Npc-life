@@ -21,7 +21,9 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Commercio tra biomi, forma semplice (Alex): niente carovana grande.
@@ -55,7 +57,7 @@ public final class TradeService {
     /** Specialita' del campo: bioma vero se chunk caricato, cultura come ripiego. */
     public static BiomeSpecialty.Profile profileAt(ServerLevel level, CampRegistry.Camp camp) {
         if (camp == null) return BiomeSpecialty.profileFor(null);
-        if (level.hasChunkAt(camp.center)) {
+        if (level.hasChunk(camp.center.getX() >> 4, camp.center.getZ() >> 4)) {
             String biomeId = level.getBiome(camp.center).unwrapKey()
                     .map(key -> key.location().toString()).orElse("");
             BiomeSpecialty.Profile profile = BiomeSpecialty.profileForBiomeId(biomeId);
@@ -88,14 +90,20 @@ public final class TradeService {
         CampRegistry registry = CampRegistry.get(level);
         TradeRegistry trade = TradeRegistry.get(level);
 
+        // Memo profili per questo controllo: un profilo per campo, non per coppia.
+        Map<BlockPos, BiomeSpecialty.Profile> profileMemo = new HashMap<>();
         for (CampRegistry.Camp camp : registry.camps()) {
-            if (!camp.discovered || !level.hasChunkAt(camp.center)) continue;
+            if (!camp.discovered || !level.hasChunk(camp.center.getX() >> 4, camp.center.getZ() >> 4)) continue;
+            // Destinazione (pura) prima della query entita': niente scansione
+            // NPC per campi senza meta possibile. Ordine RNG invariato:
+            // il tiro di probabilita' resta dopo entrambi i gate.
+            CampRegistry.Camp destination = chooseDestination(level, registry, trade, camp, day, profileMemo);
+            if (destination == null) continue;
             List<NpcEntity> npcs = adultsAt(level, camp.center);
             if (npcs.size() < 4) continue; // il campo non si svuota per commerciare
-            if (npcs.stream().anyMatch(NpcEntity::isCaravanTravelling)) continue;
-
-            CampRegistry.Camp destination = chooseDestination(level, registry, trade, camp, day);
-            if (destination == null) continue;
+            boolean travelling = false;
+            for (NpcEntity npc : npcs) if (npc.isCaravanTravelling()) { travelling = true; break; }
+            if (travelling) continue;
             if (level.random.nextDouble() > NpcLifeConfig.tradeDepartureChance) continue;
             if (tryDepart(server, level, registry, trade, camp, destination, npcs, day)) {
                 return; // una partenza per controllo
@@ -122,8 +130,10 @@ public final class TradeService {
      */
     private static CampRegistry.Camp chooseDestination(ServerLevel level, CampRegistry registry,
                                                        TradeRegistry trade,
-                                                       CampRegistry.Camp origin, long day) {
-        BiomeSpecialty.Profile originProfile = profileAt(level, origin);
+                                                       CampRegistry.Camp origin, long day,
+                                                       Map<BlockPos, BiomeSpecialty.Profile> profileMemo) {
+        BiomeSpecialty.Profile originProfile = profileMemo.computeIfAbsent(
+                origin.center, k -> profileAt(level, origin));
         CampRegistry.Camp bestKnown = null;
         double bestScore = 0;
         CampRegistry.Camp nearestUnknown = null;
@@ -132,7 +142,8 @@ public final class TradeService {
             if (other == origin || !other.discovered) continue;
             double dist = Math.sqrt(origin.center.distSqr(other.center));
             if (dist < 96 || dist > NpcLifeConfig.tradeMaxDistanceBlocks) continue;
-            BiomeSpecialty.Profile otherProfile = profileAt(level, other);
+            BiomeSpecialty.Profile otherProfile = profileMemo.computeIfAbsent(
+                    other.center, k -> profileAt(level, other));
             if (otherProfile.territory() == originProfile.territory()) continue;
             TradeRegistry.Route route = trade.routeBetween(origin.center, other.center);
             if (route == null) {
