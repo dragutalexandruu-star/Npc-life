@@ -29,6 +29,11 @@ import net.minecraft.world.level.saveddata.SavedData;
  * Compatibilita' NBT v1: tag senza "LastDiscovered" ricade sulla creazione
  * (se scoperto), tag senza "OwnedForcedChunks" ricostruisce la proprieta'
  * dai vecchi campi forced (3x3 intorno al centro, come faceva la v1).
+ * Compatibilita' v2 (pre-generazione): tag senza "Pregenerated" = campo da
+ * esplorazione (false), senza "PregenAttempts"/"PregenExhaustedForTarget"
+ * = nessun tentativo ancora. Un downgrade a v2 ignora i tag nuovi: i campi
+ * pre-generati restano semplici campi non scoperti (vita in pausa finche'
+ * il player non li trova), nessun dato perso.
  */
 public class CampRegistry extends SavedData {
     /** Tetto rigido campi registrati: oltre, niente nuove fondazioni. */
@@ -39,18 +44,27 @@ public class CampRegistry extends SavedData {
         public boolean discovered;
         /** true se il campo e' selezionato per l'area attiva (chunk forzati da noi). */
         public boolean forced;
+        /** true se fondato dalla pre-generazione intorno allo spawn: finche'
+         *  non scoperto vive molto lentamente a rotazione (vedi PREGEN.md). */
+        public boolean pregenerated;
         public final long createdGameTime;
         /** Ultima volta che un player e' stato vicino al campo scoperto.
          *  L'area attiva segue il campo scoperto/visitato piu' di recente. */
         public long lastDiscoveredGameTime;
 
-        Camp(BlockPos center, boolean discovered, boolean forced,
+        Camp(BlockPos center, boolean discovered, boolean forced, boolean pregenerated,
              long createdGameTime, long lastDiscoveredGameTime) {
             this.center = center.immutable();
             this.discovered = discovered;
             this.forced = forced;
+            this.pregenerated = pregenerated;
             this.createdGameTime = createdGameTime;
             this.lastDiscoveredGameTime = lastDiscoveredGameTime;
+        }
+
+        Camp(BlockPos center, boolean discovered, boolean forced,
+             long createdGameTime, long lastDiscoveredGameTime) {
+            this(center, discovered, forced, false, createdGameTime, lastDiscoveredGameTime);
         }
 
         Camp(BlockPos center, boolean discovered, boolean forced, long createdGameTime) {
@@ -67,6 +81,14 @@ public class CampRegistry extends SavedData {
     /** Chunk (packed ChunkPos) forzati da NOI per l'area attiva. Persistiti:
      *  al riavvio sappiamo cosa rilasciare senza toccare i /forceload del player. */
     private final Set<Long> ownedForcedChunks = new LinkedHashSet<>();
+    /** Tentativi di candidato pre-generazione iniziati in questo mondo
+     *  (persistito: un mondo tutto oceano non deve generare chunk a ogni
+     *  riavvio cercando terreno che non c'e'). */
+    private int pregenAttempts = 0;
+    /** Se >0: pre-generazione esaurita per questo target di config (troppi
+     *  tentativi falliti o registro pieno). Alzare pregenCamps oltre questo
+     *  valore riattiva i tentativi. */
+    private int pregenExhaustedForTarget = 0;
 
     public List<BusinessData> businesses() { return businesses; }
 
@@ -113,14 +135,44 @@ public class CampRegistry extends SavedData {
 
     /** Registra un campo; null se il tetto di {@link #MAX_REGISTERED_CAMPS} e' pieno. */
     public Camp addCamp(BlockPos center, long gameTime) {
+        return addCamp(center, gameTime, false);
+    }
+
+    /** Come {@link #addCamp(BlockPos, long)}, con flag pre-generazione. */
+    public Camp addCamp(BlockPos center, long gameTime, boolean pregenerated) {
         for (Camp existing : camps) {
             if (existing.center.equals(center)) return existing; // niente doppioni
         }
         if (camps.size() >= MAX_REGISTERED_CAMPS) return null;
-        Camp camp = new Camp(center, false, false, gameTime);
+        Camp camp = new Camp(center, false, false, pregenerated, gameTime, 0L);
         camps.add(camp);
         setDirty();
         return camp;
+    }
+
+    /** Quanti campi pre-generati esistono gia' (scoperti o no: il target
+     *  di config conta i campi fondati, non quelli ancora da scoprire). */
+    public int pregeneratedCount() {
+        int count = 0;
+        for (Camp camp : camps) if (camp.pregenerated) count++;
+        return count;
+    }
+
+    public int pregenAttempts() { return pregenAttempts; }
+
+    /** Registra l'inizio di un tentativo candidato (prima di generare chunk). */
+    public void recordPregenAttempt() {
+        pregenAttempts++;
+        setDirty();
+    }
+
+    public int pregenExhaustedForTarget() { return pregenExhaustedForTarget; }
+
+    public void markPregenExhausted(int target) {
+        if (pregenExhaustedForTarget != target) {
+            pregenExhaustedForTarget = target;
+            setDirty();
+        }
     }
 
     public boolean isTooCloseToExistingCamp(BlockPos pos, int minDistance) {
@@ -203,11 +255,14 @@ public class CampRegistry extends SavedData {
             c.putInt("Z", camp.center.getZ());
             c.putBoolean("Discovered", camp.discovered);
             c.putBoolean("Forced", camp.forced);
+            c.putBoolean("Pregenerated", camp.pregenerated);
             c.putLong("Created", camp.createdGameTime);
             c.putLong("LastDiscovered", camp.lastDiscoveredGameTime);
             list.add(c);
         }
         tag.put("Camps", list);
+        tag.putInt("PregenAttempts", pregenAttempts);
+        tag.putInt("PregenExhaustedForTarget", pregenExhaustedForTarget);
         long[] owned = ownedForcedChunks.stream().mapToLong(Long::longValue).sorted().toArray();
         tag.putLongArray("OwnedForcedChunks", owned);
         ListTag biz = new ListTag();
@@ -233,6 +288,7 @@ public class CampRegistry extends SavedData {
                     new BlockPos(c.getInt("X"), c.getInt("Y"), c.getInt("Z")),
                     discovered,
                     c.getBoolean("Forced"),
+                    c.getBoolean("Pregenerated"), // assente in v1/v2: false
                     created,
                     lastDiscovered);
             // Dedupe per centro (salvataggi vecchi/manomessi): fonde i flag.
@@ -245,15 +301,20 @@ public class CampRegistry extends SavedData {
             } else {
                 duplicate.discovered |= camp.discovered;
                 duplicate.forced |= camp.forced;
+                duplicate.pregenerated |= camp.pregenerated;
                 duplicate.lastDiscoveredGameTime = Math.max(
                         duplicate.lastDiscoveredGameTime, camp.lastDiscoveredGameTime);
             }
         }
-        // Cap campi registrati anche in lettura: restano scoperti e recenti.
+        registry.pregenAttempts = Math.max(0, tag.getInt("PregenAttempts")); // assente v1/v2: 0
+        registry.pregenExhaustedForTarget = Math.max(0, tag.getInt("PregenExhaustedForTarget"));
+        // Cap campi registrati anche in lettura: restano scoperti, poi
+        // pre-generati (hanno NPC/terreno investiti), poi recenti.
         if (registry.camps.size() > MAX_REGISTERED_CAMPS) {
             List<Camp> byPriority = new ArrayList<>(registry.camps);
             byPriority.sort(Comparator
                     .comparing((Camp camp) -> !camp.discovered)
+                    .thenComparing(camp -> !camp.pregenerated)
                     .thenComparing(Comparator.comparingLong(
                             (Camp camp) -> camp.lastDiscoveredGameTime).reversed())
                     .thenComparing(Comparator.comparingLong(
