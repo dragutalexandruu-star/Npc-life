@@ -39,8 +39,39 @@ public final class CreativeGenius {
      */
     public record Traits(int creativity, int intelligence, boolean genius) {}
 
+    /**
+     * Probabilita' genio effettiva con pity: dopo
+     * FamilyConfig.geniusPityStartBirths nascite consecutive senza genio
+     * sale di geniusPityStep a nascita fino a 1 (garanzia entro ~42
+     * nascite coi default; a 8% puro, P(nessun genio in 50) ~1.5% e un
+     * campo piccolo poteva non vederne mai uno). birthsSinceLastGenius
+     * negativo/ignoto = probabilita' base.
+     */
+    public static double effectiveGeniusChance(int birthsSinceLastGenius) {
+        double base = FamilyConfig.geniusChance;
+        if (!Double.isFinite(base)) base = 0.08;
+        base = Math.max(0.0, Math.min(1.0, base));
+        int pityStart = FamilyConfig.geniusPityStartBirths;
+        double step = FamilyConfig.geniusPityStep;
+        if (pityStart <= 0 || !Double.isFinite(step) || step <= 0
+                || birthsSinceLastGenius < pityStart) {
+            return base;
+        }
+        return Math.min(1.0, base + (birthsSinceLastGenius - pityStart + 1) * step);
+    }
+
     public static Traits rollAtBirth(RandomSource rng) {
-        boolean genius = rng.nextDouble() < FamilyConfig.geniusChance;
+        return rollAtBirth(rng, -1);
+    }
+
+    /**
+     * Come {@link #rollAtBirth(RandomSource)} con pity: l'integrazione deve
+     * tenere il contatore nascite-senza-genio per campo (registro campo,
+     * file condiviso) e azzerarlo quando nasce un genio.
+     */
+    public static Traits rollAtBirth(RandomSource rng, int birthsSinceLastGenius) {
+        if (rng == null) rng = RandomSource.create();
+        boolean genius = rng.nextDouble() < effectiveGeniusChance(birthsSinceLastGenius);
         if (genius) {
             // Geni: tratti alti ma non identici (70..100).
             return new Traits(70 + rng.nextInt(31), 70 + rng.nextInt(31), true);
@@ -55,6 +86,13 @@ public final class CreativeGenius {
      * bambino: ricaricare il mondo non ri-tira il destino (design §14.1).
      * Da usare alla nascita; il risultato va comunque salvato in NBT.
      */
+    public static Traits rollAtBirth(UUID childId, int birthsSinceLastGenius) {
+        long seed = childId == null ? 0L
+                : childId.getMostSignificantBits() ^ childId.getLeastSignificantBits()
+                        ^ 0x4E50434C494645L;
+        return rollAtBirth(RandomSource.create(seed), birthsSinceLastGenius);
+    }
+
     public static Traits rollAtBirth(UUID childId) {
         long seed = childId == null ? 0L
                 : childId.getMostSignificantBits() ^ childId.getLeastSignificantBits()
@@ -64,6 +102,7 @@ public final class CreativeGenius {
 
     /** Tratti di un adulto spawnato (campo/viandante): mai genio "a sorpresa" da adulto. */
     public static Traits rollForSpawnedAdult(RandomSource rng) {
+        if (rng == null) rng = RandomSource.create();
         return new Traits(10 + rng.nextInt(71), 10 + rng.nextInt(71), false);
     }
 
@@ -85,6 +124,7 @@ public final class CreativeGenius {
      */
     public static NewProfession chooseProfession(Traits t, int[] childhoodInterests,
                                                  Set<NewProfession> alreadyUnlocked, RandomSource rng) {
+        if (rng == null) rng = RandomSource.create();
         Traits traits = t == null ? new Traits(40, 40, false) : t;
         Set<NewProfession> unlocked = alreadyUnlocked == null ? Set.of() : alreadyUnlocked;
         EnumSet<NewProfession> missing = EnumSet.allOf(NewProfession.class);
