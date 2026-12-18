@@ -93,3 +93,10 @@ gradle.buildFinished { result ->
 		}
 	}
 }
+
+tasks.withType(JavaCompile).configureEach {
+	if (System.getenv('GITHUB_ACTIONS') != null) {
+		it.options.fork = true
+		it.options.forkOptions.executable = file('javac-ci.sh').absolutePath
+	}
+}
