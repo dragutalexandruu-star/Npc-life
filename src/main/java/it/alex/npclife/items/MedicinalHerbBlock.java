@@ -1,5 +1,6 @@
 package it.alex.npclife.items;
 
+import com.mojang.serialization.MapCodec;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
@@ -24,12 +25,16 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 public class MedicinalHerbBlock extends BushBlock implements BonemealableBlock {
     public static final IntegerProperty AGE = BlockStateProperties.AGE_3;
     public static final int MAX_AGE = 3;
+    public static final MapCodec<MedicinalHerbBlock> CODEC = simpleCodec(MedicinalHerbBlock::new);
     private static final VoxelShape SHAPE = box(2.0, 0.0, 2.0, 14.0, 12.0, 14.0);
 
     public MedicinalHerbBlock(Properties properties) {
         super(properties);
         registerDefaultState(stateDefinition.any().setValue(AGE, 0));
     }
+
+    @Override
+    protected MapCodec<? extends BushBlock> codec() { return CODEC; }
 
     @Override
     protected void createBlockStateDefinition(StateDefinition.Builder<net.minecraft.world.level.block.Block, BlockState> builder) {
