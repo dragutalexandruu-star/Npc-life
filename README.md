@@ -95,6 +95,7 @@ tratto imprenditoriale e dotazione una tantum, nessuna chiave vecchia rinominata
   `startingWalletEmeralds`...) con clamp; 53 chiavi, nessuna duplicata.
 
 ## Cosa manca / tappe
+- **Cultura (design pronto, `design_cultura.md` + `staging_cultura/`)**: ogni villaggio sviluppa cultura propria da storia reale — tradizioni, feste, musica al falò, colori/vessilli, cucina tipica, monumenti, racconti, valori, frasi tipiche; scambio culturale tra città. Leggera: tratti derivati, eventi rari.
 - **v3**: più villaggi collegati, carovane, strade, edifici speciali, reputazione e memoria del player.
 - **v3/v4 città, guerre e infezioni** (design pronto, `design_citta_guerre.md` +
   `staging_citta/`): i villaggi crescono fino a città con quartieri, mura, sindaco e
@@ -105,6 +106,31 @@ tratto imprenditoriale e dotazione una tantum, nessuna chiave vecchia rinominata
   su popolazione ed economia. Tutto disattivabile in config
   (`warsEnabled`/`civilWarsEnabled`/`infectionsEnabled`), limiti anti-distruzione
   totale e anti-lag espliciti. Player: mediatore, alleato, mercenario, medico.
+- **v3/v4 lavori legali e criminalità** (design pronto, `design_criminalita.md` +
+  `staging_criminalita/`): la città adulta sblocca guardia, sindaco, medico,
+  insegnante, banchiere, giudice, postino; alcuni giovani a rischio scelgono la
+  via facile (furti, contrabbando, ricettazione), nascono bande di quartiere e,
+  nelle città grandi, mafia con boss, territorio, pizzo, mercato nero e
+  corruzione. Legge vera: guardie, indagini, arresti, processo, prigione,
+  redenzione. Sobrio, conseguenze vere, niente glorificazione; disattivabile
+  (`crimeEnabled`/`gangsEnabled`/`mafiaEnabled`), player derubato solo opt-in.
+- **v3/v4 macchinari di città** (design pronto, `design_macchinari.md` +
+  `staging_macchinari/`): catalogo chiuso di progetti complessi già pianificati
+  per fase (fattorie automatiche, porte, illuminazione, mulini, segherie,
+  fornaci industriali, acquedotti, difese, magazzini, trasporti). Gli NPC/geni
+  non inventano circuiti liberi: scelgono dal catalogo in base ai bisogni della
+  città, raccolgono materiali veri e costruiscono blocco per blocco con
+  cantiere/scheletro visibile; funzionamento leggero/astratto a ciclo raro,
+  con usura, manutenzione, guasti e riparazioni. Tetti macchine per fase e
+  budget globali anti-lag; proprietà città/impresa/famiglia, commissione player.
+- **Cervello NPC (la cosa più importante, design pronto, `design_cervello.md` +
+  `staging_cervello/`)**: architettura cognitiva completa ma leggera —
+  percezione selettiva, memoria episodica/semantica/sociale/spaziale con
+  decadimento e consolidamento nel sonno, personalità e valori, emozioni e
+  umore, bisogni/drive, HTN + Utility AI, piani giornalieri e progetti di
+  vita, apprendimento da esperienza e osservazione, teoria della mente
+  leggera, decisioni morali, routine emergenti, dialoghi da stato reale.
+  Budget decisioni e LOD cognitivo duri; QA verificabile "sembra vivo".
 - **Late-game (tappa dedicata, NON v1)**: portale rovinato trovato nel mondo → riparazione/
   attivazione → spedizione di gruppo nel Nether (preparazione: armatura, cibo, oro per i
   piglin) → materiali Nether (quarzo, blaze, antichi detriti) → **Netherite** per
@@ -135,3 +161,11 @@ Quindi: **non esiste ancora un jar da mettere in mods/**. Appena compilato su PC
 5. Avvia col profilo fabric-loader, mondo Creativa, cerca l'uovo "Abitante" o usa `/npc spawn`.
 6. Prova: `/time set day` li vedi lavorare, `/time set night` rientrano e riposano.
    Guida completa e checklist: `QA_E_INSTALLAZIONE.md`.
+
+## Decisioni di Alex (18/12/2026)
+1. Niente nuove grandi funzioni per ora: cultura/feste/stagioni/scuola/religione/titoli/missioni rimandate a futuro, la mod è già ricca.
+2. Dialoghi: migliaia di combinazioni generate da stato/memoria veri, niente LLM.
+3. Città enormi: single-player facilitato con LOD/tetti; scala piena per server.
+4. Costruzioni belle: catalogo ~50 costruzioni diverse pianificate, costruite dagli NPC.
+5. Niente multiplayer per ora: solo single-player, si cambierà se serve.
+6. Animali e AI vanilla restano uguali: gli NPC si adattano a Minecraft; lo trasformano perché loro sono la cosa nuova.
