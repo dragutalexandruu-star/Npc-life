@@ -165,9 +165,9 @@ public final class BusinessData {
 
     public void addDemand(String itemId, int bundles) {
         if (itemId == null || itemId.isEmpty() || bundles <= 0) return;
-        int next = demandToday(itemId) + bundles;
+        long next = (long) demandToday(itemId) + bundles;
         // Tetto anti-overflow: la domanda muove solo i prezzi giornalieri.
-        demandTodayByItemId.put(itemId, Math.max(0, Math.min(100000, next)));
+        demandTodayByItemId.put(itemId, (int) Math.max(0, Math.min(100000, next)));
     }
 
     /** Riduce la domanda di oggi (es. player rivende: niente pump dei prezzi). */
