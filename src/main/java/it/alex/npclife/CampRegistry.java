@@ -385,7 +385,8 @@ public class CampRegistry extends SavedData {
     public static CampRegistry load(CompoundTag tag, HolderLookup.Provider registries) {
         CampRegistry registry = new CampRegistry();
         ListTag list = tag.getList("Camps", Tag.TAG_COMPOUND);
-        for (int i = 0; i < list.size(); i++) {
+        // Tetto in lettura: un salvataggio corrotto non blocca l'ingresso.
+        for (int i = 0; i < Math.min(list.size(), MAX_REGISTERED_CAMPS * 4); i++) {
             CompoundTag c = list.getCompound(i);
             boolean discovered = c.getBoolean("Discovered");
             long created = c.getLong("Created");
@@ -453,8 +454,9 @@ public class CampRegistry extends SavedData {
                     + "rimossi {} campi non scoperti/vecchi dal registro", MAX_REGISTERED_CAMPS, dropped);
         }
         if (tag.contains("OwnedForcedChunks")) {
-            for (long packed : tag.getLongArray("OwnedForcedChunks")) {
-                registry.ownedForcedChunks.add(packed);
+            long[] owned = tag.getLongArray("OwnedForcedChunks");
+            for (int i = 0; i < Math.min(owned.length, 64); i++) {
+                registry.ownedForcedChunks.add(owned[i]);
             }
         } else {
             // v1: i chunk forzati erano il 3x3 intorno ai campi forced.
@@ -473,8 +475,14 @@ public class CampRegistry extends SavedData {
         }
         ListTag biz = tag.getList("Businesses", Tag.TAG_COMPOUND);
         Set<UUID> seenBusinessIds = new HashSet<>();
-        for (int i = 0; i < biz.size(); i++) {
-            BusinessData business = BusinessData.load(biz.getCompound(i), registries);
+        for (int i = 0; i < Math.min(biz.size(), 256); i++) {
+            BusinessData business;
+            try {
+                business = BusinessData.load(biz.getCompound(i), registries);
+            } catch (RuntimeException e) {
+                NpcLifeMod.LOGGER.warn("NPC Life: impresa {} illeggibile nel salvataggio, saltata", i, e);
+                continue;
+            }
             if (business.id != null && !seenBusinessIds.add(business.id)) continue; // doppione
             registry.businesses.add(business);
         }
