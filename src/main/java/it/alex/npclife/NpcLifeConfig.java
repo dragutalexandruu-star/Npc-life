@@ -89,8 +89,8 @@ public final class NpcLifeConfig {
         campMinNpcs = clamp(getInt(props, "campMinNpcs", campMinNpcs), 1, 8);
         campMaxNpcs = Math.max(campMinNpcs, clamp(getInt(props, "campMaxNpcs", campMaxNpcs), 1, 12));
         forceLoadCamps = getBool(props, "forceLoadCamps", forceLoadCamps);
-        forceLoadMaxCamps = clamp(getInt(props, "forceLoadMaxCamps", forceLoadMaxCamps), 0, 4) // tetto rigido QA;
-        forceLoadRadiusChunks = clamp(getInt(props, "forceLoadRadiusChunks", forceLoadRadiusChunks), 0, 1) // max 3x3 per campo;
+        forceLoadMaxCamps = clamp(getInt(props, "forceLoadMaxCamps", forceLoadMaxCamps), 0, 4); // tetto rigido QA
+        forceLoadRadiusChunks = clamp(getInt(props, "forceLoadRadiusChunks", forceLoadRadiusChunks), 0, 1); // max 3x3 per campo
         lodFarDistance = clamp(getInt(props, "lodFarDistance", lodFarDistance), 16, 256);
         lodFarThinkTicks = clamp(getInt(props, "lodFarThinkTicks", lodFarThinkTicks), 20, 12000);
         lodNearThinkTicks = clamp(getInt(props, "lodNearThinkTicks", lodNearThinkTicks), 2, 200);
