@@ -1,5 +1,7 @@
 package it.alex.npclife;
 
+import it.alex.npclife.economy.EconomyConfig;
+import it.alex.npclife.family.FamilyConfig;
 import net.fabricmc.loader.api.FabricLoader;
 
 import java.io.IOException;
@@ -66,6 +68,30 @@ public final class NpcLifeConfig {
      *  sperimentale disattivata e NON implementata nella v1 rivista. */
     public static boolean catchUpEnabled = false;
 
+    // --- Economia/business v2 (design_economia.md) ---
+    public static boolean economyEnabled = true;
+    public static int maxBusinessesPerCamp = 4;
+    public static int maxEmployeesPerShop = 3;
+    public static int stallCapitalEmeralds = 8;
+    public static int shopCapitalEmeralds = 32;
+    public static int baseDailySalary = 2;
+    public static int entrepreneurTraitThreshold = 65;
+    /** Dotazione iniziale una tantum di un NPC nuovo (risparmi di viaggio). */
+    public static int startingWalletEmeralds = 6;
+
+    /** Vista economia della config, con i default v2 per il resto. */
+    public static EconomyConfig economyConfig() {
+        EconomyConfig cfg = EconomyConfig.defaults();
+        cfg.economyEnabled = economyEnabled;
+        cfg.maxBusinessesPerCamp = maxBusinessesPerCamp;
+        cfg.maxEmployeesPerShop = maxEmployeesPerShop;
+        cfg.stallCapitalEmeralds = stallCapitalEmeralds;
+        cfg.shopCapitalEmeralds = shopCapitalEmeralds;
+        cfg.baseDailySalary = baseDailySalary;
+        cfg.entrepreneurTraitThreshold = entrepreneurTraitThreshold;
+        cfg.startingWalletEmeralds = startingWalletEmeralds;
+        return cfg;
+    }
     private NpcLifeConfig() {}
 
     public static void load() {
@@ -100,6 +126,15 @@ public final class NpcLifeConfig {
         migrationChance = clamp01(getDouble(props, "migrationChance", migrationChance));
         naturalSingleSpawn = getBool(props, "naturalSingleSpawn", naturalSingleSpawn);
         catchUpEnabled = getBool(props, "catchUpEnabled", catchUpEnabled);
+        FamilyConfig.load(props); // chiavi famiglia/geni/interessi, clamp in FamilyConfig
+        economyEnabled = getBool(props, "economyEnabled", economyEnabled);
+        maxBusinessesPerCamp = clamp(getInt(props, "maxBusinessesPerCamp", maxBusinessesPerCamp), 0, 8);
+        maxEmployeesPerShop = clamp(getInt(props, "maxEmployeesPerShop", maxEmployeesPerShop), 0, 3);
+        stallCapitalEmeralds = clamp(getInt(props, "stallCapitalEmeralds", stallCapitalEmeralds), 1, 256);
+        shopCapitalEmeralds = clamp(getInt(props, "shopCapitalEmeralds", shopCapitalEmeralds), 1, 1024);
+        baseDailySalary = clamp(getInt(props, "baseDailySalary", baseDailySalary), 0, 64);
+        entrepreneurTraitThreshold = clamp(getInt(props, "entrepreneurTraitThreshold", entrepreneurTraitThreshold), 0, 100);
+        startingWalletEmeralds = clamp(getInt(props, "startingWalletEmeralds", startingWalletEmeralds), 0, 64);
 
         // Riscrive il file con tutti i valori correnti (cosi' Alex vede le opzioni).
         Properties out = new Properties();
@@ -124,6 +159,15 @@ public final class NpcLifeConfig {
         out.setProperty("migrationChance", Double.toString(migrationChance));
         out.setProperty("naturalSingleSpawn", Boolean.toString(naturalSingleSpawn));
         out.setProperty("catchUpEnabled", Boolean.toString(catchUpEnabled));
+        FamilyConfig.writeTo(out);
+        out.setProperty("economyEnabled", Boolean.toString(economyEnabled));
+        out.setProperty("maxBusinessesPerCamp", Integer.toString(maxBusinessesPerCamp));
+        out.setProperty("maxEmployeesPerShop", Integer.toString(maxEmployeesPerShop));
+        out.setProperty("stallCapitalEmeralds", Integer.toString(stallCapitalEmeralds));
+        out.setProperty("shopCapitalEmeralds", Integer.toString(shopCapitalEmeralds));
+        out.setProperty("baseDailySalary", Integer.toString(baseDailySalary));
+        out.setProperty("entrepreneurTraitThreshold", Integer.toString(entrepreneurTraitThreshold));
+        out.setProperty("startingWalletEmeralds", Integer.toString(startingWalletEmeralds));
         try (OutputStream os = Files.newOutputStream(file)) {
             out.store(os, "NPC Life - limiti e comportamento. Vita vera graduale, niente catch-up tempo passato.");
         } catch (IOException e) {
