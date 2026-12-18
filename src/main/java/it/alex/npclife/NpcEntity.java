@@ -34,9 +34,32 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
 import net.minecraft.world.phys.Vec3;
+import it.alex.npclife.family.Affinity;
+import it.alex.npclife.family.ChildhoodInterests;
+import it.alex.npclife.family.CreativeGenius;
+import it.alex.npclife.family.FamilyConfig;
+import it.alex.npclife.family.FamilyData;
+import it.alex.npclife.family.FamilyRules;
+import it.alex.npclife.family.Genealogy;
+import it.alex.npclife.family.LifeStage;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.phys.AABB;
+
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import it.alex.npclife.economy.BusinessData;
+import it.alex.npclife.economy.EconomyConfig;
+import it.alex.npclife.economy.EconomyService;
+import it.alex.npclife.economy.NpcEconomyData;
+import it.alex.npclife.economy.PriceCatalog;
 
 /**
- * NPC autonomo v1: ha un nome, un mestiere e una casa (accampamento).
+ * NPC autonomo v2: nome, mestiere, casa, famiglia (eta'/coppia/figli/interessi/
+ * geni creativi) ed economia (portafoglio, impresa, datore di lavoro).
  * Routine: giorno lavora/esplora/costruisce piccole cose, sera torna a casa,
  * notte riposa. Saluta il player vicino e scambia 1 smeraldo con un prodotto
  * del suo mestiere (click destro con smeraldo in mano).
@@ -66,6 +89,17 @@ public class NpcEntity extends PathfinderMob {
     private boolean migrating = false;      // ha deciso di partire: cammina via dal campo
     private long migrateStartTick = -1;
     private long nextMigrationCheckTick = 0;
+    // --- Famiglia: eta'/relazioni/geni/interessi (design_famiglia.md) ---
+    private final FamilyData family = new FamilyData();
+    private final Affinity affinity = new Affinity();
+    private LifeStage appliedStage = null;   // scala gia' applicata (transiente)
+    private long lastAgeTick = -1;           // ultimo tick di invecchiamento (transiente)
+    private long nextFamilyDayTick = -1;     // controllo sociale giornaliero sfalsato
+    private long nextPlayTick = 0;           // prossima sessione di gioco (minori)
+    private long lastSocialTick = -100000;   // ultima serata al falo' conteggiata
+    // --- Economia v2: portafoglio, tratto imprenditoriale, datore di lavoro ---
+    private final NpcEconomyData economyData = new NpcEconomyData();
+    private long nextEconomyTick = 0;
 
     public NpcEntity(EntityType<? extends PathfinderMob> type, Level level) {
         super(type, level);
@@ -82,7 +116,8 @@ public class NpcEntity extends PathfinderMob {
         return PathfinderMob.createMobAttributes()
                 .add(Attributes.MAX_HEALTH, 20.0)
                 .add(Attributes.MOVEMENT_SPEED, 0.32)
-                .add(Attributes.FOLLOW_RANGE, 48.0);
+                .add(Attributes.FOLLOW_RANGE, 48.0)
+                .add(Attributes.SCALE, 1.0);
     }
 
     @Override
@@ -96,14 +131,57 @@ public class NpcEntity extends PathfinderMob {
     public void setJob(String job) { this.job = job; }
     public void setHome(BlockPos pos) { this.home = pos.immutable(); }
 
+    /** Dati famiglia (package-private: li usa CampManager per l'affinita' iniziale). */
+    FamilyData familyData() { return family; }
+    Affinity affinityData() { return affinity; }
+
+    public NpcEconomyData getEconomyData() { return economyData; }
+
+    /**
+     * Assegna una sola volta tratto imprenditoriale e dotazione iniziale.
+     * NPC v1 (tratto -1 in NBT) la ricevono al primo tick dopo l'aggiornamento;
+     * poi il tratto salvato impedisce qualsiasi seconda dotazione.
+     */
+    public void ensureEconomyIdentity() {
+        if (economyData.entrepreneurTrait >= 0) return;
+        if (family.stage().isMinor()) return; // minori: niente portafoglio/tratto (arrivano da adulti)
+        int bonus = switch (job) {
+            case "mercante" -> 30;
+            case "costruttore", "raccoglitore" -> 10;
+            default -> 0;
+        };
+        economyData.entrepreneurTrait = Math.min(100, this.random.nextInt(70) + bonus);
+        if (economyData.walletEmeralds == 0) {
+            economyData.walletEmeralds = NpcLifeConfig.startingWalletEmeralds;
+        }
+    }
+
+    /** Spazio vero per item semplici (evita inserimenti parziali/duplicazioni). */
+    public boolean hasInventorySpaceFor(Item item, int amount) {
+        int maxStack = new ItemStack(item).getMaxStackSize();
+        int space = 0;
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            ItemStack s = inventory.getItem(i);
+            if (s.isEmpty()) space += maxStack;
+            else if (s.is(item)) space += Math.max(0, maxStack - s.getCount());
+        }
+        return space >= amount;
+    }
+
     /** Nome e mestiere se non ancora assegnati (spawn da campo/comando/uovo). */
     public void ensureIdentity() {
         if (this.getCustomName() == null) {
             String name = NAMES[this.random.nextInt(NAMES.length)];
-            this.setCustomName(Component.literal(name));
+            family.firstName = name;
+            this.setCustomName(Component.literal(family.fullName(name)));
             this.setCustomNameVisible(true);
+        } else if (family.firstName.isEmpty()) {
+            // Mondo v1 o nome gia' presente: il nome proprio e' la prima parola.
+            family.firstName = this.getCustomName().getString().split(" ")[0];
         }
-        if (!kitGiven) {
+        initAdultIfNeeded();
+        ensureEconomyIdentity(); // tratto+dotazione una tantum, solo adulti (guardia interna)
+        if (!kitGiven && !family.stage().isMinor()) {
             kitGiven = true;
             // Kit iniziale da sopravvivenza: attrezzo del mestiere + cibo.
             Item tool = switch (job) {
@@ -116,6 +194,25 @@ public class NpcEntity extends PathfinderMob {
             addToInventory(new ItemStack(Items.BREAD, 3));
             addToInventory(new ItemStack(Items.OAK_PLANKS, 8));
         }
+    }
+
+    /**
+     * Inizializzazione una-tantum: adulto spawnato (campo/viandante/comando)
+     * o NPC di un mondo v1 senza NBT famiglia. Eta' casuale adulta e tratti
+     * normali: un genio si riconosce da bambino, non spunta da adulto.
+     * Un minore gia' salvato (nascita) non viene toccato.
+     */
+    private void initAdultIfNeeded() {
+        if (family.initialized) return;
+        family.initialized = true;
+        if (family.ageDays < FamilyConfig.teenDays) return; // minore salvato: eta' sua
+        int span = Math.max(0, FamilyConfig.spawnAgeMaxDays - FamilyConfig.spawnAgeMinDays);
+        family.ageDays = Math.max(FamilyConfig.teenDays + 1,
+                FamilyConfig.spawnAgeMinDays + this.random.nextInt(span + 1));
+        CreativeGenius.Traits traits = CreativeGenius.rollForSpawnedAdult(this.random);
+        family.creativity = traits.creativity();
+        family.intelligence = traits.intelligence();
+        family.creativeGenius = false;
     }
 
     // ---------- Inventario player-like ----------
@@ -188,6 +285,8 @@ public class NpcEntity extends PathfinderMob {
         nextThinkTick = now + (far
                 ? NpcLifeConfig.lodFarThinkTicks + this.random.nextInt(40)
                 : NpcLifeConfig.lodNearThinkTicks + this.random.nextInt(10));
+        familyTick(level, now);
+        ensureEconomyIdentity(); // v1/adulti: tratto+dotazione una tantum (minori esclusi)
 
         if (migrating) {
             tickMigration(level, now);
@@ -218,6 +317,10 @@ public class NpcEntity extends PathfinderMob {
             maybePlace(level, home, Blocks.CAMPFIRE.defaultBlockState(), now, true);
             return;
         }
+
+        if (family.stage().isChild()) { tickChild(level, now, far); return; }
+        if (family.stage() == LifeStage.TEEN) { tickTeen(level, now, far); return; }
+        tickEconomyCustomer(level, now);
 
         // Bisogni player-like prima del lavoro: mangiare, difendersi, craftare.
         if (!far) {
@@ -388,6 +491,7 @@ public class NpcEntity extends PathfinderMob {
             }
             level.setBlock(new BlockPos(x0 + dx, y + 3, z0 + dz), Blocks.OAK_SLAB.defaultBlockState(), 3);
         }
+        level.setBlock(new BlockPos(x0 + 3, y, z0 + 3), Blocks.HAY_BLOCK.defaultBlockState(), 3); // giaciglio
         level.setBlock(new BlockPos(x0 + 2, y, z0 + 2), Blocks.TORCH.defaultBlockState(), 3);
         level.setBlock(new BlockPos(x0 + 1, y, z0 + 1), Blocks.CRAFTING_TABLE.defaultBlockState(), 3);
         consumeItem(Items.OAK_PLANKS, 32);
@@ -408,6 +512,9 @@ public class NpcEntity extends PathfinderMob {
         nextMigrationCheckTick = now + 24000 + this.random.nextInt(24000); // ~1 controllo al giorno
         long dayTime = level.getDayTime() % 24000L;
         if (dayTime > 6000) return; // parte solo al mattino
+        if (family.stage().isMinor() || family.hasPartner()
+                || family.isGrieving(now) || hasMinorChild(level)) return;
+        if (economyData.ownedBusinessId != null || economyData.isEmployed()) return;
         if (this.random.nextDouble() > NpcLifeConfig.migrationChance) return;
         long population = level.getEntitiesOfClass(NpcEntity.class,
                 this.getBoundingBox().inflate(48)).size();
@@ -463,8 +570,14 @@ public class NpcEntity extends PathfinderMob {
         for (ItemEntity drop : level.getEntitiesOfClass(ItemEntity.class,
                 this.getBoundingBox().inflate(2.5))) {
             ItemStack stack = drop.getItem();
-            if (!stack.isEmpty() && addToInventory(stack)) {
+            if (stack.isEmpty()) continue;
+            // Inserimento parziale: il resto resta a terra (prima la parte
+            // inserita si duplicava a ogni think finche' l'inventario era pieno).
+            ItemStack leftover = inventory.addItem(stack.copy());
+            if (leftover.isEmpty()) {
                 drop.discard();
+            } else if (leftover.getCount() < stack.getCount()) {
+                drop.setItem(leftover);
             }
         }
     }
@@ -488,10 +601,15 @@ public class NpcEntity extends PathfinderMob {
                 || weapon.is(Items.IRON_SWORD) || weapon.is(Items.DIAMOND_SWORD)
                 || weapon.is(Items.WOODEN_AXE) || weapon.is(Items.STONE_AXE)
                 || weapon.is(Items.IRON_AXE) || weapon.is(Items.DIAMOND_AXE);
-        boolean brave = armed && this.getHealth() > 8 && foodLevel > 4;
+        boolean brave = family.stage().canFight && armed && this.getHealth() > 8 && foodLevel > 4;
         if (!brave) {
-            // Fugge a casa (luce/riparo): niente eroe senza equipaggiamento.
-            this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 1.1);
+            // Fugge da chi lo accudisce (minori) o a casa/luce: niente eroe senza equipaggiamento.
+            NpcEntity caregiver = family.stage().isMinor() ? nearestCaregiver(level) : null;
+            if (caregiver != null) {
+                this.getNavigation().moveTo(caregiver, 1.1);
+            } else {
+                this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 1.1);
+            }
             return true;
         }
         if (best > 2.2 * 2.2) {
@@ -651,21 +769,642 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
+    // ================= Famiglia, geni creativi, interessi infantili =================
+
+    /** Eta', fase/scala, gioco infantile, affinita' serale, controllo giornaliero. */
+    private void familyTick(ServerLevel level, long now) {
+        if (family.firstName.isEmpty() && this.getCustomName() != null) {
+            family.firstName = this.getCustomName().getString().split(" ")[0];
+        }
+        initAdultIfNeeded();
+        applyLifeStage();
+        if (!FamilyConfig.familyEnabled) return; // sistema spento: niente eta'/coppie/nascite
+
+        if (lastAgeTick < 0) lastAgeTick = now;
+        long elapsed = Math.min(Math.max(0, now - lastAgeTick), 400); // niente catch-up
+        lastAgeTick = now;
+        LifeStage before = family.stage();
+        family.ageDays += elapsed / (double) FamilyRules.TICKS_PER_DAY;
+        LifeStage after = family.stage();
+        applyLifeStage();
+        if (after != before) onStageChanged(level, now, before, after);
+
+        long dayTime = level.getDayTime() % 24000L;
+        if ((after == LifeStage.CHILD || after == LifeStage.TEEN)
+                && dayTime < 11000 && now >= nextPlayTick) {
+            nextPlayTick = now + 4000 + this.random.nextInt(3000); // ~4-6 sessioni/giorno
+            playSession(level);
+        }
+        if (dayTime >= 11000 && dayTime < 13000 && now - lastSocialTick >= 12000) {
+            lastSocialTick = now;
+            eveningSocial(level);
+        }
+        if (nextFamilyDayTick < 0) {
+            nextFamilyDayTick = now + Math.floorMod(this.getUUID().hashCode(), 24000);
+        }
+        if (now >= nextFamilyDayTick) {
+            nextFamilyDayTick = now + FamilyRules.TICKS_PER_DAY + this.random.nextInt(1200);
+            dailyFamilyCheck(level, now);
+        }
+    }
+
+    /** Scala/velocita'/salute di fase: applicate solo al cambio fase. */
+    private void applyLifeStage() {
+        LifeStage stage = family.stage();
+        if (stage == appliedStage) return;
+        appliedStage = stage;
+        var scale = this.getAttribute(Attributes.SCALE);
+        if (scale != null) scale.setBaseValue(stage.scale);
+        var speed = this.getAttribute(Attributes.MOVEMENT_SPEED);
+        if (speed != null) speed.setBaseValue(0.32 * stage.speedFactor);
+        var health = this.getAttribute(Attributes.MAX_HEALTH);
+        if (health != null) health.setBaseValue(stage.maxHealth);
+        if (this.getHealth() > stage.maxHealth) this.setHealth((float) stage.maxHealth);
+        this.refreshDimensions();
+    }
+
+    private void onStageChanged(ServerLevel level, long now, LifeStage before, LifeStage after) {
+        if (after == LifeStage.TEEN) {
+            chooseTeenPath(level, now);
+        } else if (after == LifeStage.ADULT) {
+            ensureIdentity(); // ora si': kit del mestiere
+            if (family.birthCamp != null) {
+                CreativeGenius.NewProfession profession = family.profession();
+                if (family.creativeGenius && profession != null) {
+                    announceNearby(level, family.fullName() + " ora esercita come "
+                            + CreativeGenius.labelIt(profession) + ": una professione nuova "
+                            + "per tutto il villaggio, i giovani potranno impararla!", 48);
+                } else {
+                    announceNearby(level, family.fullName() + " e' diventato adulto: "
+                            + "inizia la sua vita da " + job + ".", 48);
+                }
+                hearts(level, this);
+            }
+        }
+    }
+
+    /**
+     * Inizio adolescenza: il genio inventa una professione nuova guidata dal
+     * gioco infantile; il bambino normale fa l'apprendista (genitore o bisogno
+     * del campo) e conserva l'interesse come hobby/persona.
+     */
+    private void chooseTeenPath(ServerLevel level, long now) {
+        List<NpcEntity> camp = campNpcs(level, 48);
+        if (family.creativeGenius) {
+            Set<CreativeGenius.NewProfession> unlocked = EnumSet.noneOf(CreativeGenius.NewProfession.class);
+            int activeGeniuses = 0;
+            for (NpcEntity other : camp) {
+                if (other == this || other.family.profession() == null) continue;
+                unlocked.add(other.family.profession());
+                if (other.family.creativeGenius && other.family.stage() == LifeStage.TEEN) activeGeniuses++;
+            }
+            CreativeGenius.NewProfession chosen;
+            boolean invented = true;
+            if (activeGeniuses >= FamilyConfig.maxActiveGeniusesPerCamp && !unlocked.isEmpty()) {
+                // Troppi geni "in invenzione" insieme: impara quella esistente.
+                chosen = unlocked.iterator().next();
+                invented = false;
+            } else {
+                chosen = CreativeGenius.chooseProfession(
+                        new CreativeGenius.Traits(family.creativity, family.intelligence, true),
+                        family.childhoodInterests, unlocked, this.random);
+            }
+            family.setProfession(chosen);
+            job = CreativeGenius.behaviorJob(chosen); // comportamento v2; la professione resta in family
+            this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(professionItem(chosen)));
+            boolean first = invented && !unlocked.contains(chosen);
+            announceNearby(level, family.fullName() + " ha deciso: diventera' "
+                    + CreativeGenius.labelIt(chosen)
+                    + (first ? ", il primo del villaggio!" : "!"), 48);
+            hearts(level, this);
+            return;
+        }
+        NpcEntity caregiver = nearestCaregiver(level);
+        String chosenJob = caregiver != null && !caregiver.family.stage().isMinor()
+                ? caregiver.job : null;
+        if (chosenJob == null || chosenJob.equals("nessuno")) chosenJob = leastCommonJob(camp);
+        job = chosenJob;
+        Item tool = switch (job) {
+            case "costruttore" -> Items.WOODEN_AXE;
+            case "raccoglitore" -> Items.WOODEN_HOE;
+            case "mercante" -> Items.WOODEN_SWORD;
+            default -> Items.WOODEN_PICKAXE;
+        };
+        this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(tool));
+        if (family.birthCamp != null) {
+            ChildhoodInterests.Interest interest = family.dominantInterest();
+            announceNearby(level, family.fullName() + " inizia l'apprendistato da " + job
+                    + (interest != null ? " (da piccolo amava " + ChildhoodInterests.labelIt(interest) + ")" : "")
+                    + ".", 48);
+        }
+    }
+
+    private String leastCommonJob(List<NpcEntity> camp) {
+        String best = JOBS[0];
+        int bestCount = Integer.MAX_VALUE;
+        for (String candidate : JOBS) {
+            int count = 0;
+            for (NpcEntity other : camp) {
+                if (!other.family.stage().isMinor() && candidate.equals(other.job)) count++;
+            }
+            if (count < bestCount) { bestCount = count; best = candidate; }
+        }
+        return best;
+    }
+
+    /** Una sessione di gioco: giocattolo visibile in mano + interesse che cresce. */
+    private void playSession(ServerLevel level) {
+        ChildhoodInterests.Interest interest = ChildhoodInterests.pickToyInterest(
+                family.childhoodInterests, family.creativity, this.random);
+        ChildhoodInterests.recordPlay(family.childhoodInterests, interest,
+                family.creativeGenius, this.random);
+        family.favoriteToy = ChildhoodInterests.defaultToyId(interest);
+        if (family.profession() != null) {
+            this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(professionItem(family.profession())));
+        } else {
+            this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(toyItem(interest)));
+        }
+        // Segnale leggero del genio: ogni tanto scintilla mentre gioca.
+        if (family.creativeGenius && this.random.nextInt(4) == 0) {
+            level.sendParticles(ParticleTypes.HAPPY_VILLAGER,
+                    this.getX(), this.getY() + 1.2, this.getZ(), 2, 0.2, 0.2, 0.2, 0.0);
+        }
+    }
+
+    private Item toyItem(ChildhoodInterests.Interest interest) {
+        return switch (interest) {
+            case MECHANICS -> Items.REDSTONE;
+            case BUILDING -> Items.OAK_PLANKS;
+            case NATURE -> Items.POPPY;
+            case STUDY -> Items.BOOK;
+            case EXPLORATION -> Items.COMPASS;
+            case MINING -> Items.COBBLESTONE;
+            case GUARD -> Items.WOODEN_SWORD;
+            case COOKING -> Items.BREAD;
+            case ART -> Items.RED_WOOL;
+        };
+    }
+
+    private Item professionItem(CreativeGenius.NewProfession profession) {
+        return switch (profession) {
+            case ARCHITECT -> Items.OAK_PLANKS;
+            case REDSTONE_ENGINEER -> Items.REDSTONE;
+            case INVENTOR -> Items.PISTON;
+            case ARTIST -> Items.RED_WOOL;
+            case CARTOGRAPHER -> Items.COMPASS;
+            case ALCHEMIST -> Items.GLASS_BOTTLE;
+        };
+    }
+
+    /** Sera al falo': affinita' reciproca, una volta per coppia (iniziatore UUID minore). */
+    private void eveningSocial(ServerLevel level) {
+        if (home == null || this.blockPosition().distSqr(home) > 24 * 24) return;
+        for (NpcEntity other : level.getEntitiesOfClass(NpcEntity.class,
+                this.getBoundingBox().inflate(12))) {
+            if (other == this || this.getUUID().compareTo(other.getUUID()) >= 0) continue;
+            if (Genealogy.isCloseRelative(this.getUUID(), family, other.getUUID(), other.family)) continue;
+            affinity.add(other.getUUID(), 3f);
+            other.affinity.add(this.getUUID(), 3f);
+            // Corteggiamento osservabile: cuoricini tra due adulti liberi che si piacciono.
+            if (family.stage().canPartner && other.family.stage().canPartner
+                    && !family.hasPartner() && !other.family.hasPartner()
+                    && affinity.get(other.getUUID()) >= FamilyConfig.courtshipThreshold
+                    && other.affinity.get(this.getUUID()) >= FamilyConfig.courtshipThreshold) {
+                hearts(level, this);
+                hearts(level, other);
+            }
+        }
+    }
+
+    /** Controllo giornaliero sfalsato: decadimento, cibo ai figli, vicinanza, coppia/nascita. */
+    private void dailyFamilyCheck(ServerLevel level, long now) {
+        affinity.decayDaily();
+        feedMinorChildren(level);
+        List<NpcEntity> camp = campNpcs(level, 48);
+        for (NpcEntity other : camp) {
+            if (other == this || this.getUUID().compareTo(other.getUUID()) >= 0) continue;
+            if (this.distanceToSqr(other) > 16 * 16) continue;
+            if (Genealogy.isCloseRelative(this.getUUID(), family, other.getUUID(), other.family)) continue;
+            float delta = 2f;
+            ChildhoodInterests.Interest mine = family.dominantInterest();
+            if (mine != null && mine == other.family.dominantInterest()) delta += 1f; // passione condivisa
+            affinity.add(other.getUUID(), delta);
+            other.affinity.add(this.getUUID(), delta);
+        }
+        if (!family.stage().canPartner) return;
+        if (family.hasPartner()) {
+            NpcEntity partner = findNpc(level, family.partnerId);
+            // Un solo controllo nascita per coppia al giorno (iniziatore UUID minore).
+            if (partner != null && this.getUUID().compareTo(partner.getUUID()) < 0) {
+                tryHaveChild(level, now, partner, camp);
+            }
+        } else {
+            tryCourtship(level, now, camp);
+        }
+    }
+
+    /** I genitori danno cibo vero ai figli piccoli vicini (si vede dai cuoricini). */
+    private void feedMinorChildren(ServerLevel level) {
+        for (UUID childId : new ArrayList<>(family.childIds)) {
+            NpcEntity child = findNpc(level, childId);
+            if (child == null || !child.family.stage().isChild()) continue;
+            if (child.foodLevel >= 14 || this.distanceToSqr(child) > 16 * 16) continue;
+            Item[] foods = {Items.BREAD, Items.APPLE, Items.SWEET_BERRIES, Items.CARROT};
+            for (Item food : foods) {
+                if (consumeItem(food, 1)) {
+                    child.foodLevel = Math.min(20, child.foodLevel + 6);
+                    child.heal(1.0f);
+                    hearts(level, child);
+                    break;
+                }
+            }
+        }
+    }
+
+    private void tryCourtship(ServerLevel level, long now, List<NpcEntity> camp) {
+        if (family.isGrieving(now)) return;
+        NpcEntity best = null;
+        float bestScore = -1f;
+        for (NpcEntity other : camp) {
+            if (other == this || this.distanceToSqr(other) > 48 * 48) continue;
+            if (other.family.courtshipPartnerId != null
+                    && !other.family.courtshipPartnerId.equals(this.getUUID())) continue;
+            float mine = affinity.get(other.getUUID());
+            float theirs = other.affinity.get(this.getUUID());
+            if (!FamilyRules.canCourt(this.getUUID(), family, mine,
+                    other.getUUID(), other.family, theirs, now)) continue;
+            float score = Math.min(mine, theirs);
+            if (score > bestScore) { bestScore = score; best = other; }
+        }
+        if (best == null) {
+            clearCourtshipBoth(level);
+            return;
+        }
+        if (!best.getUUID().equals(family.courtshipPartnerId)) {
+            clearCourtshipBoth(level);
+            family.courtshipPartnerId = best.getUUID();
+            family.courtshipPartnerName = best.family.firstName;
+            family.courtshipSinceTick = now;
+            best.family.courtshipPartnerId = this.getUUID();
+            best.family.courtshipPartnerName = family.firstName;
+            best.family.courtshipSinceTick = now;
+            hearts(level, this);
+            hearts(level, best);
+            return;
+        }
+        long stableTicks = (long) (FamilyConfig.courtshipDays * FamilyRules.TICKS_PER_DAY);
+        // Tiro unione una sola volta al giorno per coppia (iniziatore UUID minore).
+        if (now - family.courtshipSinceTick >= stableTicks
+                && this.getUUID().compareTo(best.getUUID()) < 0
+                && this.random.nextDouble() < FamilyRules.unionChance(
+                        affinity.get(best.getUUID()), best.affinity.get(this.getUUID()))) {
+            formCouple(level, now, best);
+        }
+    }
+
+    private void clearCourtshipBoth(ServerLevel level) {
+        if (family.courtshipPartnerId != null) {
+            NpcEntity old = findNpc(level, family.courtshipPartnerId);
+            if (old != null && this.getUUID().equals(old.family.courtshipPartnerId)) {
+                old.family.clearCourtship();
+            }
+        }
+        family.clearCourtship();
+    }
+
+    private void formCouple(ServerLevel level, long now, NpcEntity partner) {
+        if (family.hasPartner() || partner.family.hasPartner()) return;
+        String surname = Genealogy.surnameForCouple(family, partner.family, this.random);
+        family.surname = surname;
+        partner.family.surname = surname;
+        family.partnerId = partner.getUUID();
+        family.partnerName = partner.family.firstName;
+        family.coupleSinceTick = now;
+        family.clearCourtship();
+        partner.family.partnerId = this.getUUID();
+        partner.family.partnerName = family.firstName;
+        partner.family.coupleSinceTick = now;
+        partner.family.clearCourtship();
+        partner.home = this.home; // casa di famiglia condivisa (v2: home comune del campo)
+        updateDisplayName();
+        partner.updateDisplayName();
+        hearts(level, this);
+        hearts(level, partner);
+        announceNearby(level, family.fullName() + " e " + partner.family.fullName()
+                + " ora stanno insieme!", 48);
+    }
+
+    private void tryHaveChild(ServerLevel level, long now, NpcEntity partner, List<NpcEntity> camp) {
+        int population = camp.size(); // bambini inclusi: stesso conteggio degli arrivi
+        int food = countFood() + partner.countFood();
+        int freeBeds = countFreeSleepingSpots(level, population);
+        boolean healthyAndFed = this.getHealth() >= 14 && partner.getHealth() >= 14
+                && foodLevel >= 10 && partner.foodLevel >= 10;
+        FamilyRules.CampContext context = new FamilyRules.CampContext(
+                population, NpcLifeConfig.maxNpcsPerCamp, freeBeds, food);
+        if (!FamilyRules.canHaveChild(this.getUUID(), family, partner.getUUID(), partner.family,
+                now, context, healthyAndFed)) return;
+        if (this.random.nextDouble() > 0.5) return; // non deterministico al giorno esatto
+        spawnBaby(level, now, partner);
+    }
+
+    private int countFood() {
+        Item[] foods = {Items.BREAD, Items.APPLE, Items.COOKED_BEEF, Items.COOKED_PORKCHOP,
+                Items.SWEET_BERRIES, Items.CARROT, Items.BAKED_POTATO};
+        int total = 0;
+        for (Item food : foods) total += countItem(food);
+        return total;
+    }
+
+    /** Proxy v2 dei posti letto: letti veri + giacigli di fieno vicino a casa (vedi §5). */
+    private int countFreeSleepingSpots(ServerLevel level, int population) {
+        if (home == null) return 0;
+        int spots = 0;
+        for (int x = home.getX() - 24; x <= home.getX() + 24; x++) {
+            for (int z = home.getZ() - 24; z <= home.getZ() + 24; z++) {
+                for (int y = home.getY() - 2; y <= home.getY() + 4; y++) {
+                    BlockState state = level.getBlockState(new BlockPos(x, y, z));
+                    if (state.is(BlockTags.BEDS) || state.is(Blocks.HAY_BLOCK)) spots++;
+                }
+            }
+        }
+        int capacity = 2 + spots * 3;
+        return Math.max(0, capacity - population);
+    }
+
+    private void spawnBaby(ServerLevel level, long now, NpcEntity partner) {
+        NpcEntity baby = NpcLifeMod.NPC.create(level);
+        if (baby == null) return;
+        if (family.surname.isEmpty()) {
+            String surname = Genealogy.surnameForChild(family, partner.family, this.random);
+            family.surname = surname;
+            partner.family.surname = surname;
+            updateDisplayName();
+            partner.updateDisplayName();
+        }
+        String name = pickChildName(partner);
+        baby.moveTo((this.getX() + partner.getX()) / 2, this.getY(),
+                (this.getZ() + partner.getZ()) / 2, this.random.nextFloat() * 360f, 0);
+        baby.home = this.home;
+        baby.job = "nessuno"; // niente mestiere ne' kit da minore (ensureIdentity lo sa)
+        baby.foodLevel = 16;
+        baby.family.initialized = true;
+        baby.family.firstName = name;
+        baby.family.surname = family.surname;
+        baby.family.ageDays = 0;
+        baby.family.birthCamp = home == null ? null : home.immutable();
+        baby.family.setParents(this.getUUID(), family.firstName, family,
+                partner.getUUID(), partner.family.firstName, partner.family);
+        CreativeGenius.Traits traits = CreativeGenius.rollAtBirth(baby.getUUID());
+        baby.family.creativity = traits.creativity();
+        baby.family.intelligence = traits.intelligence();
+        baby.family.creativeGenius = traits.genius();
+        baby.setCustomName(Component.literal(baby.family.fullName(name)));
+        baby.setCustomNameVisible(true);
+        baby.applyLifeStage(); // scala bebe' gia' alla nascita
+        level.addFreshEntity(baby);
+        family.addChild(baby.getUUID(), name);
+        partner.family.addChild(baby.getUUID(), name);
+        family.lastChildTick = now;
+        partner.family.lastChildTick = now;
+        hearts(level, this);
+        hearts(level, partner);
+        hearts(level, baby);
+        announceNearby(level, "E' arrivato un bebe': " + baby.family.fullName(name)
+                + ", di " + family.fullName() + " e " + partner.family.fullName() + "!", 48);
+    }
+
+    private String pickChildName(NpcEntity partner) {
+        for (int i = 0; i < 12; i++) {
+            String name = FamilyData.CHILD_NAMES[this.random.nextInt(FamilyData.CHILD_NAMES.length)];
+            if (!name.equals(family.firstName) && !name.equals(partner.family.firstName)) return name;
+        }
+        return FamilyData.CHILD_NAMES[this.random.nextInt(FamilyData.CHILD_NAMES.length)];
+    }
+
+    /** Bebe'/bambino di giorno: segue chi lo accudisce, gioca vicino a casa. */
+    private void tickChild(ServerLevel level, long now, boolean far) {
+        if (!far) {
+            if (tryEat(now)) return;
+            if (tickCombat(level, now)) return; // minore: fugge, non combatte (§5d)
+        }
+        NpcEntity caregiver = nearestCaregiver(level);
+        if (caregiver != null) {
+            double distSqr = this.distanceToSqr(caregiver);
+            double follow = family.stage() == LifeStage.BABY ? 3 : 6;
+            if (distSqr > follow * follow) {
+                if (!far || distSqr > 16 * 16) this.getNavigation().moveTo(caregiver, 1.0);
+            } else if (!far && this.random.nextInt(4) == 0) {
+                wanderNear(home, 8, 0.6); // gioca intorno a casa col giocattolo in mano
+            }
+        } else if (!far) {
+            wanderNear(home, 10, 0.7);
+        } else if (this.blockPosition().distSqr(home) > 64) {
+            this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 0.8);
+        }
+    }
+
+    /** Adolescente: apprendistato leggero, niente mining profondo/combattimento. */
+    private void tickTeen(ServerLevel level, long now, boolean far) {
+        if (!far) {
+            if (tryEat(now)) return;
+            if (tickCombat(level, now)) return; // teen: fugge, non combatte (§5d)
+            NpcEntity mentor = nearestCaregiver(level);
+            if (mentor != null && this.distanceToSqr(mentor) > 8 * 8) {
+                this.getNavigation().moveTo(mentor, 0.9);
+            } else {
+                wanderNear(home, 14, 0.7);
+            }
+        } else if (this.blockPosition().distSqr(home) > 64) {
+            this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, 0.8);
+        }
+        if (now >= nextBuildTick) {
+            nextBuildTick = now + 800 + this.random.nextInt(800);
+            if (job.equals("raccoglitore")) plantSomething(level);
+            else if (job.equals("costruttore")) buildSmallThing(level); // mai case intere da teen
+        }
+    }
+
+    private NpcEntity nearestCaregiver(ServerLevel level) {
+        NpcEntity best = null;
+        double bestDist = Double.MAX_VALUE;
+        UUID[] candidates = {family.parentIds[0], family.parentIds[1], family.adoptiveParentId};
+        for (UUID candidate : candidates) {
+            NpcEntity npc = findNpc(level, candidate);
+            if (npc == null || !npc.isAlive()) continue;
+            double dist = this.distanceToSqr(npc);
+            if (dist < bestDist) { bestDist = dist; best = npc; }
+        }
+        return best;
+    }
+
+    private boolean hasMinorChild(ServerLevel level) {
+        for (UUID childId : family.childIds) {
+            NpcEntity child = findNpc(level, childId);
+            if (child != null && child.family.stage().isMinor()) return true;
+        }
+        return false;
+    }
+
+    private List<NpcEntity> campNpcs(ServerLevel level, int radius) {
+        if (home == null) return List.of(this);
+        return level.getEntitiesOfClass(NpcEntity.class, new AABB(home).inflate(radius));
+    }
+
+    private NpcEntity findNpc(ServerLevel level, UUID id) {
+        if (id == null) return null;
+        var entity = level.getEntity(id);
+        return entity instanceof NpcEntity npc ? npc : null;
+    }
+
+    private void updateDisplayName() {
+        if (!family.firstName.isEmpty()) {
+            this.setCustomName(Component.literal(family.fullName()));
+            this.setCustomNameVisible(true);
+        }
+    }
+
+    /** Etichetta mestiere per dialoghi: professione inventata se c'e', altrimenti job v1. */
+    private String jobLabel() {
+        CreativeGenius.NewProfession profession = family.profession();
+        if (profession != null) return CreativeGenius.labelIt(profession);
+        return family.stage().isChild() ? family.stage().labelIt() : job;
+    }
+
+    private void hearts(ServerLevel level, NpcEntity npc) {
+        level.sendParticles(ParticleTypes.HEART, npc.getX(),
+                npc.getY() + npc.getBbHeight() + 0.3, npc.getZ(),
+                5, 0.3, 0.3, 0.3, 0.0);
+    }
+
+    private void announceNearby(ServerLevel level, String message, double radius) {
+        for (ServerPlayer player : level.players()) {
+            if (player.distanceToSqr(this) <= radius * radius) {
+                player.sendSystemMessage(Component.literal(message));
+            }
+        }
+    }
+
+    /** Click destro su un minore: dialogo suo + regalo-giocattolo del player. */
+    private void minorInteract(Player player, ItemStack held, String name) {
+        ServerLevel level = (ServerLevel) this.level();
+        ChildhoodInterests.Interest gifted = ChildhoodInterests.interestOfToy(
+                BuiltInRegistries.ITEM.getKey(held.getItem()).toString());
+        if (gifted != null && family.stage() != LifeStage.BABY) {
+            if (!player.getAbilities().instabuild) held.shrink(1);
+            ChildhoodInterests.recordGift(family.childhoodInterests, gifted);
+            family.favoriteToy = ChildhoodInterests.defaultToyId(gifted);
+            if (family.profession() == null) {
+                this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(toyItem(gifted)));
+            }
+            hearts(level, this);
+            player.sendSystemMessage(Component.literal("<" + name + "> Grazie! "
+                    + ChildhoodInterests.childPhrase(gifted)));
+            this.playSound(SoundEvents.VILLAGER_YES, 1.0f, 1.0f);
+            return;
+        }
+        int age = (int) Math.floor(family.ageDays);
+        String parents = family.parentNames[0].isEmpty() ? ""
+                : " I miei genitori sono " + family.parentNames[0]
+                        + (family.parentNames[1].isEmpty() ? "" : " e " + family.parentNames[1]) + ".";
+        String line = family.stage() == LifeStage.BABY
+                ? " (guarda i genitori e sorride)"
+                : "Ciao! Sono " + name + ", ho " + age + " giorni. "
+                        + ChildhoodInterests.childPhrase(family.dominantInterest()) + parents;
+        player.sendSystemMessage(Component.literal("<" + name + "> " + line));
+        this.playSound(SoundEvents.VILLAGER_AMBIENT, 1.0f, 1.0f);
+    }
+
+    /** Riga familiare per il dialogo adulto: partner, figli, passione, lutto. */
+    private String familyLine() {
+        StringBuilder line = new StringBuilder();
+        if (family.hasPartner() && !family.partnerName.isEmpty()) {
+            line.append(" Vivo qui con ").append(family.partnerName);
+            if (!family.childNames.isEmpty()) {
+                line.append(" e con ").append(String.join(", ", family.childNames));
+            }
+            line.append(".");
+        } else if (!family.partnerName.isEmpty()) {
+            line.append(" Vivevo qui con ").append(family.partnerName).append(", mi manca.");
+        } else if (!family.childNames.isEmpty()) {
+            line.append(" I miei figli: ").append(String.join(", ", family.childNames)).append(".");
+        }
+        if (this.level() instanceof ServerLevel level && !family.childIds.isEmpty()) {
+            NpcEntity child = findNpc(level, family.childIds.get(0));
+            if (child != null) {
+                String phrase = ChildhoodInterests.parentPhrase(
+                        child.family.firstName, child.family.dominantInterest());
+                if (!phrase.isEmpty()) line.append(" ").append(phrase);
+            }
+        }
+        ChildhoodInterests.Interest interest = family.dominantInterest();
+        if (interest != null && family.profession() == null) {
+            line.append(" Da piccolo amavo ").append(ChildhoodInterests.labelIt(interest))
+                    .append(", e mi e' rimasto nel cuore.");
+        }
+        if (family.isGrieving(this.level().getGameTime())) {
+            line.append(" Sono giorni tristi per la nostra famiglia.");
+        }
+        return line.toString();
+    }
+
+    /**
+     * Cliente NPC con bisogno vero (design_economia §2): se ha fame, non ha
+     * pane e ha smeraldi, compra un pacco di pane dal negozio del campo entro
+     * 16 blocchi (niente camminata dedicata in v2: la farà il goal v3).
+     * Valida anche contratti stantii (datore chiuso/morto) e li libera.
+     */
+    private void tickEconomyCustomer(ServerLevel level, long now) {
+        if (now < nextEconomyTick) return;
+        nextEconomyTick = now + 1200 + this.random.nextInt(600); // ~1 volta/minuto
+        if (family.stage().isMinor()) return; // minori: non comprano (li nutrono i genitori)
+        EconomyConfig cfg = NpcLifeConfig.economyConfig();
+        if (!cfg.economyEnabled) return;
+        CampRegistry registry = CampRegistry.get(level);
+
+        if (economyData.isEmployed()) {
+            BusinessData employer = registry.businessById(economyData.employerBusinessId);
+            if (employer == null || !employer.isOpen() || !employer.isEmployee(this.getUUID())) {
+                economyData.clearEmployment();
+            }
+        }
+        if (economyData.ownedBusinessId != null) {
+            BusinessData owned = registry.businessById(economyData.ownedBusinessId);
+            if (owned == null || !owned.isOpen() || !this.getUUID().equals(owned.ownerId)) {
+                economyData.ownedBusinessId = null;
+            }
+        }
+
+        if (foodLevel >= 10 || countItem(Items.BREAD) > 0) return;
+        BusinessData shop = EconomyService.nearestOpenSelling(
+                registry.businesses(), this.blockPosition(), Items.BREAD, 16.0 * 16.0);
+        if (shop == null || this.getUUID().equals(shop.ownerId)) return;
+        PriceCatalog.Offer bread = PriceCatalog.offerFor(shop.sector, Items.BREAD);
+        if (bread == null || !hasInventorySpaceFor(Items.BREAD, bread.bundleSize)) return;
+        if (EconomyService.npcCustomerBuy(economyData, shop, bread, level.getDayTime(), cfg)) {
+            addToInventory(new ItemStack(Items.BREAD, bread.bundleSize));
+            registry.businessChanged();
+        }
+    }
+
     private void greetNearbyPlayer(ServerLevel level, long now) {
+        if (family.stage() == LifeStage.BABY) return;
         if (now - lastGreetTick < 6000) return; // saluta al massimo ogni 5 minuti
         Player player = level.getNearestPlayer(this, 6.0);
         if (player == null) return;
         lastGreetTick = now;
         long dayTime = level.getDayTime() % 24000L;
         String hello = dayTime < 6000 ? "Buongiorno" : dayTime < 12000 ? "Ciao" : "Buonasera";
-        String line = switch (job) {
+        String line = family.stage().isMinor()
+                ? ChildhoodInterests.childPhrase(family.dominantInterest())
+                : switch (job) {
             case "costruttore" -> "sto sistemando il nostro accampamento, un pezzo alla volta.";
             case "raccoglitore" -> "sto piantando e raccogliendo in giro, il mondo si riempie.";
             case "mercante" -> "se hai uno smeraldo, cliccami col destro: ho roba buona.";
             default -> "sono appena tornato da un giro, c'è tanto da vedere là fuori.";
         };
         player.sendSystemMessage(Component.literal(
-                "<" + this.getDisplayName().getString() + " il " + job + "> " + hello + ", "
+                "<" + this.getDisplayName().getString() + " " + jobLabel() + "> " + hello + ", "
                         + player.getDisplayName().getString() + "! " + line));
         this.playSound(SoundEvents.VILLAGER_AMBIENT, 1.0f, 1.0f);
     }
@@ -676,24 +1415,60 @@ public class NpcEntity extends PathfinderMob {
         if (this.level().isClientSide()) return InteractionResult.SUCCESS;
         ItemStack held = player.getItemInHand(hand);
         String name = this.getDisplayName().getString();
+        if (family.stage().isMinor()) {
+            minorInteract(player, held, name);
+            return InteractionResult.CONSUME;
+        }
+        ensureEconomyIdentity();
+        ServerLevel serverLevel = (ServerLevel) this.level();
+        CampRegistry registry = CampRegistry.get(serverLevel);
+        BusinessData business = registry.businessByOwner(this.getUUID());
+        if (business != null) {
+            String message = EconomyService.playerTrade(player, business,
+                    serverLevel.getGameTime(), serverLevel.getDayTime(),
+                    serverLevel.getDayTime() / 24000L, NpcLifeConfig.economyConfig());
+            player.sendSystemMessage(Component.literal("<" + name + "> " + message));
+            this.playSound(SoundEvents.VILLAGER_TRADE, 1.0f, 1.0f);
+            registry.businessChanged();
+            return InteractionResult.CONSUME;
+        }
         if (held.is(Items.EMERALD)) {
-            if (!player.getAbilities().instabuild) held.shrink(1);
             ItemStack goods = switch (job) {
                 case "costruttore" -> new ItemStack(Items.OAK_PLANKS, 16);
                 case "raccoglitore" -> new ItemStack(Items.BREAD, 4);
                 case "mercante" -> new ItemStack(Items.IRON_INGOT, 2);
                 default -> new ItemStack(Items.COMPASS, 1);
             };
+            // Niente fabbrica infinita: la merce esce dall'inventario vero
+            // dell'NPC; senza scorta lo smeraldo resta al player.
+            if (countItem(goods.getItem()) < goods.getCount()) {
+                player.sendSystemMessage(Component.literal(
+                        "<" + name + "> Non ho abbastanza " + goods.getHoverName().getString()
+                                + " da venderti adesso, torna quando ne ho raccolto."));
+                this.playSound(SoundEvents.VILLAGER_NO, 1.0f, 1.0f);
+                return InteractionResult.CONSUME;
+            }
+            if (!player.getAbilities().instabuild) {
+                if (!economyData.earn(1, NpcLifeConfig.economyConfig())) {
+                    player.sendSystemMessage(Component.literal(
+                            "<" + name + "> Ho le tasche piene di smeraldi, torna più tardi!"));
+                    return InteractionResult.CONSUME;
+                }
+                held.shrink(1);
+            }
+            consumeItem(goods.getItem(), goods.getCount());
             if (!player.getInventory().add(goods)) player.drop(goods, false);
             player.sendSystemMessage(Component.literal(
                     "<" + name + "> Affare fatto! Grazie dello smeraldo."));
             this.playSound(SoundEvents.VILLAGER_YES, 1.0f, 1.0f);
         } else {
             player.sendSystemMessage(Component.literal(
-                    "<" + name + " il " + job + "> Ciao! Vivo qui vicino e mi faccio la mia vita. "
+                    "<" + name + " " + jobLabel() + "> Ciao! Vivo qui vicino e mi faccio la mia vita."
+                            + familyLine() + " "
                             + "In tasca ho " + countLogs() + " tronchi, " + countItem(Items.OAK_PLANKS)
                             + " assi, " + countItem(Items.COBBLESTONE) + " pietra, "
                             + countItem(Items.IRON_INGOT) + " ferro. "
+                            + "Ho " + economyData.walletEmeralds + " smeraldi in tasca. "
                             + "Dammi 1 smeraldo (click destro con smeraldo in mano) e ti do qualcosa del mio mestiere."));
             this.playSound(SoundEvents.VILLAGER_TRADE, 1.0f, 1.0f);
         }
@@ -709,12 +1484,15 @@ public class NpcEntity extends PathfinderMob {
         tag.putBoolean("NpcMigrating", migrating);
         tag.putInt("NpcFood", foodLevel);
         tag.putBoolean("NpcKit", kitGiven);
+        economyData.saveTo(tag);
         ListTag inv = new ListTag();
         for (int i = 0; i < inventory.getContainerSize(); i++) {
             ItemStack stack = inventory.getItem(i);
             if (!stack.isEmpty()) inv.add(stack.save(this.level().registryAccess()));
         }
         tag.put("NpcInventory", inv);
+        family.save(tag);    // compound NpcFamily (eta', partner, figli, tratti, interessi)
+        affinity.save(tag);  // lista NpcAffinity (max 24 voci)
         if (home != null) {
             tag.putInt("HomeX", home.getX());
             tag.putInt("HomeY", home.getY());
@@ -731,14 +1509,81 @@ public class NpcEntity extends PathfinderMob {
         migrating = tag.getBoolean("NpcMigrating");
         if (tag.contains("NpcFood")) foodLevel = tag.getInt("NpcFood");
         kitGiven = tag.getBoolean("NpcKit");
+        economyData.loadFrom(tag); // tag v1 senza chiavi Eco*: default, tratto -1
         ListTag inv = tag.getList("NpcInventory", Tag.TAG_COMPOUND);
         for (int i = 0; i < inv.size() && i < inventory.getContainerSize(); i++) {
             ItemStack.parse(this.level().registryAccess(), inv.getCompound(i))
                     .ifPresent(stack -> inventory.addItem(stack));
         }
+        family.load(tag);    // chiave assente (mondo v1) = adulto single da inizializzare
+        affinity.load(tag);
+        appliedStage = null; // scala riapplicata al primo think
+        lastAgeTick = -1;
+        nextFamilyDayTick = -1;
         if (tag.contains("HomeX")) {
             home = new BlockPos(tag.getInt("HomeX"), tag.getInt("HomeY"), tag.getInt("HomeZ"));
         }
+    }
+
+    @Override
+    public void die(DamageSource source) {
+        ServerLevel level = this.level() instanceof ServerLevel serverLevel ? serverLevel : null;
+        super.die(source);
+        if (level == null || !FamilyConfig.familyEnabled) return;
+        long now = level.getGameTime();
+        long griefUntil = now + (long) (FamilyConfig.griefDays * FamilyRules.TICKS_PER_DAY);
+        List<NpcEntity> camp = campNpcs(level, 48);
+        boolean hadFamily = family.hasPartner() || !family.childIds.isEmpty();
+        for (NpcEntity other : camp) {
+            if (other == this) continue;
+            boolean partner = this.getUUID().equals(other.family.partnerId);
+            boolean myChild = isChildOf(other, this.getUUID());
+            boolean myParent = other.getUUID().equals(family.parentIds[0])
+                    || other.getUUID().equals(family.parentIds[1])
+                    || other.getUUID().equals(family.adoptiveParentId);
+            if (partner) other.family.clearPartner(); // vedovo: nome in memoria, coppia chiusa
+            if (partner || myChild || myParent) other.family.griefUntilTick = griefUntil;
+        }
+        // Adozione: figli piccoli presenti senza l'altro genitore al campo.
+        for (NpcEntity child : camp) {
+            if (!child.family.stage().isChild() || !isChildOf(child, this.getUUID())) continue;
+            boolean caregiverPresent = false;
+            for (NpcEntity candidate : camp) {
+                if (candidate == this || candidate == child) continue;
+                if (candidate.family.stage().isMinor()) continue;
+                if (candidate.getUUID().equals(child.family.parentIds[0])
+                        || candidate.getUUID().equals(child.family.parentIds[1])
+                        || candidate.getUUID().equals(child.family.adoptiveParentId)) {
+                    caregiverPresent = true;
+                    break;
+                }
+            }
+            if (caregiverPresent) continue;
+            NpcEntity adoptive = null;
+            float bestAffinity = -Float.MAX_VALUE;
+            for (NpcEntity candidate : camp) {
+                if (candidate == this || candidate.family.stage().isMinor()) continue;
+                float value = child.affinity.get(candidate.getUUID());
+                if (value > bestAffinity) { bestAffinity = value; adoptive = candidate; }
+            }
+            if (adoptive != null) {
+                child.family.adoptiveParentId = adoptive.getUUID();
+                child.family.adoptiveParentName = adoptive.family.firstName;
+                child.home = adoptive.home;
+                announceNearby(level, child.family.fullName() + " verra' accudito da "
+                        + adoptive.family.fullName() + ".", 48);
+            }
+        }
+        if (hadFamily) {
+            announceNearby(level, family.fullName() + " ci ha lasciato. "
+                    + "La sua famiglia lo ricordera'.", 48);
+        }
+    }
+
+    private boolean isChildOf(NpcEntity child, UUID parentId) {
+        return parentId != null && (parentId.equals(child.family.parentIds[0])
+                || parentId.equals(child.family.parentIds[1])
+                || parentId.equals(child.family.adoptiveParentId));
     }
 
     @Override
