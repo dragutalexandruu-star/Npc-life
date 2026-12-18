@@ -1,5 +1,9 @@
 package it.alex.npclife;
 
+import it.alex.npclife.economy.BusinessData;
+import it.alex.npclife.economy.EconomyService;
+
+import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
@@ -35,6 +39,25 @@ public class CampRegistry extends SavedData {
             new SavedData.Factory<>(CampRegistry::new, CampRegistry::load, null);
 
     private final List<Camp> camps = new ArrayList<>();
+    private final List<BusinessData> businesses = new ArrayList<>();
+
+    public List<BusinessData> businesses() { return businesses; }
+
+    public void addBusiness(BusinessData business) {
+        businesses.add(business);
+        setDirty();
+    }
+
+    public BusinessData businessById(UUID id) {
+        return EconomyService.byId(businesses, id);
+    }
+
+    public BusinessData businessByOwner(UUID ownerId) {
+        return EconomyService.byOwner(businesses, ownerId);
+    }
+
+    /** Da chiamare dopo ogni mutazione di un'impresa (cassa, scorte, contratti). */
+    public void businessChanged() { setDirty(); }
 
     public static CampRegistry get(ServerLevel level) {
         return level.getDataStorage().computeIfAbsent(FACTORY, "npclife_camps");
@@ -99,6 +122,11 @@ public class CampRegistry extends SavedData {
             list.add(c);
         }
         tag.put("Camps", list);
+        ListTag biz = new ListTag();
+        for (BusinessData business : businesses) {
+            biz.add(business.save(registries));
+        }
+        tag.put("Businesses", biz);
         return tag;
     }
 
@@ -112,6 +140,10 @@ public class CampRegistry extends SavedData {
                     c.getBoolean("Discovered"),
                     c.getBoolean("Forced"),
                     c.getLong("Created")));
+        }
+        ListTag biz = tag.getList("Businesses", Tag.TAG_COMPOUND);
+        for (int i = 0; i < biz.size(); i++) {
+            registry.businesses.add(BusinessData.load(biz.getCompound(i), registries));
         }
         return registry;
     }
