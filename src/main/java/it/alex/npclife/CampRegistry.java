@@ -34,6 +34,13 @@ import net.minecraft.world.level.saveddata.SavedData;
  * = nessun tentativo ancora. Un downgrade a v2 ignora i tag nuovi: i campi
  * pre-generati restano semplici campi non scoperti (vita in pausa finche'
  * il player non li trova), nessun dato perso.
+ *
+ * Sessione pre-generazione a budget tempo (vedi PREGEN.md): fase, cursore
+ * deterministico, secondi di budget consumati, pausa manuale/watchdog e
+ * totale chunk richiesti sono persistiti qui e salvati spesso (ogni ~30s
+ * e a ogni stop/fine fase). Chiusura o crash: si riprende dal cursore,
+ * senza rigenerare da capo e senza azzerare il budget. Tag assenti
+ * (mondi vecchi) = sessione mai partita: fase campi, budget pieno.
  */
 public class CampRegistry extends SavedData {
     /** Tetto rigido campi registrati: oltre, niente nuove fondazioni. */
@@ -89,6 +96,31 @@ public class CampRegistry extends SavedData {
      *  tentativi falliti o registro pieno). Alzare pregenCamps oltre questo
      *  valore riattiva i tentativi. */
     private int pregenExhaustedForTarget = 0;
+
+    // --- Stato sessione pre-generazione a budget (persistito, vedi PREGEN.md) ---
+    /** Fasi in ordine di priorita'. */
+    public static final int PREGEN_PHASE_CAMPS = 0;
+    public static final int PREGEN_PHASE_RINGS = 1;
+    public static final int PREGEN_PHASE_LINKS = 2;
+    public static final int PREGEN_PHASE_RESOURCES = 3;
+    public static final int PREGEN_PHASE_DONE = 4;
+    /** Fase corrente (0 campi, 1 anelli, 2 collegamenti, 3 risorse, 4 finito). */
+    private int pregenPhase = PREGEN_PHASE_CAMPS;
+    /** true = fermata da /npc pregen stop o dal watchdog (disco/memoria):
+     *  resta ferma anche dopo riavvio finche' non arriva un resume. */
+    private boolean pregenPaused = false;
+    /** Secondi di generazione attiva consumati in questa sessione-budget.
+     *  Persistiti: riavvii/crash non regalano tempo nuovo. */
+    private long pregenBudgetUsedSeconds = 0;
+    /** Chunk totali richiesti dalla pre-generazione in questo mondo
+     *  (tutte le sessioni): confrontato col tetto assoluto di config. */
+    private long pregenChunksRequested = 0;
+    /** Cursore deterministico della fase corrente (anelli/risorse:
+     *  raggio+indice; collegamenti: coppia+passo). Salvato spesso:
+     *  dopo un crash si ripete al massimo l'ultimo lotto, mai tutto. */
+    private int pregenCursorA = 0;
+    private int pregenCursorB = 0;
+    private int pregenCursorC = 0;
 
     public List<BusinessData> businesses() { return businesses; }
 
@@ -171,6 +203,66 @@ public class CampRegistry extends SavedData {
     public void markPregenExhausted(int target) {
         if (pregenExhaustedForTarget != target) {
             pregenExhaustedForTarget = target;
+            setDirty();
+        }
+    }
+
+    // ---------- Stato sessione pre-generazione ----------
+
+    public int pregenPhase() { return pregenPhase; }
+
+    /** Cambia fase e azzera il cursore (transizione di priorita'). */
+    public void setPregenPhase(int phase) {
+        int clamped = Math.max(PREGEN_PHASE_CAMPS, Math.min(PREGEN_PHASE_DONE, phase));
+        if (pregenPhase != clamped || pregenCursorA != 0 || pregenCursorB != 0 || pregenCursorC != 0) {
+            pregenPhase = clamped;
+            pregenCursorA = 0;
+            pregenCursorB = 0;
+            pregenCursorC = 0;
+            setDirty();
+        }
+    }
+
+    public boolean pregenPaused() { return pregenPaused; }
+
+    public void setPregenPaused(boolean paused) {
+        if (pregenPaused != paused) {
+            pregenPaused = paused;
+            setDirty();
+        }
+    }
+
+    public long pregenBudgetUsedSeconds() { return pregenBudgetUsedSeconds; }
+
+    /** Aggiorna i secondi consumati (chiamato ~1 volta/secondo attivo). */
+    public void setPregenBudgetUsedSeconds(long seconds) {
+        long clamped = Math.max(0, seconds);
+        if (pregenBudgetUsedSeconds != clamped) {
+            pregenBudgetUsedSeconds = clamped;
+            setDirty();
+        }
+    }
+
+    public long pregenChunksRequested() { return pregenChunksRequested; }
+
+    /** Conta chunk richiesti (prima di aggiungere il ticket: anche un
+     *  crash subito dopo li conteggia, il tetto assoluto resta onesto). */
+    public void addPregenChunksRequested(long count) {
+        if (count > 0) {
+            pregenChunksRequested += count;
+            setDirty();
+        }
+    }
+
+    public int pregenCursorA() { return pregenCursorA; }
+    public int pregenCursorB() { return pregenCursorB; }
+    public int pregenCursorC() { return pregenCursorC; }
+
+    public void setPregenCursor(int a, int b, int c) {
+        if (pregenCursorA != a || pregenCursorB != b || pregenCursorC != c) {
+            pregenCursorA = a;
+            pregenCursorB = b;
+            pregenCursorC = c;
             setDirty();
         }
     }
@@ -263,6 +355,13 @@ public class CampRegistry extends SavedData {
         tag.put("Camps", list);
         tag.putInt("PregenAttempts", pregenAttempts);
         tag.putInt("PregenExhaustedForTarget", pregenExhaustedForTarget);
+        tag.putInt("PregenPhase", pregenPhase);
+        tag.putBoolean("PregenPaused", pregenPaused);
+        tag.putLong("PregenBudgetUsedSeconds", pregenBudgetUsedSeconds);
+        tag.putLong("PregenChunksRequested", pregenChunksRequested);
+        tag.putInt("PregenCursorA", pregenCursorA);
+        tag.putInt("PregenCursorB", pregenCursorB);
+        tag.putInt("PregenCursorC", pregenCursorC);
         long[] owned = ownedForcedChunks.stream().mapToLong(Long::longValue).sorted().toArray();
         tag.putLongArray("OwnedForcedChunks", owned);
         ListTag biz = new ListTag();
@@ -308,6 +407,16 @@ public class CampRegistry extends SavedData {
         }
         registry.pregenAttempts = Math.max(0, tag.getInt("PregenAttempts")); // assente v1/v2: 0
         registry.pregenExhaustedForTarget = Math.max(0, tag.getInt("PregenExhaustedForTarget"));
+        // Stato sessione: tag assenti (mondi vecchi) = mai partita. Valori
+        // fuori range (salvataggi manomessi) vengono clampati, mai fidati.
+        registry.pregenPhase = Math.max(PREGEN_PHASE_CAMPS,
+                Math.min(PREGEN_PHASE_DONE, tag.getInt("PregenPhase")));
+        registry.pregenPaused = tag.getBoolean("PregenPaused");
+        registry.pregenBudgetUsedSeconds = Math.max(0, tag.getLong("PregenBudgetUsedSeconds"));
+        registry.pregenChunksRequested = Math.max(0, tag.getLong("PregenChunksRequested"));
+        registry.pregenCursorA = Math.max(0, tag.getInt("PregenCursorA"));
+        registry.pregenCursorB = Math.max(0, tag.getInt("PregenCursorB"));
+        registry.pregenCursorC = Math.max(0, tag.getInt("PregenCursorC"));
         // Cap campi registrati anche in lettura: restano scoperti, poi
         // pre-generati (hanno NPC/terreno investiti), poi recenti.
         if (registry.camps.size() > MAX_REGISTERED_CAMPS) {
