@@ -94,13 +94,31 @@ gradle.buildFinished { result ->
 	}
 }
 
-tasks.withType(JavaCompile).configureEach {
-	if (System.getenv('GITHUB_ACTIONS') != null) {
-		it.options.fork = true
-		it.options.forkOptions.executable = file('javac-ci.sh').absolutePath
+
+
+// Diagnostica CI: compila a mano e espone errori javac come annotazioni
+tasks.register('diagnoseCompile') {
+	doLast {
+		def cp = sourceSets.main.compileClasspath.asPath
+		def files = sourceSets.main.allJava.files.collect { it.absolutePath }
+		def out = new ByteArrayOutputStream()
+		def result = exec {
+			executable = System.getenv('JAVA_HOME') + '/bin/javac'
+			args = ['-cp', cp, '-d', 'build/diagnose-classes', '-Xmaxerrs', '60'] + files
+			ignoreExitValue = true
+			errorOutput = out
+			standardOutput = out
+		}
+		out.toString().eachLine { line ->
+			if (line.contains('error:') || line.contains('symbol:') || line.contains('location:') || line.contains('required:') || line.contains('found:')) {
+				println "::error title=javac::${line.trim()}"
+			}
+		}
+		if (result.exitValue != 0) {
+			throw new GradleException('diagnoseCompile: errori javac sopra')
+		}
 	}
 }
-
-tasks.withType(JavaCompile).configureEach {
-	it.doFirst { file('javac-ci.sh').setExecutable(true) }
+if (System.getenv('GITHUB_ACTIONS') != null) {
+	tasks.named('compileJava') { dependsOn 'diagnoseCompile' }
 }
