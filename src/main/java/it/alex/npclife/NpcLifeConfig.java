@@ -35,6 +35,37 @@ public final class NpcLifeConfig {
     public static int campMinNpcs = 2;
     public static int campMaxNpcs = 4;
 
+    // --- Pre-generazione accampamenti + evoluzione lenta pre-scoperta ---
+    // Idea Alex: campi gia' spawnati sparsi intorno allo spawn, terreno
+    // generato una volta (progressivo, in background) e salvato; prima della
+    // scoperta vivono MOLTO lentamente a rotazione (un campo alla volta),
+    // con tetti bassi. Default prudenti: 12 campi, NON 30 (vedi PREGEN.md
+    // per costi disco/tempo: 30 campi x 9 chunk = 270 chunk pieni + dipendenze).
+    /** Quanti accampamenti pre-generare intorno allo spawn (0 = spento, max 30). */
+    public static int pregenCamps = 12;
+    /** Distanza minima del centro campo dallo spawn del mondo (blocchi). */
+    public static int pregenMinDistanceFromSpawn = 320;
+    /** Raggio massimo dallo spawn: mai generare oltre (centro campo + margine chunk). */
+    public static int pregenMaxRadius = 2400;
+    /** Chunk pieni generati per campo (9 = 3x3 intorno al centro, max 10). */
+    public static int pregenChunksPerCamp = 9;
+    /** Pacing generazione: al massimo un nuovo chunk richiesto ogni X tick
+     *  (20 = 1 chunk/secondo, uno alla volta: mai blocco di minuti). */
+    public static int pregenChunkIntervalTicks = 20;
+    /** Ritmo di vita pre-scoperta rispetto al normale (0.15 = ~15%):
+     *  scala l'intervallo di pensiero e i timer di costruzione/raccolta.
+     *  Si somma alla rotazione round-robin (un campo attivo alla volta). */
+    public static double preDiscoverySpeedFactor = 0.15;
+    /** Durata del turno di un campo pre-generato non scoperto nell'area
+     *  attiva a rotazione (1200 tick = 60 secondi, poi tocca al prossimo). */
+    public static int preDiscoveryTurnTicks = 1200;
+    /** Tetto popolazione di un campo prima della scoperta (nascite incluse). */
+    public static int preDiscoveryMaxPopulation = 6;
+    /** Tetto case intere per costruttore prima della scoperta. */
+    public static int preDiscoveryMaxHousesPerBuilder = 1;
+    /** Tetto piccole costruzioni/piante per NPC prima della scoperta. */
+    public static int preDiscoveryMaxBuildsPerNpc = 12;
+
     // --- Area attiva: vita vera nelle zone gia' generate (regola di Alex) ---
     // Il terreno gia' generato e' dove il player e' gia' passato: un campo
     // scoperto resta "vivo" in una piccola area attiva condivisa (~+/-12
@@ -135,6 +166,26 @@ public final class NpcLifeConfig {
         campMinDistanceBetweenCamps = clamp(getInt(props, "campMinDistanceBetweenCamps", campMinDistanceBetweenCamps), 64, 8192);
         campMinNpcs = clamp(getInt(props, "campMinNpcs", campMinNpcs), 1, 8);
         campMaxNpcs = Math.max(campMinNpcs, clamp(getInt(props, "campMaxNpcs", campMaxNpcs), 1, 12));
+        pregenCamps = clamp(getInt(props, "pregenCamps", pregenCamps), 0, 30); // tetto rigido
+        pregenMinDistanceFromSpawn = clamp(getInt(props, "pregenMinDistanceFromSpawn",
+                pregenMinDistanceFromSpawn), 128, 4096);
+        // Il raggio massimo deve lasciare spazio all'anello + margine chunk (64):
+        // un anello vuoto farebbe solo tentativi a vuoto e chunk sprecati.
+        pregenMaxRadius = Math.max(pregenMinDistanceFromSpawn + 64,
+                clamp(getInt(props, "pregenMaxRadius", pregenMaxRadius), 256, 8192));
+        pregenChunksPerCamp = clamp(getInt(props, "pregenChunksPerCamp", pregenChunksPerCamp), 1, 10);
+        pregenChunkIntervalTicks = clamp(getInt(props, "pregenChunkIntervalTicks",
+                pregenChunkIntervalTicks), 5, 1200);
+        preDiscoverySpeedFactor = clampRange(getDouble(props, "preDiscoverySpeedFactor",
+                preDiscoverySpeedFactor), 0.01, 1.0, preDiscoverySpeedFactor);
+        preDiscoveryTurnTicks = clamp(getInt(props, "preDiscoveryTurnTicks",
+                preDiscoveryTurnTicks), 200, 12000);
+        preDiscoveryMaxPopulation = clamp(getInt(props, "preDiscoveryMaxPopulation",
+                preDiscoveryMaxPopulation), 1, 12);
+        preDiscoveryMaxHousesPerBuilder = clamp(getInt(props, "preDiscoveryMaxHousesPerBuilder",
+                preDiscoveryMaxHousesPerBuilder), 0, 6);
+        preDiscoveryMaxBuildsPerNpc = clamp(getInt(props, "preDiscoveryMaxBuildsPerNpc",
+                preDiscoveryMaxBuildsPerNpc), 0, 80);
         // Area attiva: chiavi nuove vincono, vecchie forceLoad* sono alias.
         activeAreaEnabled = getBoolAlias(props, "activeAreaEnabled", "forceLoadCamps", activeAreaEnabled);
         activeAreaRadiusBlocks = clamp(getIntAlias(props, "activeAreaRadiusBlocks", "activeAreaRadius",
@@ -182,6 +233,16 @@ public final class NpcLifeConfig {
         out.setProperty("campMinDistanceBetweenCamps", Integer.toString(campMinDistanceBetweenCamps));
         out.setProperty("campMinNpcs", Integer.toString(campMinNpcs));
         out.setProperty("campMaxNpcs", Integer.toString(campMaxNpcs));
+        out.setProperty("pregenCamps", Integer.toString(pregenCamps));
+        out.setProperty("pregenMinDistanceFromSpawn", Integer.toString(pregenMinDistanceFromSpawn));
+        out.setProperty("pregenMaxRadius", Integer.toString(pregenMaxRadius));
+        out.setProperty("pregenChunksPerCamp", Integer.toString(pregenChunksPerCamp));
+        out.setProperty("pregenChunkIntervalTicks", Integer.toString(pregenChunkIntervalTicks));
+        out.setProperty("preDiscoverySpeedFactor", Double.toString(preDiscoverySpeedFactor));
+        out.setProperty("preDiscoveryTurnTicks", Integer.toString(preDiscoveryTurnTicks));
+        out.setProperty("preDiscoveryMaxPopulation", Integer.toString(preDiscoveryMaxPopulation));
+        out.setProperty("preDiscoveryMaxHousesPerBuilder", Integer.toString(preDiscoveryMaxHousesPerBuilder));
+        out.setProperty("preDiscoveryMaxBuildsPerNpc", Integer.toString(preDiscoveryMaxBuildsPerNpc));
         out.setProperty("activeAreaEnabled", Boolean.toString(activeAreaEnabled));
         out.setProperty("activeAreaRadiusBlocks", Integer.toString(activeAreaRadiusBlocks));
         out.setProperty("activeAreaMaxCamps", Integer.toString(activeAreaMaxCamps));
@@ -250,5 +311,9 @@ public final class NpcLifeConfig {
     private static double clamp01(double v, double def) {
         if (!Double.isFinite(v)) return def; // NaN guard
         return Math.max(0.0, Math.min(1.0, v));
+    }
+    private static double clampRange(double v, double min, double max, double def) {
+        if (!Double.isFinite(v)) return def; // NaN guard
+        return Math.max(min, Math.min(max, v));
     }
 }
