@@ -56,6 +56,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import it.alex.npclife.culture.CultureService;
 import it.alex.npclife.economy.BusinessData;
 import it.alex.npclife.economy.EconomyConfig;
 import it.alex.npclife.economy.EconomyService;
@@ -153,6 +154,9 @@ public class NpcEntity extends PathfinderMob {
     }
 
     public String getJob() { return job; }
+    /** Centro campo/casa (null finche' non assegnata): la usa la cultura. */
+    public BlockPos getHome() { return home; }
+    public int foodLevelValue() { return foodLevel; }
     public boolean isMigrating() { return migrating; }
     public void setJob(String job) { this.job = job; }
     public void setHome(BlockPos pos) { this.home = pos.immutable(); }
@@ -212,9 +216,36 @@ public class NpcEntity extends PathfinderMob {
                 ? Math.min(normalCap, NpcLifeConfig.preDiscoveryMaxBuildsPerNpc) : normalCap;
     }
 
-    /** Dati famiglia (package-private: li usa CampManager per l'affinita' iniziale). */
-    FamilyData familyData() { return family; }
-    Affinity affinityData() { return affinity; }
+    /** Dati famiglia/affinita' (CampManager: affinita' iniziale; cultura: festa). */
+    public FamilyData familyData() { return family; }
+    public Affinity affinityData() { return affinity; }
+
+    /**
+     * Cibo condiviso alla festa: cede 1 cibo vero dal proprio inventario a
+     * un residente affamato, solo se ne ha di scorta (2+ pezzi, o e' sazio).
+     * Niente cibo dal nulla: senza scorta ritorna false.
+     */
+    public boolean shareFoodWith(NpcEntity other) {
+        if (other == null || other == this || !other.isAlive() || other.foodLevel >= 16) return false;
+        Item[] foods = {Items.BREAD, Items.APPLE, Items.COOKED_BEEF, Items.COOKED_PORKCHOP,
+                Items.SWEET_BERRIES, Items.CARROT, Items.BAKED_POTATO};
+        for (Item food : foods) {
+            int count = countItem(food);
+            if (count >= 2 || (count >= 1 && foodLevel >= 16)) {
+                if (!consumeItem(food, 1)) continue;
+                other.foodLevel = Math.min(20, other.foodLevel + 6);
+                other.heal(1.0f);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Va al punto di festa intorno al falo' (un solo pathfinding, evento raro). */
+    public void celebrateAt(BlockPos pos) {
+        if (pos != null) this.getNavigation().moveTo(
+                pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.9);
+    }
 
     public NpcEconomyData getEconomyData() { return economyData; }
 
@@ -922,6 +953,10 @@ public class NpcEntity extends PathfinderMob {
             this.swing(InteractionHand.MAIN_HAND);
             this.doHurtTarget(hostile);
             damageToolInHand();
+            if (hostile.isDeadOrDying()) {
+                // Difesa vera del campo: cronaca + eroe locale (cooldown lungo).
+                CultureService.recordDefence(level, this, hostile.getName().getString());
+            }
         }
         return true;
     }
@@ -1282,6 +1317,9 @@ public class NpcEntity extends PathfinderMob {
             announceNearby(level, family.fullName() + " ha deciso: diventera' "
                     + CreativeGenius.labelIt(chosen)
                     + (first ? ", il primo del villaggio!" : "!"), 48);
+            CultureService.record(level, home, first ? "primo_genio" : "genio",
+                    family.fullName() + " ha inventato un mestiere nuovo: "
+                            + CreativeGenius.labelIt(chosen) + ".");
             hearts(level, this);
             return;
         }
@@ -1498,6 +1536,9 @@ public class NpcEntity extends PathfinderMob {
         hearts(level, partner);
         announceNearby(level, family.fullName() + " e " + partner.family.fullName()
                 + " ora stanno insieme!", 48);
+        CultureService.record(level, home, "prima_coppia",
+                family.fullName() + " e " + partner.family.fullName()
+                        + " sono la prima coppia del campo.");
     }
 
     private void tryHaveChild(ServerLevel level, long now, NpcEntity partner, List<NpcEntity> camp) {
@@ -1586,6 +1627,9 @@ public class NpcEntity extends PathfinderMob {
         hearts(level, baby);
         announceNearby(level, "E' arrivato un bebe': " + baby.family.fullName(name)
                 + ", di " + family.fullName() + " e " + partner.family.fullName() + "!", 48);
+        CultureService.record(level, home, "prima_nascita",
+                "Primo bebe' nato qui: " + baby.family.fullName(name) + ", di "
+                        + family.fullName() + " e " + partner.family.fullName() + ".");
     }
 
     private String pickChildName(NpcEntity partner) {
@@ -1725,7 +1769,10 @@ public class NpcEntity extends PathfinderMob {
                 ? " (guarda i genitori e sorride)"
                 : "Ciao! Sono " + name + ", ho " + age + " giorni. "
                         + ChildhoodInterests.childPhrase(family.dominantInterest()) + parents;
-        player.sendSystemMessage(Component.literal("<" + name + "> " + line));
+        String culturalHello = family.stage() == LifeStage.BABY ? ""
+                : CultureService.greetingPhrase(level, this);
+        player.sendSystemMessage(Component.literal("<" + name + "> "
+                + (culturalHello.isEmpty() ? "" : culturalHello + "! ") + line));
         this.playSound(SoundEvents.VILLAGER_AMBIENT, 1.0f, 1.0f);
     }
 
@@ -1809,6 +1856,8 @@ public class NpcEntity extends PathfinderMob {
         lastGreetTick = now;
         long dayTime = level.getDayTime() % 24000L;
         String hello = dayTime < 6000 ? "Buongiorno" : dayTime < 12000 ? "Ciao" : "Buonasera";
+        String culturalHello = CultureService.greetingPhrase(level, this);
+        if (!culturalHello.isEmpty()) hello = culturalHello;
         String line = family.stage().isMinor()
                 ? ChildhoodInterests.childPhrase(family.dominantInterest())
                 : switch (job) {
@@ -1835,6 +1884,16 @@ public class NpcEntity extends PathfinderMob {
         }
         ensureIdentity(); // mestiere mai null per prezzi/dialoghi
         ServerLevel serverLevel = (ServerLevel) this.level();
+        // Libro in mano = "raccontami di questo posto": cronaca del campo,
+        // senza consumare il libro e senza bloccare il commercio normale.
+        if (held.is(Items.BOOK) || held.is(Items.WRITABLE_BOOK)) {
+            String chronicle = CultureService.chronicleText(serverLevel, this);
+            if (!chronicle.isEmpty()) {
+                player.sendSystemMessage(Component.literal("<" + name + "> " + chronicle));
+                this.playSound(SoundEvents.VILLAGER_AMBIENT, 1.0f, 1.0f);
+                return InteractionResult.CONSUME;
+            }
+        }
         CampRegistry registry = CampRegistry.get(serverLevel);
         BusinessData business = registry.businessByOwner(this.getUUID());
         if (business != null) {
@@ -1898,7 +1957,7 @@ public class NpcEntity extends PathfinderMob {
         } else {
             player.sendSystemMessage(Component.literal(
                     "<" + name + " " + jobLabel() + "> Ciao! Vivo qui vicino e mi faccio la mia vita."
-                            + familyLine() + " "
+                            + familyLine() + CultureService.dialogueLine(serverLevel, this) + " "
                             + "In tasca ho " + countLogs() + " tronchi, " + countItem(Items.OAK_PLANKS)
                             + " assi, " + countItem(Items.COBBLESTONE) + " pietra, "
                             + countItem(Items.IRON_INGOT) + " ferro. "
