@@ -68,6 +68,16 @@ public final class FamilyConfig {
     public static int maxAutomationsPerCamp = 6;
     /** Max geni "invenzione in corso" per campo contemporaneamente. */
     public static int maxActiveGeniusesPerCamp = 2;
+    /**
+     * Pity genio: dopo geniusPityStartBirths nascite consecutive senza un
+     * genio, la probabilita' sale di geniusPityStep a nascita (fino a 1).
+     * Serve un contatore nascite-per-campo tenuto dall'integrazione e
+     * passato a CreativeGenius.rollAtBirth(rng, birthsSinceLastGenius):
+     * senza contatore (chiamata attuale da NpcEntity) vale geniusChance.
+     * 0 o negativo = pity disattivata.
+     */
+    public static int geniusPityStartBirths = 24;
+    public static double geniusPityStep = 0.05;
 
     // --- Gioco infantile e interessi (design_famiglia.md §15) ---
     /** Punti interesse per sessione di gioco col giocattolo. */
@@ -80,6 +90,13 @@ public final class FamilyConfig {
     public static int giftInterestBoost = 15;
     /** Sotto questa soglia un interesse e' solo un capriccio passeggero. */
     public static int minInterestToMatter = 20;
+    /**
+     * Pausa minima tra due regali-giocattolo efficaci allo stesso bambino
+     * (tick di gioco; 24000 = 1 giorno). Applicata da
+     * ChildhoodInterests.recordGift(FamilyData, Interest, long): il vecchio
+     * recordGift(int[], Interest) resta protetto dal tetto punti-regalo.
+     */
+    public static long giftCooldownTicks = 24000L;
 
     /** Morte naturale degli anziani: default OFF (tono leggero), v3. */
     public static boolean naturalDeathEnabled = false;
@@ -110,6 +127,8 @@ public final class FamilyConfig {
         minFoodForChild = clamp(getInt(props, "minFoodForChild", minFoodForChild), 0, 256);
         griefDays = clamp(getDouble(props, "griefDays", griefDays), 0, 60);
         geniusChance = clamp01(getDouble(props, "geniusChance", geniusChance));
+        geniusPityStartBirths = clamp(getInt(props, "geniusPityStartBirths", geniusPityStartBirths), 0, 10000);
+        geniusPityStep = clamp01(getDouble(props, "geniusPityStep", geniusPityStep));
         maxAutomationsPerCamp = clamp(getInt(props, "maxAutomationsPerCamp", maxAutomationsPerCamp), 0, 64);
         maxActiveGeniusesPerCamp = clamp(getInt(props, "maxActiveGeniusesPerCamp", maxActiveGeniusesPerCamp), 0, 16);
         interestGainPerPlay = clamp(getDouble(props, "interestGainPerPlay", interestGainPerPlay), 0, 100);
@@ -117,6 +136,7 @@ public final class FamilyConfig {
         interestDecayChance = clamp01(getDouble(props, "interestDecayChance", interestDecayChance));
         giftInterestBoost = clamp(getInt(props, "giftInterestBoost", giftInterestBoost), 0, 1000);
         minInterestToMatter = clamp(getInt(props, "minInterestToMatter", minInterestToMatter), 0, 1000);
+        giftCooldownTicks = clamp(getInt(props, "giftCooldownTicks", (int) Math.min(Integer.MAX_VALUE, giftCooldownTicks)), 0, 24000 * 30);
         naturalDeathEnabled = getBool(props, "naturalDeathEnabled", naturalDeathEnabled);
     }
 
@@ -139,6 +159,8 @@ public final class FamilyConfig {
         out.setProperty("minFoodForChild", Integer.toString(minFoodForChild));
         out.setProperty("griefDays", Double.toString(griefDays));
         out.setProperty("geniusChance", Double.toString(geniusChance));
+        out.setProperty("geniusPityStartBirths", Integer.toString(geniusPityStartBirths));
+        out.setProperty("geniusPityStep", Double.toString(geniusPityStep));
         out.setProperty("maxAutomationsPerCamp", Integer.toString(maxAutomationsPerCamp));
         out.setProperty("maxActiveGeniusesPerCamp", Integer.toString(maxActiveGeniusesPerCamp));
         out.setProperty("interestGainPerPlay", Double.toString(interestGainPerPlay));
@@ -146,6 +168,7 @@ public final class FamilyConfig {
         out.setProperty("interestDecayChance", Double.toString(interestDecayChance));
         out.setProperty("giftInterestBoost", Integer.toString(giftInterestBoost));
         out.setProperty("minInterestToMatter", Integer.toString(minInterestToMatter));
+        out.setProperty("giftCooldownTicks", Long.toString(giftCooldownTicks));
         out.setProperty("naturalDeathEnabled", Boolean.toString(naturalDeathEnabled));
     }
 
