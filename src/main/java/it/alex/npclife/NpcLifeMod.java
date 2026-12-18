@@ -98,7 +98,36 @@ public class NpcLifeMod implements ModInitializer {
                                             ? "Accampamento fondato qui vicino: esplora intorno per scoprirlo."
                                             : "Nessun punto idoneo qui vicino (terreno/chunk/distanza da altri campi)."), false);
                                     return Command.SINGLE_SUCCESS;
-                                }))));
+                                }))
+                        // /npc pregen stop|resume|status (permesso 2):
+                        // stop interrompe sempre e persiste la pausa,
+                        // resume riprende (nuovo budget se esaurito).
+                        .then(Commands.literal("pregen")
+                                .requires(source -> source.hasPermission(2))
+                                .then(Commands.literal("stop")
+                                        .executes(context -> {
+                                            String message = CampManager.pregenStop(
+                                                    context.getSource().getServer());
+                                            context.getSource().sendSuccess(
+                                                    () -> Component.literal(message), false);
+                                            return Command.SINGLE_SUCCESS;
+                                        }))
+                                .then(Commands.literal("resume")
+                                        .executes(context -> {
+                                            String message = CampManager.pregenResume(
+                                                    context.getSource().getServer());
+                                            context.getSource().sendSuccess(
+                                                    () -> Component.literal(message), false);
+                                            return Command.SINGLE_SUCCESS;
+                                        }))
+                                .then(Commands.literal("status")
+                                        .executes(context -> {
+                                            String message = CampManager.pregenStatus(
+                                                    context.getSource().getServer());
+                                            context.getSource().sendSuccess(
+                                                    () -> Component.literal(message), false);
+                                            return Command.SINGLE_SUCCESS;
+                                        })))));
         LOGGER.info("NPC Life caricata: gli NPC iniziano a vivere nel mondo.");
     }
 }
