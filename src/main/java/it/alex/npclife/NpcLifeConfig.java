@@ -1,5 +1,6 @@
 package it.alex.npclife;
 
+import it.alex.npclife.culture.CultureConfig;
 import it.alex.npclife.economy.EconomyConfig;
 import it.alex.npclife.family.FamilyConfig;
 import net.fabricmc.loader.api.FabricLoader;
@@ -427,6 +428,7 @@ public final class NpcLifeConfig {
         naturalSingleSpawn = getBool(props, "naturalSingleSpawn", naturalSingleSpawn);
         catchUpEnabled = getBool(props, "catchUpEnabled", catchUpEnabled);
         FamilyConfig.load(props); // chiavi famiglia/geni/interessi, clamp in FamilyConfig
+        CultureConfig.load(props); // chiavi cultura/feste/cronaca, clamp in CultureConfig
         economyEnabled = getBool(props, "economyEnabled", economyEnabled);
         maxBusinessesPerCamp = clamp(getInt(props, "maxBusinessesPerCamp", maxBusinessesPerCamp), 0, 8);
         maxEmployeesPerShop = clamp(getInt(props, "maxEmployeesPerShop", maxEmployeesPerShop), 0, 3);
@@ -503,6 +505,7 @@ public final class NpcLifeConfig {
         out.setProperty("naturalSingleSpawn", Boolean.toString(naturalSingleSpawn));
         out.setProperty("catchUpEnabled", Boolean.toString(catchUpEnabled));
         FamilyConfig.writeTo(out);
+        CultureConfig.writeTo(out);
         out.setProperty("economyEnabled", Boolean.toString(economyEnabled));
         out.setProperty("maxBusinessesPerCamp", Integer.toString(maxBusinessesPerCamp));
         out.setProperty("maxEmployeesPerShop", Integer.toString(maxEmployeesPerShop));
