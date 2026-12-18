@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "npclife",
+  "version": "${version}",
+  "name": "NPC Life",
+  "description": "NPC intelligenti che vivono autonomamente nel mondo con te: routine, mestieri, costruzioni, saluti e scambi.",
+  "authors": ["Alex"],
+  "license": "CC0-1.0",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["it.alex.npclife.NpcLifeMod"],
+    "client": ["it.alex.npclife.client.NpcLifeClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
