@@ -1,5 +1,14 @@
 package it.alex.npclife;
 
+import it.alex.npclife.economy.BusinessData;
+import it.alex.npclife.economy.BusinessRules;
+import it.alex.npclife.economy.EconomyConfig;
+import it.alex.npclife.economy.EconomyService;
+import it.alex.npclife.economy.NpcEconomyData;
+import it.alex.npclife.economy.PriceCatalog;
+
+import java.util.ArrayList;
+import java.util.List;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
@@ -51,6 +60,10 @@ public final class CampManager {
         // controllo raro vero (QA)
         if (tickCounter % Math.max(1200, NpcLifeConfig.arrivalCheckTicks) == 0) {
             maybeArrival(overworld);
+        }
+        // Economia v2: pensiero raro, un controllo al minuto.
+        if (tickCounter % 1200 == 0) {
+            tickEconomy(server, overworld);
         }
         // Generazione campi durante esplorazione.
         if (!NpcLifeConfig.campSpawnEnabled) return;
@@ -158,6 +171,7 @@ public final class CampManager {
         int count = NpcLifeConfig.campMinNpcs
                 + level.random.nextInt(Math.max(1, NpcLifeConfig.campMaxNpcs - NpcLifeConfig.campMinNpcs + 1));
         String[] jobOrder = {"costruttore", "mercante", "raccoglitore", "esploratore"};
+        List<NpcEntity> spawned = new ArrayList<>();
         for (int i = 0; i < count; i++) {
             NpcEntity npc = NpcLifeMod.NPC.create(level);
             if (npc == null) continue;
@@ -168,6 +182,14 @@ public final class CampManager {
             npc.setJob(jobOrder[i % jobOrder.length]);
             npc.ensureIdentity();
             level.addFreshEntity(npc);
+            spawned.add(npc);
+        }
+        // Fondatori: hanno viaggiato insieme, si conoscono gia' (design §3/§4).
+        for (int i = 0; i < spawned.size(); i++) {
+            for (int j = i + 1; j < spawned.size(); j++) {
+                spawned.get(i).affinityData().add(spawned.get(j).getUUID(), 30f);
+                spawned.get(j).affinityData().add(spawned.get(i).getUUID(), 30f);
+            }
         }
     }
 
@@ -237,7 +259,178 @@ public final class CampManager {
             newcomer.setHome(camp.center);
             newcomer.ensureIdentity();
             level.addFreshEntity(newcomer);
+            // Il viandante si presenta: prima conoscenza coi residenti.
+            for (NpcEntity resident : level.getEntitiesOfClass(NpcEntity.class,
+                    new AABB(camp.center).inflate(48))) {
+                if (resident == newcomer) continue;
+                newcomer.affinityData().add(resident.getUUID(), 10f);
+                resident.affinityData().add(newcomer.getUUID(), 10f);
+            }
             return; // al massimo un arrivo per controllo, in tutto il mondo
+        }
+    }
+
+    /**
+     * Economia v2 a bassa frequenza (design_economia §11): solo campi scoperti
+     * e chunk caricati, una scansione NPC per campo, al massimo una fondazione,
+     * un'assunzione e un rifornimento per impresa a controllo. Prezzi e salari
+     * sono idempotenti per giorno di gioco e senza catch-up.
+     */
+    private static void tickEconomy(MinecraftServer server, ServerLevel level) {
+        EconomyConfig cfg = NpcLifeConfig.economyConfig();
+        if (!cfg.economyEnabled) return;
+        CampRegistry registry = CampRegistry.get(level);
+        long day = level.getDayTime() / 24000L;
+        boolean daytime = (level.getDayTime() % 24000L) < 11000;
+
+        for (CampRegistry.Camp camp : registry.camps()) {
+            if (!camp.discovered || !level.hasChunkAt(camp.center)) continue;
+            List<NpcEntity> npcs = level.getEntitiesOfClass(NpcEntity.class,
+                    new AABB(camp.center).inflate(48));
+            if (npcs.isEmpty()) continue;
+
+            Map<UUID, NpcEconomyData> dataById = new HashMap<>();
+            Map<UUID, NpcEntity> npcById = new HashMap<>();
+            for (NpcEntity npc : npcs) {
+                npc.ensureEconomyIdentity();
+                dataById.put(npc.getUUID(), npc.getEconomyData());
+                npcById.put(npc.getUUID(), npc);
+            }
+
+            List<BusinessData> campBusinesses = new ArrayList<>();
+            for (BusinessData b : registry.businesses()) {
+                if (b.isOpen() && camp.center.equals(b.campCenter)) campBusinesses.add(b);
+            }
+
+            for (BusinessData b : campBusinesses) {
+                EconomyService.dailyUpdate(b, day, cfg);
+                for (UUID quitId : EconomyService.payDailySalaries(b, dataById, day, cfg)) {
+                    NpcEntity quit = npcById.get(quitId);
+                    if (quit != null) {
+                        announceNear(server, camp.center, "<" + quit.getDisplayName().getString()
+                                + "> Non mi pagano da giorni: lascio il lavoro da " + b.brandName + ".");
+                    }
+                }
+                if (EconomyService.upgradeToShop(b, cfg)) {
+                    announceNear(server, camp.center,
+                            b.brandName + " è diventata un vero negozio!");
+                }
+                if (BusinessRules.shouldClose(b, cfg)) {
+                    NpcEntity owner = npcById.get(b.ownerId);
+                    List<UUID> exEmployees = EconomyService.closeBusiness(
+                            b, dataById.get(b.ownerId), cfg);
+                    for (UUID exId : exEmployees) {
+                        NpcEconomyData exData = dataById.get(exId);
+                        if (exData != null) exData.clearEmployment();
+                    }
+                    if (owner != null) {
+                        for (PriceCatalog.Offer offer : PriceCatalog.offersFor(b.sector)) {
+                            int left = b.stock.count(offer.item);
+                            if (left > 0) EconomyService.dropStockAt(owner, b, offer.item, left);
+                        }
+                    }
+                    announceNear(server, camp.center, b.brandName + " ha chiuso: affari andati male.");
+                    continue;
+                }
+                if (!daytime) continue;
+
+                // Assunzione v2: un dipendente per negozio (tetto config a parte).
+                if (b.stage == BusinessData.Stage.SHOP && b.employees.isEmpty()) {
+                    for (NpcEntity candidate : npcs) {
+                        if (candidate.familyData().stage().isMinor()) continue; // minori: niente lavoro
+                        if (EconomyService.hire(b, candidate.getUUID(), candidate.getEconomyData(),
+                                BusinessData.Role.CLERK, cfg.baseDailySalary, day, cfg)) {
+                            announceNear(server, camp.center, "<"
+                                    + candidate.getDisplayName().getString() + "> Da oggi lavoro da "
+                                    + b.brandName + "!");
+                            break;
+                        }
+                    }
+                }
+
+                // Fornitore locale: prima merce sotto metà scorta ideale che un
+                // produttore del campo ha davvero in inventario.
+                restockOnce(b, npcs, day, cfg);
+            }
+
+            if (daytime) {
+                foundStallOnce(server, level, registry, camp, npcs, day, cfg);
+            }
+            if (!campBusinesses.isEmpty()) registry.businessChanged();
+        }
+    }
+
+    private static void restockOnce(BusinessData b, List<NpcEntity> npcs, long day, EconomyConfig cfg) {
+        for (PriceCatalog.Offer offer : PriceCatalog.offersFor(b.sector)) {
+            if (b.stock.count(offer.item) >= offer.idealStock / 2) continue;
+            int bundles = Math.min(cfg.supplierDeliveryBundles,
+                    Math.max(1, (offer.idealStock - b.stock.count(offer.item)) / offer.bundleSize));
+            for (NpcEntity supplier : npcs) {
+                if (supplier.familyData().stage().isMinor()) continue; // minori: niente commercio
+                if (supplier.countItem(offer.item) < offer.bundleSize) continue;
+                if (EconomyService.restockFromSupplierNpc(b, supplier, supplier.getEconomyData(),
+                        offer, bundles, day, cfg)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void foundStallOnce(MinecraftServer server, ServerLevel level,
+                                       CampRegistry registry, CampRegistry.Camp camp,
+                                       List<NpcEntity> npcs, long day, EconomyConfig cfg) {
+        int inCamp = EconomyService.countOpenInCamp(registry.businesses(), camp.center);
+        if (inCamp >= cfg.maxBusinessesPerCamp) return;
+        int[][] offsets = {{5, 5}, {-5, 5}, {5, -5}, {-5, -5}};
+        for (NpcEntity founder : npcs) {
+            if (founder.familyData().stage().isMinor()) continue; // minori: niente impresa
+            NpcEconomyData data = founder.getEconomyData();
+            if (data.ownedBusinessId != null || data.isEmployed()) continue;
+            if (!BusinessRules.canFoundStall(data.entrepreneurTrait, data.walletEmeralds, inCamp, cfg)) {
+                continue;
+            }
+            BusinessData.Sector sector = PriceCatalog.sectorForJob(founder.getJob());
+            PriceCatalog.Offer primary = PriceCatalog.primaryOffer(sector);
+            if (founder.countItem(primary.item) < primary.bundleSize) continue;
+
+            BlockPos shopPos = null;
+            for (int[] offset : offsets) {
+                int x = camp.center.getX() + offset[0];
+                int z = camp.center.getZ() + offset[1];
+                if (!level.hasChunkAt(new BlockPos(x, 0, z))) continue;
+                int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+                BlockPos pos = new BlockPos(x, y, z);
+                if (level.getBlockState(pos).isAir()
+                        && level.getBlockState(pos.below()).isSolidRender(level, pos.below())) {
+                    shopPos = pos;
+                    break;
+                }
+            }
+            if (shopPos == null) continue;
+
+            BusinessData business = EconomyService.foundStall(founder.getUUID(), data,
+                    PriceCatalog.brandName(founder.getDisplayName().getString(), sector),
+                    sector, camp.center, shopPos, inCamp, day, cfg);
+            if (business == null) continue;
+            // Marcatore fisico: cassa (visiva; le scorte vere stanno in
+            // ShopInventory, unica fonte di verità) + palo con lanterna.
+            placeIfAir(level, shopPos, Blocks.CHEST.defaultBlockState());
+            placeIfAir(level, shopPos.offset(1, 0, 0), Blocks.OAK_FENCE.defaultBlockState());
+            placeIfAir(level, shopPos.offset(1, 1, 0), Blocks.LANTERN.defaultBlockState());
+            int seed = Math.min(founder.countItem(primary.item), primary.bundleSize * 4);
+            EconomyService.depositFromNpc(founder, business, primary.item, seed, cfg);
+            registry.addBusiness(business);
+            announceNear(server, camp.center, "<" + founder.getDisplayName().getString()
+                    + "> Mo faccio business: apro " + business.brandName + "!");
+            return; // una fondazione per campo a controllo
+        }
+    }
+
+    private static void announceNear(MinecraftServer server, BlockPos pos, String message) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player.blockPosition().distSqr(pos) <= 64.0 * 64.0) {
+                player.sendSystemMessage(Component.literal(message));
+            }
         }
     }
 
