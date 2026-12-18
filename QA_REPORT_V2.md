@@ -61,3 +61,29 @@ reputazione player, migrazione familiare, città/guerre/infezioni, criminalità/
 - [ ] Ritorno dopo giorni: cambiamenti reali, niente catch-up finto
 - [ ] Performance: MSPT con campo da 10 NPC, nessun freeze
 - [ ] Salva/ricarica: famiglia, imprese, portafogli intatti
+
+## Pre-generazione accampamenti + evoluzione lenta (18/12/2026, dettaglio PREGEN.md)
+Idea Alex implementata in versione prudente: default 12 campi (max 30)
+pre-generati progressivamente in background nell'anello 320–2400 blocchi
+dallo spawn, un chunk alla volta con pacing (mai blocco minuti), 9 chunk
+pieni/campo, pre-filtro bioma senza generazione, controllo terreno precoce
+sul chunk centrale (scarto = 1 chunk generato, non 9), tetto tentativi
+persistito, flag `pregenerated` NBT compatibile v1/v2 e downgrade sicuro.
+Pre-scoperta: rotazione round-robin di UN campo alla volta nell'area attiva
+(turno 60s, priorita' ai campi scoperti, stesso budget 18 chunk: mai
+12/30 aree insieme = mai 108/270 chunk entity-ticking), ritmo NPC x0.15
+(pensiero+timer scalati, raccolta lenta vera da lontano), tetti bassi
+(popolazione 6, 1 casa/costruttore, 12 piccole costruzioni/NPC; economia/
+arrivi/migrazione spenti pre-scoperta). Alla scoperta: ritmo normale
+immediato + area attiva da ultimo campo visitato.
+Costi onesti: 12x9=108 chunk pieni (30x10=300 nell'idea originale) +
+dipendenze a status parziale; pacing minimo 108s (270s per 30 campi),
+in pratica alcuni minuti in background; disco pochi MB (1-3 MB default,
+3-8 MB per 270-300 chunk, piu' dipendenze). Non pregenera l'anello
+intero (~70.000 chunk): solo isole 3x3 ai campi.
+Rischi residui: mondo esistente con base lontana dallo spawn (controllo
+artificiali raggio 12, non azzera il rischio: pregenCamps=0 per evitarlo),
+budget area attiva basso = rotazione in attesa, cibo collo di bottiglia
+nascite pre-scoperta, build locale non verificata (daemon Gradle ucciso
+da pressione memoria condivisa: parse javac OK, API verificate su mapping
+Mojang 1.21; serve build CI/in gioco).
