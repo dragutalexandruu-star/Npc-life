@@ -41,7 +41,16 @@ public final class NpcEconomyData {
     }
 
     public boolean canEarn(int amount, EconomyConfig cfg) {
-        return amount > 0 && walletEmeralds + amount <= cfg.maxWalletEmeralds;
+        if (cfg == null || amount <= 0) return false;
+        // Confronto senza somma: wallet+amount puo' andare in overflow con
+        // valori NBT/config fuori scala e far passare un earn illegale.
+        return walletEmeralds <= cfg.maxWalletEmeralds - amount;
+    }
+
+    /** Quanto puo' ancora ricevere il portafoglio (mai negativo). */
+    public int walletRoom(EconomyConfig cfg) {
+        if (cfg == null) return 0;
+        return Math.max(0, cfg.maxWalletEmeralds - Math.max(0, walletEmeralds));
     }
 
     public boolean earn(int amount, EconomyConfig cfg) {
