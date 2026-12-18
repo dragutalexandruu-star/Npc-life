@@ -1,5 +1,6 @@
 package it.alex.npclife;
 
+import it.alex.npclife.culture.CultureProfile;
 import it.alex.npclife.economy.BusinessData;
 import it.alex.npclife.economy.EconomyService;
 
@@ -58,6 +59,11 @@ public class CampRegistry extends SavedData {
         /** Ultima volta che un player e' stato vicino al campo scoperto.
          *  L'area attiva segue il campo scoperto/visitato piu' di recente. */
         public long lastDiscoveredGameTime;
+        /** Cultura leggera del campo (design_cultura.md): tratti derivati,
+         *  colore/vessillo, cronaca, feste. Tag NBT "Culture" nel campo:
+         *  assente nei mondi precedenti = profilo da derivare, nessun
+         *  dato vecchio toccato; un downgrade ignora il tag. */
+        public CultureProfile culture = new CultureProfile();
 
         Camp(BlockPos center, boolean discovered, boolean forced, boolean pregenerated,
              long createdGameTime, long lastDiscoveredGameTime) {
@@ -158,6 +164,9 @@ public class CampRegistry extends SavedData {
 
     /** Da chiamare dopo ogni mutazione di un'impresa (cassa, scorte, contratti). */
     public void businessChanged() { setDirty(); }
+
+    /** Da chiamare dopo ogni mutazione culturale di un campo (profilo/cronaca/festa). */
+    public void cultureChanged() { setDirty(); }
 
     public static CampRegistry get(ServerLevel level) {
         return level.getDataStorage().computeIfAbsent(FACTORY, "npclife_camps");
@@ -350,6 +359,7 @@ public class CampRegistry extends SavedData {
             c.putBoolean("Pregenerated", camp.pregenerated);
             c.putLong("Created", camp.createdGameTime);
             c.putLong("LastDiscovered", camp.lastDiscoveredGameTime);
+            c.put("Culture", camp.culture.save());
             list.add(c);
         }
         tag.put("Camps", list);
@@ -390,6 +400,10 @@ public class CampRegistry extends SavedData {
                     c.getBoolean("Pregenerated"), // assente in v1/v2: false
                     created,
                     lastDiscovered);
+            // Cultura: tag assente (mondi precedenti) = profilo vuoto da derivare.
+            if (c.contains("Culture", Tag.TAG_COMPOUND)) {
+                camp.culture = CultureProfile.load(c.getCompound("Culture"));
+            }
             // Dedupe per centro (salvataggi vecchi/manomessi): fonde i flag.
             Camp duplicate = null;
             for (Camp existing : registry.camps) {
@@ -403,6 +417,10 @@ public class CampRegistry extends SavedData {
                 duplicate.pregenerated |= camp.pregenerated;
                 duplicate.lastDiscoveredGameTime = Math.max(
                         duplicate.lastDiscoveredGameTime, camp.lastDiscoveredGameTime);
+                // Doppione: resta il profilo culturale inizializzato (cronaca inclusa).
+                if (!duplicate.culture.initialized && camp.culture.initialized) {
+                    duplicate.culture = camp.culture;
+                }
             }
         }
         registry.pregenAttempts = Math.max(0, tag.getInt("PregenAttempts")); // assente v1/v2: 0
