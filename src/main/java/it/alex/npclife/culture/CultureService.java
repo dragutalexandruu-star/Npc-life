@@ -3,6 +3,7 @@ package it.alex.npclife.culture;
 import it.alex.npclife.CampRegistry;
 import it.alex.npclife.NpcEntity;
 import it.alex.npclife.NpcLifeMod;
+import it.alex.npclife.VisualEffects;
 import it.alex.npclife.economy.BusinessData;
 import it.alex.npclife.family.CreativeGenius;
 import it.alex.npclife.family.Genealogy;
@@ -12,7 +13,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -63,6 +64,7 @@ public final class CultureService {
             boolean needDerive = !profile.initialized || profile.lastDerivedDay < day;
             boolean festivalDue = CultureConfig.festivalsEnabled && camp.discovered
                     && festivalWindow && profile.initialized && isFestivalDue(profile, day);
+            sparkleBannerIfPlayerNear(level, camp);
             if (!needDerive && !festivalDue) continue;
             List<NpcEntity> residents = residentsOf(level, camp);
             if (needDerive) {
@@ -215,8 +217,10 @@ public final class CultureService {
      * Vessillo del colore del campo accanto al falò, una sola volta nella
      * vita del campo e solo se sicuro: mobGriefing attivo, falò ancora
      * presente vicino al centro (il campo è ancora un campo, non una base
-     * del player), cella libera senza block entity, suolo solido sotto.
-     * Se il player lo rimuove non viene ripiazzato (flag persistito).
+     * del player), celle libere senza block entity, suolo solido sotto.
+     * Sta su un palo di tronco (supporto pieno: lo stendardo non cade e
+     * si vede da lontano sopra le teste). Se il player lo rimuove non
+     * viene ripiazzato (flag persistito).
      */
     private static void maybePlaceBanner(ServerLevel level, CampRegistry.Camp camp) {
         CultureProfile profile = camp.culture;
@@ -238,16 +242,50 @@ public final class CultureService {
         int[][] offsets = {{2, -1}, {-2, -1}, {1, -2}, {-1, 2}, {3, 0}, {-3, 0}, {0, 3}, {2, 3}, {-2, 3}};
         for (int[] offset : offsets) {
             BlockPos pos = camp.center.offset(offset[0], 0, offset[1]);
-            if (!level.hasChunkAt(pos)) continue;
+            BlockPos top = pos.above();
+            if (!level.hasChunkAt(pos) || !level.hasChunkAt(top)) continue;
             if (!level.getBlockState(pos).isAir() || level.getBlockEntity(pos) != null) continue;
+            if (!level.getBlockState(top).isAir() || level.getBlockEntity(top) != null) continue;
             BlockPos below = pos.below();
             if (level.getBlockEntity(below) != null
                     || !level.getBlockState(below).isSolidRender(level, below)) continue;
-            if (level.setBlock(pos, bannerBlock(profile.color).defaultBlockState(), 3)) {
+            if (!level.setBlock(pos, Blocks.OAK_LOG.defaultBlockState(), 3)) continue;
+            if (level.setBlock(top, bannerBlock(profile.color).defaultBlockState(), 3)) {
                 profile.bannerPlaced = true;
+                VisualEffects.banner(level, top); // segnale se il player guarda
                 return;
             }
+            level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3); // niente pali orfani
         }
+    }
+
+    /** Stendardo vero vicino al centro (vecchi mondi: a terra; nuovi: sul palo). */
+    private static BlockPos findBannerNear(ServerLevel level, BlockPos center) {
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                for (int dy = 0; dy <= 2; dy++) {
+                    BlockPos pos = center.offset(dx, dy, dz);
+                    if (level.hasChunkAt(pos)
+                            && level.getBlockState(pos).is(BlockTags.BANNERS)) return pos;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Scintilla culturale sul vessillo: gira col controllo esistente
+     * (ogni 1200 tick), solo campi scoperti e solo se un player e' vicino
+     * abbastanza da vederla (la guardia e' in VisualEffects). La scansione
+     * 7x7x3 parte solo dopo il controllo di distanza.
+     */
+    private static void sparkleBannerIfPlayerNear(ServerLevel level, CampRegistry.Camp camp) {
+        if (!camp.discovered || !camp.culture.bannerPlaced) return;
+        if (!VisualEffects.playerCanSee(level,
+                camp.center.getX() + 0.5, camp.center.getY() + 1.0,
+                camp.center.getZ() + 0.5)) return;
+        BlockPos banner = findBannerNear(level, camp.center);
+        if (banner != null) VisualEffects.banner(level, banner);
     }
 
     // ---------- Festa ----------
@@ -284,9 +322,7 @@ public final class CultureService {
                     (int) Math.round(Math.cos(angle) * 3), 0,
                     (int) Math.round(Math.sin(angle) * 3));
             if (level.hasChunkAt(spot)) npc.celebrateAt(spot);
-            level.sendParticles(ParticleTypes.HAPPY_VILLAGER,
-                    npc.getX(), npc.getY() + npc.getBbHeight() + 0.3, npc.getZ(),
-                    5, 0.3, 0.3, 0.3, 0.0);
+            VisualEffects.festival(level, npc); // note+stelline, solo se viste
             if (bonus <= 0) continue;
             for (int j = i + 1; j < residents.size(); j++) {
                 NpcEntity other = residents.get(j);
@@ -303,6 +339,9 @@ public final class CultureService {
                 if (donor.shareFoodWith(hungry)) { shared++; break; }
             }
         }
+        VisualEffects.campfire(level, camp.center);
+        BlockPos banner = findBannerNear(level, camp.center);
+        if (banner != null) VisualEffects.banner(level, banner);
         String hero = profile.heroName.isEmpty() ? ""
                 : " Si ricorda anche " + profile.heroName + ", che ci ha difesi.";
         announceNear(server, camp.center, "[Festa] " + festival + " all'accampamento: "

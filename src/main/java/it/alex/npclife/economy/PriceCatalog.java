@@ -149,7 +149,9 @@ public final class PriceCatalog {
             case REDSTONE -> "Officina";
             case GENERAL -> "Bancarella";
         };
-        String owner = ownerName == null || ownerName.isBlank() ? "del campo" : "di " + ownerName;
+        // La targhetta NPC e' "Nome \u00b7 mestiere": nel marchio va solo il nome.
+        String clean = ownerName == null ? "" : ownerName.split(" \u00b7 ")[0].trim();
+        String owner = clean.isBlank() ? "del campo" : "di " + clean;
         return kind + " " + owner;
     }
 

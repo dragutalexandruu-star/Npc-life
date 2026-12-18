@@ -18,12 +18,11 @@ public class NpcLifeClient implements ClientModInitializer {
         EntityRendererRegistry.register(NpcLifeMod.NPC, NpcRenderer::new);
     }
 
-    static class NpcRenderer extends MobRenderer<NpcEntity, HumanoidModel<NpcEntity>> {
-        private static final ResourceLocation TEXTURE =
-                ResourceLocation.withDefaultNamespace("textures/entity/villager/villager.png");
+    static class NpcRenderer extends MobRenderer<NpcEntity, NpcModel<NpcEntity>> {
 
         NpcRenderer(EntityRendererProvider.Context context) {
-            super(context, new HumanoidModel<>(context.bakeLayer(ModelLayers.PLAYER)), 0.5f);
+            // NpcModel: HumanoidModel vanilla + pose azioni (vedi NpcModel.java).
+            super(context, new NpcModel<>(context.bakeLayer(ModelLayers.PLAYER)), 0.5f);
             // Equipaggiamento visibile come un player: armatura + oggetto in mano.
             this.addLayer(new HumanoidArmorLayer<>(this,
                     new HumanoidModel<>(context.bakeLayer(ModelLayers.PLAYER_INNER_ARMOR)),
@@ -34,7 +33,11 @@ public class NpcLifeClient implements ClientModInitializer {
 
         @Override
         public ResourceLocation getTextureLocation(NpcEntity entity) {
-            return TEXTURE;
+            // Skin procedurale unica per NPC (seme UUID), layout player
+            // 64x64 coerente col modello: niente piu' texture villager
+            // (UV incompatibili col modello player). Cache LRU + fallback
+            // statico in NpcSkinTextures/NpcSkinGenerator.
+            return NpcSkinTextures.textureFor(entity);
         }
     }
 }

@@ -5,7 +5,11 @@ import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
+import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.syncher.EntityDataAccessor;
+import net.minecraft.network.syncher.EntityDataSerializers;
+import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
@@ -38,6 +42,7 @@ import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
+import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 import it.alex.npclife.family.Affinity;
 import it.alex.npclife.family.ChildhoodInterests;
@@ -78,6 +83,29 @@ public class NpcEntity extends PathfinderMob {
     /** Costo reale casa 5x5 in assi: pavimento 25 + pareti 42 + tetto a lastre 13
      *  + tavolo da lavoro 4. Finestre/giaciglio/torcia solo se ha gli item veri. */
     private static final int HOUSE_PLANK_COST = 84;
+    /** Velocita' base adulto (attributo). Era 0.32: con i modificatori di
+     *  navigazione 0.6-1.2 l'NPC correva quasi sempre, anche a passeggio.
+     *  0.27 + modificatori calmi 0.55-0.8 = camminata; urgenti 1.05-1.15
+     *  restano sopra zombie/scheletro (0.23-0.25) per poter fuggire.
+     *  Eta': LifeStage.speedFactor scala questa base (bebe' 0.55x,
+     *  bambino 0.85x, teen 0.95x, anziano 0.75x) in applyLifeStage. */
+    private static final double BASE_MOVEMENT_SPEED = 0.27;
+
+    // --- Animazioni vanilla-style (ambito animazioni) ---
+    // Un solo byte sincronizzato dice al client quale posa procedurale
+    // applicare nel modello (NpcModel): niente pacchetti extra, il byte
+    // viaggia solo quando l'azione cambia. Camminata/testa/swing/oggetto
+    // in mano restano quelli vanilla di HumanoidModel + lookControl.
+    public static final int ANIM_NONE = 0;
+    public static final int ANIM_WORK = 1;      // costruisce/pianta/crafta/condivide
+    public static final int ANIM_MINE = 2;      // colpisce tronco/pietra
+    public static final int ANIM_ATTACK = 3;    // colpisce un ostile
+    public static final int ANIM_EAT = 4;       // cibo vero in mano, mano alla bocca
+    public static final int ANIM_WAVE = 5;      // saluta il player
+    public static final int ANIM_CELEBRATE = 6; // festa/gioco bambini/crescita
+    public static final int ANIM_REST = 7;      // notte a casa, testa china
+    private static final EntityDataAccessor<Byte> DATA_ANIM_ACTION =
+            SynchedEntityData.defineId(NpcEntity.class, EntityDataSerializers.BYTE);
 
     private String job = null; // null = non impostato: ensureIdentity lo assegna a caso
     private BlockPos home = null;
@@ -123,9 +151,41 @@ public class NpcEntity extends PathfinderMob {
      *  Ricalcolato a ogni pensiero dal registro campi (home = centro campo),
      *  cosi' scoperta/nascita/reload non possono lasciarlo stantio. */
     private double lifeSpeedFactor = 1.0;
+    // --- Fluidita' movimento (transienti, mai in NBT) ---
+    /** Passo personale 0.93-1.07 dall'UUID: stabile tra reload, niente
+     *  marcia sincronizzata del campo intero. */
+    private final double paceFactor;
+    private Vec3 navTargetPos = null;        // ultima meta posizione richiesta
+    private UUID navTargetEntityId = null;   // ultima meta entita' richiesta
+    private Vec3 navEntityPosAtIssue = null; // dove stava l'entita' alla richiesta
+    private double navTargetSpeed = 0.0;     // modificatore velocita' desiderato
+    private double easedNavSpeed = 0.0;      // modificatore applicato, con rampa
+    private long lastNavIssueTick = -100000; // ultimo pathfinding vero
+    private long navBackoffUntilTick = 0;    // anti-ripetizione stessa meta
+    private long nextWanderTick = 0;         // pausa naturale tra due passeggiate
+    private Vec3 stuckCheckPos = null;       // watchdog incastro
+    private long nextStuckCheckTick = 0;
+    // --- Effetti visivi leggeri (transienti, mai in NBT) ---
+    private long nextVisualTick = 0;      // cadenza particelle sfalsata per NPC
+    private String lastNameplate = "";    // cache targhetta: niente sync a vuoto
+    // --- Animazioni (transienti, mai in NBT) ---
+    private int animAction = ANIM_NONE;   // azione corrente lato server
+    private long animActionUntilTick = 0; // scadenza azione (server)
+    private Item eatFoodItem = null;      // cibo in mano mentre mangia (server)
+    private Item eatPrevHandItem = null;  // attrezzo da rimettere in mano dopo
+    private long eatRestoreTick = 0;      // quando finire di mangiare (server)
+    // Lato client: fase posa ricavata dal cambio del byte sincronizzato,
+    // cosi' il modello condiviso resta senza stato per-entita'.
+    private int clientAnimAction = ANIM_NONE;
+    private int clientAnimActionStartTick = 0;
+    private int clientPrevAnimAction = ANIM_NONE;
+    private int clientPrevAnimActionStartTick = 0;
+    private int clientPrevAnimActionEndTick = -1000;
+    private double appliedScale = -1.0;   // ultima scala crescita applicata
 
     public NpcEntity(EntityType<? extends PathfinderMob> type, Level level) {
         super(type, level);
+        this.paceFactor = 0.93 + ((this.getUUID().hashCode() & 0xFF) / 255.0) * 0.14;
         this.setPersistenceRequired();
         // Come un player: sa passare/aprire le porte lungo il percorso.
         if (this.getNavigation() instanceof GroundPathNavigation groundNav) {
@@ -137,10 +197,16 @@ public class NpcEntity extends PathfinderMob {
         for (EquipmentSlot slot : EquipmentSlot.values()) this.setDropChance(slot, 1.0f);
     }
 
+    @Override
+    protected void defineSynchedData(SynchedEntityData.Builder builder) {
+        super.defineSynchedData(builder);
+        builder.define(DATA_ANIM_ACTION, (byte) ANIM_NONE);
+    }
+
     public static AttributeSupplier.Builder createAttributes() {
         return PathfinderMob.createMobAttributes()
                 .add(Attributes.MAX_HEALTH, 20.0)
-                .add(Attributes.MOVEMENT_SPEED, 0.32)
+                .add(Attributes.MOVEMENT_SPEED, BASE_MOVEMENT_SPEED)
                 .add(Attributes.FOLLOW_RANGE, 32.0)
                 .add(Attributes.ATTACK_DAMAGE, 1.0) // come un player a mani nude; l'arma aggiunge il suo
                 .add(Attributes.SCALE, 1.0);
@@ -149,8 +215,137 @@ public class NpcEntity extends PathfinderMob {
     @Override
     protected void registerGoals() {
         this.goalSelector.addGoal(0, new FloatGoal(this));
-        this.goalSelector.addGoal(8, new LookAtPlayerGoal(this, Player.class, 8.0f));
-        this.goalSelector.addGoal(9, new RandomLookAroundGoal(this));
+        // Testa al player / sguardo libero solo quando non e' impegnato in
+        // un'azione con target suo (mining, combattimento, lavoro, cibo,
+        // riposo): in quei casi comanda il lookControl impostato dall'azione,
+        // senza che i goal idle rubino lo sguardo ogni tick.
+        // In piu': niente sguardi idle mentre cammina (testa che scatta di
+        // lato a ogni curva). Eccezione: player vicinissimo, colpo d'occhio
+        // sociale anche in movimento. Da fermo resta il comportamento prima.
+        this.goalSelector.addGoal(8, new LookAtPlayerGoal(this, Player.class, 8.0f) {
+            @Override
+            public boolean canUse() {
+                return (animAction == ANIM_NONE || animAction == ANIM_WAVE
+                        || animAction == ANIM_CELEBRATE)
+                        && (canLookAround()
+                            || level().getNearestPlayer(NpcEntity.this, 3.5) != null)
+                        && super.canUse();
+            }
+            @Override
+            public boolean canContinueToUse() {
+                return (animAction == ANIM_NONE || animAction == ANIM_WAVE
+                        || animAction == ANIM_CELEBRATE)
+                        && (canLookAround()
+                            || level().getNearestPlayer(NpcEntity.this, 3.5) != null)
+                        && super.canContinueToUse();
+            }
+        });
+        this.goalSelector.addGoal(9, new RandomLookAroundGoal(this) {
+            @Override
+            public boolean canUse() {
+                return animAction == ANIM_NONE && canLookAround() && super.canUse();
+            }
+            @Override
+            public boolean canContinueToUse() {
+                return animAction == ANIM_NONE && canLookAround()
+                        && super.canContinueToUse();
+            }
+        });
+    }
+
+    // ================= Animazioni: azione sincronizzata + sguardo =================
+
+    /** Azione animata corrente (client: dal byte sincronizzato). */
+    public int getAnimAction() {
+        return this.entityData.get(DATA_ANIM_ACTION);
+    }
+
+    /** Tick client di inizio azione corrente (fase posa nel modello). */
+    public int getAnimActionStartTick() { return clientAnimActionStartTick; }
+
+    /** Ultima azione finita e suoi tick client (fade-out posa nel modello). */
+    public int getPrevAnimAction() { return clientPrevAnimAction; }
+    public int getPrevAnimActionStartTick() { return clientPrevAnimActionStartTick; }
+    public int getPrevAnimActionEndTick() { return clientPrevAnimActionEndTick; }
+
+    @Override
+    public void onSyncedDataUpdated(EntityDataAccessor<?> accessor) {
+        super.onSyncedDataUpdated(accessor);
+        if (accessor == DATA_ANIM_ACTION && this.level().isClientSide()) {
+            int action = getAnimAction();
+            if (action != clientAnimAction) {
+                if (clientAnimAction != ANIM_NONE) {
+                    clientPrevAnimAction = clientAnimAction;
+                    clientPrevAnimActionStartTick = clientAnimActionStartTick;
+                    clientPrevAnimActionEndTick = this.tickCount;
+                }
+                clientAnimAction = action;
+                clientAnimActionStartTick = this.tickCount;
+            }
+        }
+    }
+
+    /**
+     * Avvia/rinnova un'azione animata per durationTicks (server). Rinnovare
+     * la stessa azione estende solo la scadenza locale: nessun pacchetto.
+     * LOD: le azioni si impostano ai momenti gia' esistenti del think
+     * (mai scansioni nuove); da lontano il think raro le rinnova di rado
+     * e scadono da sole.
+     */
+    private void setAnimAction(int action, int durationTicks) {
+        if (this.level().isClientSide()) return;
+        animAction = action;
+        animActionUntilTick = this.level().getGameTime() + Math.max(1, durationTicks);
+        if (getAnimAction() != action) {
+            this.entityData.set(DATA_ANIM_ACTION, (byte) action);
+        }
+    }
+
+    /** Scadenza azione + fine pasto: O(1), chiamato ogni tick server. */
+    private void tickAnimAction(long now) {
+        if (eatFoodItem != null && now >= eatRestoreTick) finishEating();
+        if (animAction != ANIM_NONE && now >= animActionUntilTick) {
+            animAction = ANIM_NONE;
+            if (getAnimAction() != ANIM_NONE) {
+                this.entityData.set(DATA_ANIM_ACTION, (byte) ANIM_NONE);
+            }
+        }
+    }
+
+    /** Testa verso un'entita' (player, ostile, compagno): lookControl vanilla. */
+    private void lookAtEntity(Entity target) {
+        if (target != null) this.getLookControl().setLookAt(target, 30.0f, 30.0f);
+    }
+
+    /** Testa verso un punto/blocco (mining, costruzione, piantagione). */
+    private void lookAtPoint(double x, double y, double z) {
+        this.getLookControl().setLookAt(x, y, z);
+    }
+
+    /**
+     * Ruota gradualmente corpo/testa verso un punto quando e' fermo a
+     * lavorare/colpire/salutare: senza, la testa si ferma al limite vanilla
+     * (~75 gradi dal busto) e il braccio colpirebbe di lato rispetto al
+     * target. Passo limitato a ogni think: niente scatti, niente pathfinding.
+     */
+    private void faceToward(double x, double z) {
+        double dx = x - this.getX();
+        double dz = z - this.getZ();
+        if (dx * dx + dz * dz < 0.01) return;
+        float desired = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
+        float diff = Mth.wrapDegrees(desired - this.getYRot());
+        float step = Mth.clamp(diff, -35.0f, 35.0f);
+        float yaw = this.getYRot() + step;
+        this.setYRot(yaw);
+        this.setYBodyRot(yaw);
+        this.setYHeadRot(yaw);
+    }
+
+    /** Posa lavoro verso un blocco appena piazzato/piantato/acceso. */
+    private void workAt(BlockPos pos, int durationTicks) {
+        lookAtPoint(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+        faceToward(pos.getX() + 0.5, pos.getZ() + 0.5);
+        setAnimAction(ANIM_WORK, durationTicks);
     }
 
     public String getJob() { return job; }
@@ -158,7 +353,7 @@ public class NpcEntity extends PathfinderMob {
     public BlockPos getHome() { return home; }
     public int foodLevelValue() { return foodLevel; }
     public boolean isMigrating() { return migrating; }
-    public void setJob(String job) { this.job = job; }
+    public void setJob(String job) { this.job = job; refreshNameplate(); }
     public void setHome(BlockPos pos) { this.home = pos.immutable(); }
 
     public double getLifeSpeedFactor() { return lifeSpeedFactor; }
@@ -235,6 +430,10 @@ public class NpcEntity extends PathfinderMob {
                 if (!consumeItem(food, 1)) continue;
                 other.foodLevel = Math.min(20, other.foodLevel + 6);
                 other.heal(1.0f);
+                // Si guardano e il donatore porge il cibo (posa lavoro breve).
+                lookAtEntity(other);
+                other.lookAtEntity(this);
+                setAnimAction(ANIM_WORK, 24);
                 return true;
             }
         }
@@ -243,8 +442,10 @@ public class NpcEntity extends PathfinderMob {
 
     /** Va al punto di festa intorno al falo' (un solo pathfinding, evento raro). */
     public void celebrateAt(BlockPos pos) {
-        if (pos != null) this.getNavigation().moveTo(
-                pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.9);
+        if (pos != null) {
+            navigateTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.75, false);
+            setAnimAction(ANIM_CELEBRATE, 140); // braccia in alto andando al falo'
+        }
     }
 
     public NpcEconomyData getEconomyData() { return economyData; }
@@ -298,6 +499,7 @@ public class NpcEntity extends PathfinderMob {
                 || (job.equals("nessuno") && !family.stage().isMinor())) {
             job = JOBS[this.random.nextInt(JOBS.length)];
         }
+        refreshNameplate(); // targhetta nome+mestiere (sync solo se cambia)
         ensureEconomyIdentity(); // tratto+dotazione una tantum, solo adulti (guardia interna)
         if (!kitGiven && !family.stage().isMinor()) {
             kitGiven = true;
@@ -418,10 +620,220 @@ public class NpcEntity extends PathfinderMob {
     private boolean canModifyWorld(ServerLevel level) {
         return level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING);
     }
+    // ================= Fluidita' movimento =================
+    // Problema di partenza: ogni think (~10 tick) richiamava
+    // navigation.moveTo anche a meta' invariata (casa, mining, inseguimento,
+    // segui-genitore): path ricalcolato da zero, nodo corrente resettato,
+    // direzione/velocita' a scatti e CPU sprecata. Qui sotto: una sola
+    // porta d'ingresso che ricorda l'ultima meta e non ricalcola se non
+    // serve, rampa di velocita' con rallentamento in arrivo, rotazioni
+    // limitate per tick e watchdog anti-incastro. Niente path smoothing
+    // fai-da-te (saltare nodi = tagliare porte/angoli/dirupi): la curva
+    // la fanno il limite di rotazione e l'inerzia vanilla.
+
+    /** Modificatore effettivo: passo personale; da calmo, ferito/affamato
+     *  rallenta (in fuga no: adrenalina, e deve poter scappare). */
+    private double adjustedSpeed(double speed, boolean urgent) {
+        double factor = paceFactor;
+        if (!urgent) {
+            if (this.getHealth() < 8.0f) factor *= 0.85;
+            if (foodLevel <= 2) factor *= 0.88;
+        } else {
+            // Compenso parziale eta' in urgenza: senza, l'anziano (base
+            // 0.75x) in fuga resterebbe sotto il creeper (0.25) e il bebe'
+            // non recupererebbe mai il genitore. Da calmo l'eta' si sente.
+            factor /= Math.sqrt(family.stage().speedFactor);
+        }
+        return speed * factor;
+    }
+
+    private double horizontalSpeedSqr() {
+        Vec3 v = this.getDeltaMovement();
+        return v.x * v.x + v.z * v.z;
+    }
+
+    /**
+     * Va a un punto senza ricalcolare il path se la meta e' (quasi) la
+     * stessa e la navigazione e' gia' in corso: aggiorna solo la velocita'
+     * desiderata (la rampa la applica easeNavigationSpeed). Se la stessa
+     * meta e' appena fallita/raggiunta, backoff breve invece di riprovare
+     * a ogni think contro un muro (vibrazione + pathfinding continuo).
+     */
+    private boolean navigateTo(double x, double y, double z, double speed, boolean urgent) {
+        long now = this.level().getGameTime();
+        double adjusted = adjustedSpeed(speed, urgent);
+        Vec3 target = new Vec3(x, y, z);
+        boolean sameTarget = navTargetEntityId == null && navTargetPos != null
+                && target.distanceToSqr(navTargetPos) < 2.25; // entro 1.5 blocchi
+        if (!this.getNavigation().isDone() && sameTarget) {
+            navTargetSpeed = adjusted;
+            return true;
+        }
+        // Meta' leggermente spostata (fuga ricalcolata a ogni scan, target
+        // che si muove piano): tieni il path corrente per ~1s invece di
+        // resettare il nodo a ogni think. Oltre, o meta' lontana, ricalcola.
+        if (!this.getNavigation().isDone() && navTargetEntityId == null
+                && navTargetPos != null
+                && target.distanceToSqr(navTargetPos) < 16.0
+                && now - lastNavIssueTick < 20) {
+            navTargetSpeed = adjusted;
+            return true;
+        }
+        if (this.getNavigation().isDone() && sameTarget && !urgent
+                && now < navBackoffUntilTick) {
+            return false;
+        }
+        boolean wasMoving = !this.getNavigation().isDone();
+        boolean ok = this.getNavigation().moveTo(x, y, z, adjusted);
+        navTargetPos = target;
+        navTargetEntityId = null;
+        navEntityPosAtIssue = null;
+        navTargetSpeed = adjusted;
+        lastNavIssueTick = now;
+        navBackoffUntilTick = now + (ok ? 30 : 50);
+        if (ok && !wasMoving && horizontalSpeedSqr() < 0.0025) {
+            // Partenza da fermo: rampa morbida invece di scatto iniziale.
+            easedNavSpeed = Math.min(easedNavSpeed, adjusted * 0.45);
+        }
+        return ok;
+    }
+
+    /**
+     * Segue/insegue un'entita' senza ricalcolare a ogni think: si ricalcola
+     * solo se l'entita' si e' spostata di oltre 3 blocchi da dove stava
+     * alla richiesta (o il path e' finito). Inseguimento/fuga restano
+     * reattivi entro ~3 blocchi, senza reset del nodo ogni 10 tick.
+     */
+    private boolean navigateToEntity(Entity target, double speed, boolean urgent) {
+        if (target == null) return false;
+        long now = this.level().getGameTime();
+        double adjusted = adjustedSpeed(speed, urgent);
+        boolean sameEntity = target.getUUID().equals(navTargetEntityId);
+        boolean targetMoved = navEntityPosAtIssue == null
+                || target.position().distanceToSqr(navEntityPosAtIssue) > 9.0;
+        if (!this.getNavigation().isDone() && sameEntity && !targetMoved) {
+            navTargetSpeed = adjusted;
+            return true;
+        }
+        if (this.getNavigation().isDone() && sameEntity && !targetMoved && !urgent
+                && now < navBackoffUntilTick) {
+            return false;
+        }
+        boolean wasMoving = !this.getNavigation().isDone();
+        boolean ok = this.getNavigation().moveTo(target, adjusted);
+        navTargetPos = target.position();
+        navTargetEntityId = target.getUUID();
+        navEntityPosAtIssue = target.position();
+        navTargetSpeed = adjusted;
+        lastNavIssueTick = now;
+        navBackoffUntilTick = now + (ok ? 30 : 50);
+        if (ok && !wasMoving && horizontalSpeedSqr() < 0.0025) {
+            easedNavSpeed = Math.min(easedNavSpeed, adjusted * 0.45);
+        }
+        return ok;
+    }
+
+    /** Ferma la navigazione e dimentica la meta: la prossima richiesta
+     *  ricalcola davvero (niente backoff su una meta abbandonata). */
+    private void stopNavigation() {
+        if (!this.getNavigation().isDone()) this.getNavigation().stop();
+        navTargetPos = null;
+        navTargetEntityId = null;
+        navEntityPosAtIssue = null;
+        navTargetSpeed = 0.0;
+    }
+
+    /**
+     * Rampa velocita' + rallentamento in arrivo, applicati prima del tick
+     * vanilla (la navigazione legge il modificatore nel suo tick).
+     * Accelerazione dolce da calmo, piu' pronta in urgenza; negli ultimi
+     * 3 blocchi verso una meta fissa scende fino al 55%: niente arrivi
+     * di botto contro il falo'/il blocco da minare. Seguire un'entita'
+     * non rallenta (deve tenere il passo). Costo O(1) a tick.
+     */
+    private void easeNavigationSpeed() {
+        if (this.getNavigation().isDone() || navTargetSpeed <= 0.0) {
+            easedNavSpeed = Math.max(0.0, easedNavSpeed - 0.08);
+            return;
+        }
+        double desired = navTargetSpeed;
+        if (navTargetEntityId == null && navTargetPos != null) {
+            double dist = Math.sqrt(this.position().distanceToSqr(navTargetPos));
+            if (dist < 3.0) desired *= 0.55 + 0.45 * (dist / 3.0);
+        }
+        double rate = desired > easedNavSpeed
+                ? (navTargetSpeed >= 1.0 ? 0.09 : 0.05) : 0.07;
+        if (easedNavSpeed < desired) {
+            easedNavSpeed = Math.min(desired, easedNavSpeed + rate);
+        } else {
+            easedNavSpeed = Math.max(desired, easedNavSpeed - rate);
+        }
+        this.getNavigation().setSpeedModifier(Math.max(0.05, easedNavSpeed));
+    }
+
+    private static float clampAngleStep(float before, float after, float maxStep) {
+        float diff = Mth.wrapDegrees(after - before);
+        return before + Mth.clamp(diff, -maxStep, maxStep);
+    }
+
+    /**
+     * Rotazioni morbide: il MoveControl vanilla gira fino a 90 gradi in un
+     * tick verso il nodo successivo (scatto visibile, specie nelle
+     * inversioni). Qui, dopo il tick vanilla e prima del prossimo
+     * spostamento, limito il passo per tick: ~20 gradi da calmo, ~34 in
+     * urgenza (raggio di curva ~mezzo blocco: porte e angoli restano
+     * percorribili, il path non cambia). Testa entro 70 gradi dal busto.
+     */
+    private void smoothRotations(float yawBefore, float bodyBefore,
+                                 float headBefore, float pitchBefore) {
+        if (!this.isAlive() || this.isPassenger()) return;
+        boolean urgentTurn = navTargetSpeed >= 1.0 || horizontalSpeedSqr() > 0.0784;
+        this.setYRot(clampAngleStep(yawBefore, this.getYRot(), urgentTurn ? 34.0f : 20.0f));
+        this.yBodyRot = clampAngleStep(bodyBefore, this.yBodyRot, urgentTurn ? 30.0f : 18.0f);
+        this.yHeadRot = clampAngleStep(headBefore, this.yHeadRot, urgentTurn ? 36.0f : 22.0f);
+        float headDiff = Mth.wrapDegrees(this.yHeadRot - this.yBodyRot);
+        if (headDiff > 70.0f) this.yHeadRot = this.yBodyRot + 70.0f;
+        else if (headDiff < -70.0f) this.yHeadRot = this.yBodyRot - 70.0f;
+        this.setXRot(clampAngleStep(pitchBefore, this.getXRot(), 14.0f));
+    }
+
+    /** Sguardo libero solo da fermo (o quasi): in cammino la testa segue
+     *  corpo/direzione, come una persona che guarda dove va. */
+    private boolean canLookAround() {
+        return this.getNavigation().isDone() && horizontalSpeedSqr() < 0.0025;
+    }
+
+    /**
+     * Watchdog incastro: path attivo ma quasi fermo per 2 secondi lontano
+     * dalla meta = incastrato (porta bloccata, angolo, altro NPC). Ferma,
+     * breve pausa se calmo, poi il think riprova con meta/path nuovi
+     * invece di vibrare contro l'ostacolo. In acqua non interviene
+     * (nuoto lento legittimo), in urgenza niente pausa.
+     */
+    private void stuckWatchdog(long now) {
+        if (now < nextStuckCheckTick) return;
+        nextStuckCheckTick = now + 40;
+        Vec3 pos = this.position();
+        if (stuckCheckPos != null && !this.getNavigation().isDone()
+                && this.onGround() && !this.isInWater()
+                && navTargetPos != null && now - lastNavIssueTick >= 40
+                && pos.distanceToSqr(stuckCheckPos) < 0.16
+                && pos.distanceToSqr(navTargetPos) > 4.0) {
+            boolean urgent = navTargetSpeed >= 1.0;
+            stopNavigation();
+            if (!urgent) {
+                nextWanderTick = Math.max(nextWanderTick, now + 20 + this.random.nextInt(20));
+            }
+            stuckCheckPos = null;
+            return;
+        }
+        stuckCheckPos = pos;
+    }
+
     /** Va a casa solo se il chunk di casa e' caricato (niente pathfinding nel vuoto). */
     private void moveHome(ServerLevel level, double speed) {
-        if (home == null || !chunkLoaded(level, home)) { this.getNavigation().stop(); return; }
-        this.getNavigation().moveTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, speed);
+        if (home == null || !chunkLoaded(level, home)) { stopNavigation(); return; }
+        navigateTo(home.getX() + 0.5, home.getY(), home.getZ() + 0.5, speed, speed >= 1.0);
     }
 
     private int countLogs() {
@@ -431,10 +843,21 @@ public class NpcEntity extends PathfinderMob {
 
     @Override
     public void tick() {
+        boolean serverSide = !this.level().isClientSide();
+        if (serverSide) easeNavigationSpeed(); // rampa prima del tick vanilla
+        float yawBefore = this.getYRot();
+        float bodyYawBefore = this.yBodyRot;
+        float headYawBefore = this.yHeadRot;
+        float pitchBefore = this.getXRot();
         super.tick();
-        if (this.level().isClientSide()) return;
+        if (!serverSide) return;
+        // Dopo AI/movimento vanilla, prima del prossimo spostamento:
+        // rotazioni limitate e controllo incastro, ogni tick (non solo think).
+        smoothRotations(yawBefore, bodyYawBefore, headYawBefore, pitchBefore);
         ServerLevel level = (ServerLevel) this.level();
         long now = level.getGameTime();
+        stuckWatchdog(now);
+        tickAnimAction(now); // scadenza posa/fine pasto anche tra un think e l'altro
         if (!timersJittered) jitterTimers(now); // spawn/reload: niente raffiche sincronizzate
 
         if (home == null) home = this.blockPosition();
@@ -447,6 +870,7 @@ public class NpcEntity extends PathfinderMob {
         refreshLifeSpeedFactor(level); // lento solo in campo pre-generato ignoto
         boolean far = level.getNearestPlayer(this, NpcLifeConfig.lodFarDistance) == null;
         if (!far) greetNearbyPlayer(level, now);
+        if (!far) tickVisuals(level, now); // particelle rare, solo vicino al player
         long thinkInterval = far
                 ? NpcLifeConfig.lodFarThinkTicks + this.random.nextInt(40)
                 : NpcLifeConfig.lodNearThinkTicks + this.random.nextInt(10);
@@ -485,19 +909,24 @@ public class NpcEntity extends PathfinderMob {
         if (night) {
             // Notte: torna a casa e riposa
             if (this.blockPosition().distSqr(home) > 9) {
-                moveHome(level, 0.9);
+                moveHome(level, 0.8);
             } else {
-                this.getNavigation().stop();
+                stopNavigation();
+                // Riposo a casa: testa china (rinnovato a ogni think, anche
+                // lontano: durata sopra il think LOD far di default).
+                if (animAction == ANIM_NONE || animAction == ANIM_REST) {
+                    setAnimAction(ANIM_REST, 160);
+                }
                 if (now % 40 == 0) {
-                    level.sendParticles(ParticleTypes.HAPPY_VILLAGER,
-                            this.getX(), this.getY() + 2.1, this.getZ(), 1, 0.1, 0.1, 0.1, 0.0);
+                    VisualEffects.emit(level, ParticleTypes.HAPPY_VILLAGER,
+                            this.getX(), this.getY() + 2.1, this.getZ(), 1, 0.1, 0.0);
                 }
             }
             return;
         }
         if (evening) {
             // Sera: rientra verso l'accampamento, si accende il fuoco (se ha i materiali)
-            moveHome(level, 0.8);
+            moveHome(level, 0.72);
             maybePlaceCampfire(level, home);
             return;
         }
@@ -524,7 +953,7 @@ public class NpcEntity extends PathfinderMob {
         // Lontano dal player (LOD): niente vagabondaggio/pathfinding continuo,
         // resta al campo e fa solo il lavoro graduale (costruisce/pianta piano).
         if (far) {
-            if (this.blockPosition().distSqr(home) > 64) moveHome(level, 0.8);
+            if (this.blockPosition().distSqr(home) > 64) moveHome(level, 0.75);
             // Raccolta lenta pre-scoperta: senza, un campo mai visto non
             // accumulerebbe mai risorse (kit iniziale e basta) e le case
             // sarebbero impossibili. Solo al ritmo lento, timer scalati,
@@ -570,7 +999,7 @@ public class NpcEntity extends PathfinderMob {
                     nextActionTick = now + 100;
                     if (startMining(level, "log")) return;
                 }
-                wanderNear(home, 14, 0.7);
+                wanderNear(home, 14, 0.62);
                 if (now >= nextBuildTick && buildsDone < effectiveBuildCap(60)) {
                     nextBuildTick = now + scaledInterval(600, 600); // crescita graduale, visibile
                     if (housesBuilt < effectiveHouseCap() && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
@@ -583,19 +1012,19 @@ public class NpcEntity extends PathfinderMob {
                     nextActionTick = now + 100;
                     if (startMining(level, "log")) return;
                 }
-                wanderNear(home, 24, 0.8);
+                wanderNear(home, 24, 0.68);
                 if (now >= nextBuildTick && buildsDone < effectiveBuildCap(80)) {
                     nextBuildTick = now + scaledInterval(400, 400);
                     plantSomething(level);
                 }
             }
-            case "mercante" -> wanderNear(home, 8, 0.6);
+            case "mercante" -> wanderNear(home, 8, 0.55);
             default -> { // esploratore: cerca pietra/minerali in superficie, poi gira
                 if (now >= nextActionTick && countItem(Items.COBBLESTONE) < 16) {
                     nextActionTick = now + 200;
                     if (startMining(level, "stone")) return;
                 }
-                wanderNear(home, 40, 0.9);
+                wanderNear(home, 32, 0.78); // raggio entro follow range: path che arrivano
             }
         }
     }
@@ -625,17 +1054,47 @@ public class NpcEntity extends PathfinderMob {
                 && countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST;
     }
 
+    /**
+     * Passeggiata: finisce la camminata in corso (prima: 1 think su 4
+     * cambiava meta a meta' percorso, direzione a zigzag continuo), poi
+     * a volte si ferma un po' a guardarsi intorno prima di ripartire.
+     * Meta non troppo vicina (niente micro-spostamenti) ne' troppo sopra/
+     * sotto (tetti/cime d'albero: path destinati a fallire); se nessun
+     * candidato e' ideale usa il primo valido, in collina non si blocca.
+     */
     private void wanderNear(BlockPos center, int radius, double speed) {
-        if (!this.getNavigation().isDone() && this.random.nextInt(4) != 0) return;
+        if (!this.getNavigation().isDone()) return; // finisci dove stavi andando
         ServerLevel level = (ServerLevel) this.level();
+        long now = level.getGameTime();
+        if (now < nextWanderTick) return; // pausa naturale da fermo
+        if (this.random.nextInt(100) < 30) {
+            nextWanderTick = now + 40 + this.random.nextInt(80); // 2-6s fermo
+            return;
+        }
+        int fallbackX = 0, fallbackY = 0, fallbackZ = 0;
+        boolean haveFallback = false;
         for (int i = 0; i < 6; i++) {
             int x = center.getX() + this.random.nextInt(radius * 2 + 1) - radius;
             int z = center.getZ() + this.random.nextInt(radius * 2 + 1) - radius;
             if (!chunkLoaded(level, x, z)) continue; // mai generare terreno nuovo
             int y = level.getHeight(
                     net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
-            this.getNavigation().moveTo(x + 0.5, y, z + 0.5, speed);
+            if (!haveFallback) {
+                fallbackX = x; fallbackY = y; fallbackZ = z; haveFallback = true;
+            }
+            double dx = x + 0.5 - this.getX(), dz = z + 0.5 - this.getZ();
+            if (dx * dx + dz * dz < 9.0) continue; // almeno 3 blocchi: vera camminata
+            if (Math.abs(y - this.blockPosition().getY()) > 5) continue;
+            if (!navigateTo(x + 0.5, y, z + 0.5, speed, false)) {
+                nextWanderTick = now + 20 + this.random.nextInt(20);
+            }
             return;
+        }
+        if (haveFallback && !navigateTo(fallbackX + 0.5, fallbackY, fallbackZ + 0.5,
+                speed, false)) {
+            nextWanderTick = now + 20 + this.random.nextInt(20);
+        } else if (!haveFallback) {
+            nextWanderTick = now + 20; // nessun chunk valido: riprova tra poco
         }
     }
 
@@ -682,6 +1141,8 @@ public class NpcEntity extends PathfinderMob {
         if (placed && consumeItem(costItem, choice[1])) {
             buildsDone++;
             foodLevel = Math.max(0, foodLevel - 1); // lavorare consuma fame, come un player
+            workAt(base, 28); // braccio che lavora verso l'opera appena fatta
+            VisualEffects.work(level, this, job, 3); // opera finita, se il player guarda
         }
     }
 
@@ -701,7 +1162,11 @@ public class NpcEntity extends PathfinderMob {
         BlockPos base = findFreeSpotNearHome(level, 20);
         if (base == null) return;
         int pick = owned.get(this.random.nextInt(owned.size()));
-        if (placeIfAir(level, base, plants[pick]) && consumeItem(items[pick], 1)) buildsDone++;
+        if (placeIfAir(level, base, plants[pick]) && consumeItem(items[pick], 1)) {
+            buildsDone++;
+            workAt(base, 24); // si china/pianta verso il punto seminato
+            VisualEffects.work(level, this, job, 3);
+        }
     }
 
     private BlockPos findFreeSpotNearHome(ServerLevel level, int radius) {
@@ -745,7 +1210,10 @@ public class NpcEntity extends PathfinderMob {
         } else {
             return;
         }
-        if (paid) level.setBlock(pos, Blocks.CAMPFIRE.defaultBlockState(), 3);
+        if (paid && level.setBlock(pos, Blocks.CAMPFIRE.defaultBlockState(), 3)) {
+            workAt(pos, 24); // accende il falo' guardandolo
+            VisualEffects.campfire(level, pos); // fuoco appena acceso
+        }
     }
 
     /**
@@ -804,6 +1272,8 @@ public class NpcEntity extends PathfinderMob {
         level.setBlock(new BlockPos(x0 + 1, y, z0 + 1), Blocks.CRAFTING_TABLE.defaultBlockState(), 3);
         housesBuilt++;
         buildsDone++;
+        workAt(spot, 44); // lavoro lungo verso la casa appena tirata su
+        VisualEffects.work(level, this, job, 5); // casa finita: piccolo segnale
         foodLevel = Math.max(0, foodLevel - 2);
     }
 
@@ -866,30 +1336,66 @@ public class NpcEntity extends PathfinderMob {
         int midX = (int) Math.floor(this.getX() + Math.cos(migrateAngle) * 7);
         int midZ = (int) Math.floor(this.getZ() + Math.sin(migrateAngle) * 7);
         if (!chunkLoaded(level, stepX, stepZ) || !chunkLoaded(level, midX, midZ)) {
-            this.getNavigation().stop(); // confine terreno generato: fermo, non genera chunk
+            stopNavigation(); // confine terreno generato: fermo, non genera chunk
             if (!watched) this.discard();
             return;
         }
         int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, stepX, stepZ);
-        this.getNavigation().moveTo(stepX + 0.5, y, stepZ + 0.5, 0.9);
+        navigateTo(stepX + 0.5, y, stepZ + 0.5, 0.8, false); // passo da viaggio, costante
     }
 
     // ================= Azioni player-like =================
 
-    /** Mangia dal proprio inventario se ha fame o e' ferito. */
+    /**
+     * Mangia dal proprio inventario se ha fame o e' ferito. Il cibo vero
+     * (stack estratto dall'inventario, non una copia) va in mano per la
+     * durata della posa ANIM_EAT; l'attrezzo precedente torna in inventario
+     * e viene rimesso in mano da finishEating(). Fame/cura restano
+     * applicate subito come prima: cambia solo la parte visibile.
+     */
     private boolean tryEat(long now) {
+        if (eatFoodItem != null) return true; // sta gia' mangiando: occupa il think
         if (foodLevel > 12 && this.getHealth() > 14) return false;
         Item[] foods = {Items.BREAD, Items.APPLE, Items.COOKED_BEEF, Items.COOKED_PORKCHOP,
                 Items.SWEET_BERRIES, Items.CARROT, Items.BAKED_POTATO};
         for (Item food : foods) {
-            if (consumeItem(food, 1)) {
-                foodLevel = Math.min(20, foodLevel + 6);
-                this.heal(2.0f);
-                this.playSound(SoundEvents.GENERIC_EAT, 0.8f, 1.0f);
-                return true;
-            }
+            ItemStack foodStack = extractFromInventory(food);
+            if (foodStack.isEmpty()) continue;
+            ItemStack prevHand = this.getMainHandItem().copy();
+            this.setItemSlot(EquipmentSlot.MAINHAND, foodStack);
+            if (!prevHand.isEmpty()) addOrDrop(prevHand);
+            eatFoodItem = food;
+            eatPrevHandItem = prevHand.isEmpty() ? null : prevHand.getItem();
+            eatRestoreTick = now + 34;
+            foodLevel = Math.min(20, foodLevel + 6);
+            this.heal(2.0f);
+            this.playSound(SoundEvents.GENERIC_EAT, 0.8f, 1.0f);
+            setAnimAction(ANIM_EAT, 34);
+            return true;
         }
         return false;
+    }
+
+    /**
+     * Fine pasto: il cibo in mano e' consumato (slot svuotato). Se nel
+     * frattempo un'altra azione ha rimesso un attrezzo in mano, il cibo
+     * preservato in inventario viene consumato da li': niente cibo gratis
+     * ne' duplicato. Poi rimette in mano l'attrezzo precedente se serve.
+     */
+    private void finishEating() {
+        if (eatFoodItem == null) return;
+        Item food = eatFoodItem;
+        Item prevHand = eatPrevHandItem;
+        eatFoodItem = null;
+        eatPrevHandItem = null;
+        if (this.getMainHandItem().is(food)) {
+            this.setItemSlot(EquipmentSlot.MAINHAND, ItemStack.EMPTY);
+        } else {
+            consumeItem(food, 1);
+        }
+        if (prevHand != null && !this.getMainHandItem().is(prevHand)) {
+            equipFromInventory(EquipmentSlot.MAINHAND, prevHand);
+        }
     }
 
     /**
@@ -943,14 +1449,17 @@ public class NpcEntity extends PathfinderMob {
         if (!brave) {
             // Minori da chi li accudisce, gli altri a casa/luce.
             NpcEntity caregiver = family.stage().isMinor() ? nearestCaregiver(level) : null;
-            if (caregiver != null) this.getNavigation().moveTo(caregiver, 1.1);
+            if (caregiver != null) navigateToEntity(caregiver, 1.1, true);
             else moveHome(level, 1.1);
             return true;
         }
+        lookAtEntity(hostile); // testa sull'ostile in inseguimento e in mischia
         if (best > 2.2 * 2.2) {
-            this.getNavigation().moveTo(hostile, 1.0);
+            navigateToEntity(hostile, 1.05, true);
         } else {
+            faceToward(hostile.getX(), hostile.getZ());
             this.swing(InteractionHand.MAIN_HAND);
+            setAnimAction(ANIM_ATTACK, 16); // ciclo colpi continuo tra uno scan e l'altro
             this.doHurtTarget(hostile);
             damageToolInHand();
             if (hostile.isDeadOrDying()) {
@@ -963,6 +1472,7 @@ public class NpcEntity extends PathfinderMob {
 
     /** Fuga in direzione opposta alla minaccia, senza leggere chunk non caricati. */
     private void fleeFrom(ServerLevel level, Monster threat) {
+        lookAtEntity(threat); // fugge guardando la minaccia, come un player spaventato
         double dx = this.getX() - threat.getX(), dz = this.getZ() - threat.getZ();
         double len = Math.max(0.1, Math.sqrt(dx * dx + dz * dz));
         int x = (int) Math.floor(this.getX() + dx / len * 12);
@@ -970,7 +1480,7 @@ public class NpcEntity extends PathfinderMob {
         int y = chunkLoaded(level, x, z)
                 ? level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z)
                 : this.blockPosition().getY();
-        this.getNavigation().moveTo(x + 0.5, y, z + 0.5, 1.2);
+        navigateTo(x + 0.5, y, z + 0.5, 1.15, true); // fuga: veloce ma non teletrasporto
     }
 
     /** Blocco minabile adesso? Tipo giusto, niente block entity, hardness >= 0,
@@ -1069,13 +1579,19 @@ public class NpcEntity extends PathfinderMob {
         double dx = mineTarget.getX() + 0.5 - this.getX();
         double dz = mineTarget.getZ() + 0.5 - this.getZ();
         double horizSqr = dx * dx + dz * dz;
+        // Testa sul blocco sia in avvicinamento sia mentre colpisce.
+        lookAtPoint(mineTarget.getX() + 0.5, mineTarget.getY() + 0.5, mineTarget.getZ() + 0.5);
         if (horizSqr > 3.5 * 3.5 || Math.abs(mineTarget.getY() - this.blockPosition().getY()) > 3) {
-            this.getNavigation().moveTo(mineTarget.getX() + 0.5, mineTarget.getY(),
-                    mineTarget.getZ() + 0.5, 0.9);
+            navigateTo(mineTarget.getX() + 0.5, mineTarget.getY(),
+                    mineTarget.getZ() + 0.5, 0.8, false);
             return; // irraggiungibile: ci pensa il timeout sopra
         }
-        this.getNavigation().stop();
+        stopNavigation();
+        faceToward(mineTarget.getX() + 0.5, mineTarget.getZ() + 0.5);
         this.swing(InteractionHand.MAIN_HAND);
+        // Ciclo di colpi continuo nel modello tra un think e l'altro
+        // (durata lunga solo al ritmo lento pre-scoperta, think raro).
+        setAnimAction(ANIM_MINE, isPreDiscoverySlow() ? 160 : 26);
         float hardness = Math.max(0.2f, state.getDestroySpeed(level, mineTarget));
         int neededTicks = (int) Math.ceil(hardness * 30);
         // Progresso per pensiero: ~10 tick vicino al player; al ritmo lento
@@ -1140,6 +1656,10 @@ public class NpcEntity extends PathfinderMob {
     private void maybeCraftAndEquip(ServerLevel level, long now) {
         if (now < nextCraftTick) return;
         nextCraftTick = now + 200 + this.random.nextInt(200);
+        int inventoryBefore = 0; // per la posa: lavoro solo se cambia qualcosa
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            inventoryBefore += inventory.getItem(i).getCount();
+        }
         // Assi e bastoni (il costruttore accumula fino al costo di una casa).
         // Spazio verificato prima di consumare: a inventario pieno non perde nulla.
         int plankStockGoal = "costruttore".equals(job) && housesBuilt < effectiveHouseCap() ? 96 : 16;
@@ -1178,6 +1698,13 @@ public class NpcEntity extends PathfinderMob {
                 && hasInventorySpaceFor(Items.BOW, 1)
                 && consumeItem(Items.STRING, 3) && consumeItem(Items.STICK, 3)) {
             addOrDrop(new ItemStack(Items.BOW, 1));
+        }
+        int inventoryAfter = 0;
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            inventoryAfter += inventory.getItem(i).getCount();
+        }
+        if (inventoryAfter != inventoryBefore) {
+            setAnimAction(ANIM_WORK, 24); // ha craftato/equipaggiato davvero
         }
     }
 
@@ -1228,6 +1755,7 @@ public class NpcEntity extends PathfinderMob {
         family.ageDays += elapsed / (double) FamilyRules.TICKS_PER_DAY;
         LifeStage after = family.stage();
         applyLifeStage();
+        updateGrowthScale(false); // crescita visibile graduale, niente scatti di fase
         if (after != before) onStageChanged(level, now, before, after);
 
         long dayTime = level.getDayTime() % 24000L;
@@ -1249,22 +1777,61 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
-    /** Scala/velocita'/salute di fase: applicate solo al cambio fase. */
+    /** Velocita'/salute di fase: applicate solo al cambio fase. Scala: vedi sotto. */
     private void applyLifeStage() {
         LifeStage stage = family.stage();
         if (stage == appliedStage) return;
         appliedStage = stage;
-        var scale = this.getAttribute(Attributes.SCALE);
-        if (scale != null) scale.setBaseValue(stage.scale);
+        updateGrowthScale(true);
         var speed = this.getAttribute(Attributes.MOVEMENT_SPEED);
-        if (speed != null) speed.setBaseValue(0.32 * stage.speedFactor);
+        if (speed != null) speed.setBaseValue(BASE_MOVEMENT_SPEED * stage.speedFactor);
         var health = this.getAttribute(Attributes.MAX_HEALTH);
         if (health != null) health.setBaseValue(stage.maxHealth);
         if (this.getHealth() > stage.maxHealth) this.setHealth((float) stage.maxHealth);
         this.refreshDimensions();
     }
 
+    /**
+     * Scala continua con l'eta' (curva continua ai confini di fase):
+     * bebe' 0.42->0.58, bambino 0.58->0.74, adolescente 0.74->0.96,
+     * adulto 0.96->1.0 nei primi 2 giorni, poi 1.0. Sostituisce i salti
+     * 0.45/0.60/0.80/1.0 al cambio fase. L'attributo SCALE sincronizza
+     * hitbox e render insieme; aggiornato solo a variazioni >= 0.01
+     * (una manciata di pacchetti in tutta la crescita, niente spam LOD).
+     */
+    private double growthScale() {
+        double age = Math.max(0.0, family.ageDays);
+        double baby = FamilyConfig.babyDays;
+        double child = FamilyConfig.childDays;
+        double teen = FamilyConfig.teenDays;
+        if (age < baby) return lerpScale(0.42, 0.58, age, 0.0, baby);
+        if (age < child) return lerpScale(0.58, 0.74, age, baby, child);
+        if (age < teen) return lerpScale(0.74, 0.96, age, child, teen);
+        return lerpScale(0.96, 1.0, age, teen, teen + 2.0);
+    }
+
+    private static double lerpScale(double from, double to, double age,
+                                    double start, double end) {
+        if (!(end > start)) return to; // soglie config degenerate: niente NaN
+        double t = Math.max(0.0, Math.min(1.0, (age - start) / (end - start)));
+        return from + (to - from) * t;
+    }
+
+    private void updateGrowthScale(boolean force) {
+        double target = growthScale();
+        if (!force && Math.abs(target - appliedScale) < 0.01) return;
+        appliedScale = target;
+        var scale = this.getAttribute(Attributes.SCALE);
+        if (scale != null && scale.getBaseValue() != target) {
+            scale.setBaseValue(target);
+            this.refreshDimensions();
+        }
+    }
+
     private void onStageChanged(ServerLevel level, long now, LifeStage before, LifeStage after) {
+        if (after == LifeStage.TEEN || after == LifeStage.ADULT) {
+            setAnimAction(ANIM_CELEBRATE, 60); // crescita festeggiata a braccia in alto
+        }
         if (after == LifeStage.TEEN) {
             chooseTeenPath(level, now);
         } else if (after == LifeStage.ADULT) {
@@ -1363,6 +1930,7 @@ public class NpcEntity extends PathfinderMob {
         ChildhoodInterests.recordPlay(family.childhoodInterests, interest,
                 family.creativeGenius, this.random);
         family.favoriteToy = ChildhoodInterests.defaultToyId(interest);
+        setAnimAction(ANIM_CELEBRATE, 60); // gioca col giocattolo, braccia in alto
         if (family.profession() != null) {
             this.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(professionItem(family.profession())));
         } else {
@@ -1370,8 +1938,8 @@ public class NpcEntity extends PathfinderMob {
         }
         // Segnale leggero del genio: ogni tanto scintilla mentre gioca.
         if (family.creativeGenius && this.random.nextInt(4) == 0) {
-            level.sendParticles(ParticleTypes.HAPPY_VILLAGER,
-                    this.getX(), this.getY() + 1.2, this.getZ(), 2, 0.2, 0.2, 0.2, 0.0);
+            VisualEffects.emit(level, ParticleTypes.ENCHANT,
+                    this.getX(), this.getY() + 1.2, this.getZ(), 2, 0.2, 0.02);
         }
     }
 
@@ -1598,7 +2166,7 @@ public class NpcEntity extends PathfinderMob {
         }
         String name = pickChildName(partner);
         baby.moveTo((this.getX() + partner.getX()) / 2, this.getY(),
-                (this.getZ() + partner.getZ()) / 2, this.random.nextFloat() * 360f, 0);
+                (this.getZ() + partner.getZ()) / 2, this.getYRot(), 0);
         baby.home = this.home;
         baby.setLifeSpeedFactor(this.lifeSpeedFactor); // nasce al ritmo del campo
         baby.job = "nessuno"; // niente mestiere ne' kit da minore (ensureIdentity lo sa)
@@ -1648,17 +2216,24 @@ public class NpcEntity extends PathfinderMob {
         }
         NpcEntity caregiver = nearestCaregiver(level);
         if (caregiver != null) {
+            if (!far) lookAtEntity(caregiver); // segue guardando chi lo accudisce
             double distSqr = this.distanceToSqr(caregiver);
             double follow = family.stage() == LifeStage.BABY ? 3 : 6;
             if (distSqr > follow * follow) {
-                if (!far || distSqr > 16 * 16) this.getNavigation().moveTo(caregiver, 1.0);
+                // Recupero graduale: piu' e' rimasto indietro, piu' trotta
+                // (il bebe' ha base 0.55x: a 1.0 non terrebbe il passo).
+                double followSpeed = distSqr > 12 * 12 ? 1.1
+                        : distSqr > (follow + 3) * (follow + 3) ? 1.05 : 0.95;
+                if (!far || distSqr > 16 * 16) {
+                    navigateToEntity(caregiver, followSpeed, distSqr > 12 * 12);
+                }
             } else if (!far && this.random.nextInt(4) == 0) {
-                wanderNear(home, 8, 0.6); // gioca intorno a casa col giocattolo in mano
+                wanderNear(home, 8, 0.55); // gioca intorno a casa col giocattolo in mano
             }
         } else if (!far) {
-            wanderNear(home, 10, 0.7);
+            wanderNear(home, 10, 0.65);
         } else if (this.blockPosition().distSqr(home) > 64) {
-            moveHome(level, 0.8);
+            moveHome(level, 0.75);
         }
     }
 
@@ -1668,13 +2243,16 @@ public class NpcEntity extends PathfinderMob {
             if (tryEat(now)) return;
             if (tickCombat(level, now)) return; // teen: fugge, non combatte (§5d)
             NpcEntity mentor = nearestCaregiver(level);
+            if (mentor != null) lookAtEntity(mentor); // apprendista: occhi sul mentore
             if (mentor != null && this.distanceToSqr(mentor) > 8 * 8) {
-                this.getNavigation().moveTo(mentor, 0.9);
+                double mentorDistSqr = this.distanceToSqr(mentor);
+                navigateToEntity(mentor, mentorDistSqr > 16 * 16 ? 1.0 : 0.85,
+                        mentorDistSqr > 16 * 16);
             } else {
-                wanderNear(home, 14, 0.7);
+                wanderNear(home, 14, 0.65);
             }
         } else if (this.blockPosition().distSqr(home) > 64) {
-            moveHome(level, 0.8);
+            moveHome(level, 0.75);
         }
         if (now >= nextBuildTick) {
             nextBuildTick = now + scaledInterval(800, 800);
@@ -1716,10 +2294,89 @@ public class NpcEntity extends PathfinderMob {
     }
 
     private void updateDisplayName() {
-        if (!family.firstName.isEmpty()) {
-            this.setCustomName(Component.literal(family.fullName()));
-            this.setCustomNameVisible(true);
+        refreshNameplate();
+    }
+
+    /**
+     * Targhetta leggibile senza spam: "Nome Cognome · mestiere" (mestiere
+     * in grigio), solo nome per bebe'/bambini. La cache evita di ri-sincronizzare
+     * il nome a ogni pensiero: si aggiorna solo quando nome/mestiere/fase
+     * cambiano davvero (coppia, apprendistato, professione inventata...).
+     */
+    private void refreshNameplate() {
+        if (family.firstName.isEmpty()) return;
+        String name = family.fullName();
+        String label = family.stage().isChild() ? "" : jobLabel();
+        if (label == null || label.isBlank() || label.equals("nessuno")) label = "";
+        String plate = label.isEmpty() ? name : name + " \u00b7 " + label;
+        if (plate.equals(lastNameplate)
+                && this.getCustomName() != null
+                && plate.equals(this.getCustomName().getString())) return;
+        lastNameplate = plate;
+        if (label.isEmpty()) {
+            this.setCustomName(Component.literal(name).withStyle(ChatFormatting.WHITE));
+        } else {
+            this.setCustomName(Component.literal(name).withStyle(ChatFormatting.WHITE)
+                    .append(Component.literal(" \u00b7 " + label)
+                            .withStyle(ChatFormatting.GRAY)));
         }
+        this.setCustomNameVisible(true);
+    }
+
+    /**
+     * Particelle ambientali rare, solo a player vicino (chiamato solo se
+     * non "far") e con cadenza sfalsata di 3-6 secondi per NPC: coppia
+     * vicina = cuoricini (un solo emettitore per coppia), sera/notte al
+     * falo' di casa = scintilla, giorno al lavoro = segnale del mestiere
+     * (mining sempre, resto una volta su tre). VisualEffects aggiunge la
+     * guardia dura dei 32 blocchi: oltre, nessun pacchetto.
+     */
+    private void tickVisuals(ServerLevel level, long now) {
+        if (now < nextVisualTick) return;
+        nextVisualTick = now + 60 + this.random.nextInt(60);
+        long dayTime = level.getDayTime() % 24000L;
+        boolean evening = dayTime >= 11000 && dayTime < 13000;
+        boolean night = dayTime >= 13000 && dayTime < 23000;
+
+        UUID partnerId = family.hasPartner() ? family.partnerId
+                : family.courtshipPartnerId;
+        if (partnerId != null && this.getUUID().compareTo(partnerId) < 0) {
+            NpcEntity partner = findNpc(level, partnerId);
+            if (partner != null && partner.isAlive()
+                    && this.distanceToSqr(partner) <= 6.0 * 6.0
+                    && (evening || this.random.nextInt(3) == 0)) {
+                VisualEffects.heartsBetween(level, this, partner,
+                        family.hasPartner() ? 2 : 1);
+                return;
+            }
+        }
+        if (evening || night) {
+            if (home != null && this.blockPosition().distSqr(home) <= 12.0 * 12.0) {
+                BlockPos fire = findCampfireNearHome(level);
+                if (fire != null) VisualEffects.campfire(level, fire);
+            }
+            return;
+        }
+        if (mineTarget != null) {
+            VisualEffects.miningHit(level, mineTarget);
+        } else if (!migrating && !family.stage().isChild()
+                && job != null && !job.equals("nessuno")
+                && this.random.nextInt(3) == 0) {
+            VisualEffects.work(level, this, job, 1);
+        }
+    }
+
+    /** Falo' vero a casa o nelle 4 celle vicine (controllo piccolo e raro). */
+    private BlockPos findCampfireNearHome(ServerLevel level) {
+        int[][] offsets = {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (int[] offset : offsets) {
+            for (int dy = -1; dy <= 1; dy++) {
+                BlockPos pos = home.offset(offset[0], dy, offset[1]);
+                if (chunkLoaded(level, pos)
+                        && level.getBlockState(pos).is(Blocks.CAMPFIRE)) return pos;
+            }
+        }
+        return null;
     }
 
     /** Etichetta mestiere per dialoghi: professione inventata se c'e', altrimenti job v1. */
@@ -1730,9 +2387,7 @@ public class NpcEntity extends PathfinderMob {
     }
 
     private void hearts(ServerLevel level, NpcEntity npc) {
-        level.sendParticles(ParticleTypes.HEART, npc.getX(),
-                npc.getY() + npc.getBbHeight() + 0.3, npc.getZ(),
-                5, 0.3, 0.3, 0.3, 0.0);
+        VisualEffects.hearts(level, npc, 5); // guardato: niente pacchetti da lontano
     }
 
     private void announceNearby(ServerLevel level, String message, double radius) {
@@ -1867,15 +2522,30 @@ public class NpcEntity extends PathfinderMob {
             default -> "sono appena tornato da un giro, c'è tanto da vedere là fuori.";
         };
         player.sendSystemMessage(Component.literal(
-                "<" + this.getDisplayName().getString() + " " + jobLabel() + "> " + hello + ", "
+                "<" + family.fullName() + " " + jobLabel() + "> " + hello + ", "
                         + player.getDisplayName().getString() + "! " + line));
         this.playSound(SoundEvents.VILLAGER_AMBIENT, 1.0f, 1.0f);
+        // Saluto visibile: guarda il player e alza la mano, se non sta
+        // lavorando/minando/mangiando (in quel caso non interrompe la posa).
+        lookAtEntity(player);
+        if (animAction == ANIM_NONE || animAction == ANIM_REST
+                || animAction == ANIM_CELEBRATE) {
+            if (this.getNavigation().isDone()) faceToward(player.getX(), player.getZ());
+            setAnimAction(ANIM_WAVE, 44);
+        }
     }
 
     @Override
     public InteractionResult interactAt(Player player, Vec3 hitPos, InteractionHand hand) {
         if (hand != InteractionHand.MAIN_HAND) return InteractionResult.PASS;
         if (this.level().isClientSide()) return InteractionResult.SUCCESS;
+        // Si volta verso chi gli parla e saluta, se non e' in piena azione.
+        lookAtEntity(player);
+        if (animAction == ANIM_NONE || animAction == ANIM_WAVE
+                || animAction == ANIM_REST || animAction == ANIM_CELEBRATE) {
+            faceToward(player.getX(), player.getZ());
+            setAnimAction(ANIM_WAVE, 36);
+        }
         ItemStack held = player.getItemInHand(hand);
         String name = this.getDisplayName().getString();
         if (family.stage().isMinor()) {
@@ -1956,7 +2626,7 @@ public class NpcEntity extends PathfinderMob {
             this.playSound(SoundEvents.VILLAGER_YES, 1.0f, 1.0f);
         } else {
             player.sendSystemMessage(Component.literal(
-                    "<" + name + " " + jobLabel() + "> Ciao! Vivo qui vicino e mi faccio la mia vita."
+                    "<" + family.fullName() + " " + jobLabel() + "> Ciao! Vivo qui vicino e mi faccio la mia vita."
                             + familyLine() + CultureService.dialogueLine(serverLevel, this) + " "
                             + "In tasca ho " + countLogs() + " tronchi, " + countItem(Items.OAK_PLANKS)
                             + " assi, " + countItem(Items.COBBLESTONE) + " pietra, "
@@ -2023,6 +2693,10 @@ public class NpcEntity extends PathfinderMob {
         family.load(tag);    // chiave assente (mondo v1) = adulto single da inizializzare
         affinity.load(tag);
         appliedStage = null; // scala riapplicata al primo think
+        appliedScale = -1.0;
+        animAction = ANIM_NONE; // pose transienti: mai riprese da NBT
+        eatFoodItem = null;
+        eatPrevHandItem = null;
         lastAgeTick = -1;
         nextFamilyDayTick = -1;
         if (tag.contains("HomeX")) {
@@ -2033,6 +2707,10 @@ public class NpcEntity extends PathfinderMob {
     @Override
     public void die(DamageSource source) {
         ServerLevel level = this.level() instanceof ServerLevel serverLevel ? serverLevel : null;
+        if (level != null) {
+            finishEating(); // cibo consumato, attrezzo rimesso: drop coerenti sotto
+            setAnimAction(ANIM_NONE, 1); // niente posa sul corpo che cade
+        }
         if (level != null && !deathDropped) {
             deathDropped = true;
             cleanupEconomyOnDeath(level); // prima: la cassa impresa rimborsa nel portafoglio
