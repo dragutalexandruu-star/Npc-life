@@ -24,6 +24,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.tags.BiomeTags;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.npc.AbstractVillager;
@@ -50,6 +52,14 @@ import net.minecraft.world.phys.AABB;
  *   fuori dall'area attiva e dai chunk caricati la vita è in pausa, come i
  *   villager vanilla.
  * - Arrivi di viandanti a piedi dal bordo del campo (migrazione leggera).
+ * - PRE-GENERAZIONE (idea Alex, vedi PREGEN.md): all'avvio del mondo, in
+ *   background e un chunk alla volta, nascono campi gia' spawnati sparsi in
+ *   un anello intorno allo spawn (default 12, max 30), generando subito
+ *   ~3x3 chunk ciascuno: caricamento iniziale piu' lento, dopo meno fatica.
+ *   Prima della scoperta vivono MOLTO lentamente: area attiva a rotazione
+ *   round-robin (UN campo pre-generato alla volta, mai tutti insieme) +
+ *   ritmo NPC scalato (preDiscoverySpeedFactor) + tetti bassi. Alla
+ *   scoperta: ritmo e area attiva normali (ultimo campo scoperto).
  */
 public final class CampManager {
     private static final Map<UUID, BlockPos> LAST_ANCHOR = new HashMap<>();
@@ -59,6 +69,44 @@ public final class CampManager {
     private static long tickCounter = 0;
     private static long nextArrivalGameTime = -1;
     private static String lastActiveAreaKey = null;
+    private static String lastPregenActiveKey = null;
+
+    // --- Stato pre-generazione (transiente: il progresso vero e' nel registro) ---
+    /** Ticket nostro per tenere/generare i chunk del candidato in corso.
+     *  Raggio 0 = solo quel chunk a livello pieno (33), niente ticking:
+     *  la generazione resta progressiva, un chunk alla volta. Senza timeout:
+     *  lo rimuoviamo noi a candidato finito/abbandonato. */
+    private static final TicketType<ChunkPos> PREGEN_TICKET =
+            TicketType.create("npclife_pregen", java.util.Comparator.comparingLong(ChunkPos::toLong));
+    /** Tetto tentativi candidato per campo da fondare (oltre: si rinuncia,
+     *  persistito nel registro: niente generazione infinita in oceano). */
+    private static final int PREGEN_MAX_ATTEMPTS_PER_CAMP = 12;
+    /** Timeout generazione singolo chunk: oltre, candidato abbandonato. */
+    private static final long PREGEN_CHUNK_TIMEOUT_TICKS = 1200; // 60s
+    private static PregenCandidate pregenCandidate = null;
+    private static long pregenNextChunkTick = 0;
+    private static boolean pregenEstimateLogged = false;
+    private static boolean pregenDoneLogged = false;
+
+    /** Candidato campo pre-generato in costruzione (uno alla volta). */
+    private static final class PregenCandidate {
+        final int slot;                 // indice campo da fondare (settore angolare)
+        final int centerX;
+        final int centerZ;
+        final List<ChunkPos> chunks;    // chunk da generare, centro per primo
+        final List<ChunkPos> heldTickets = new ArrayList<>();
+        int nextChunkIndex = 0;
+        ChunkPos pendingChunk = null;   // chunk richiesto, in generazione
+        long pendingSinceTick = 0;
+        boolean centerChecked = false;  // controllo terreno sul chunk centrale fatto
+
+        PregenCandidate(int slot, int centerX, int centerZ, List<ChunkPos> chunks) {
+            this.slot = slot;
+            this.centerX = centerX;
+            this.centerZ = centerZ;
+            this.chunks = chunks;
+        }
+    }
 
     private CampManager() {}
 
@@ -75,6 +123,13 @@ public final class CampManager {
             tickCounter = 0;
             nextArrivalGameTime = -1;
             lastActiveAreaKey = null;
+            lastPregenActiveKey = null;
+            // I ticket pregen sono transienti (muoiono col server): lo stato
+            // candidato riparte pulito, progresso/tentativi sono nel registro.
+            pregenCandidate = null;
+            pregenNextChunkTick = 0;
+            pregenEstimateLogged = false;
+            pregenDoneLogged = false;
         });
     }
 
@@ -82,6 +137,9 @@ public final class CampManager {
         tickCounter++;
         ServerLevel overworld = server.overworld();
 
+        // Pre-generazione progressiva: polling leggero ogni tick (un solo
+        // chunk in volo), nuove richieste paced da config. Solo overworld.
+        tickPregen(server, overworld);
         // Scoperta campi + area attiva: controllo leggero ogni 5 secondi.
         if (tickCounter % 100 == 0) {
             checkDiscovery(server, overworld);
@@ -166,11 +224,278 @@ public final class CampManager {
             if (playerTooClose) continue;
             buildSmallCamp(level, spot);
             if (registry.addCamp(spot, level.getGameTime()) == null) return false; // tetto (race impossibile, difesa)
-            spawnCampNpcs(level, spot);
+            spawnCampNpcs(level, spot, false);
             NpcLifeMod.LOGGER.info("NPC Life: nuovo accampamento a {} {} {}", spot.getX(), spot.getY(), spot.getZ());
             return true;
         }
         return false;
+    }
+
+    // ================= Pre-generazione accampamenti =================
+
+    /**
+     * Generazione progressiva in background: un candidato alla volta, un
+     * chunk alla volta (ticket raggio 0, generazione asincrona vanilla sui
+     * worker thread), pacing da config. Mai blocco del server thread, mai
+     * oltre pregenMaxRadius, solo overworld, solo con player online.
+     * Il terreno generato si salva da solo allo scarico dei chunk (ticket
+     * rimossi a candidato finito) e non viene mai rigenerato: al riavvio
+     * il registro sa quanti campi esistono e quanti tentativi sono stati
+     * spesi. Vedi PREGEN.md per costi/benefici onesti.
+     */
+    private static void tickPregen(MinecraftServer server, ServerLevel level) {
+        if (level.dimension() != Level.OVERWORLD) return;
+        int target = NpcLifeConfig.pregenCamps;
+        if (target <= 0) {
+            if (pregenCandidate != null) abortPregenCandidate(level, "pregenCamps=0 in config");
+            return;
+        }
+        CampRegistry registry = CampRegistry.get(level);
+        int existing = registry.pregeneratedCount();
+        if (existing >= target) {
+            if (pregenCandidate != null) abortPregenCandidate(level, "target raggiunto");
+            if (!pregenDoneLogged && pregenEstimateLogged) {
+                pregenDoneLogged = true;
+                NpcLifeMod.LOGGER.info("NPC Life pregen: completata, {} campi pre-generati "
+                        + "intorno allo spawn ({} tentativi candidato). Vivono lentamente "
+                        + "a rotazione finche' non li scopri.", existing, registry.pregenAttempts());
+            }
+            return;
+        }
+        if (registry.pregenExhaustedForTarget() >= target) return; // gia' rinunciato per questo target
+        if (server.getPlayerList().getPlayers().isEmpty()) {
+            // A server vuoto non si genera nulla e non si tengono chunk caricati.
+            if (pregenCandidate != null) abortPregenCandidate(level, "nessun player online");
+            return;
+        }
+        if (!pregenEstimateLogged) {
+            pregenEstimateLogged = true;
+            int remaining = target - existing;
+            int chunks = remaining * NpcLifeConfig.pregenChunksPerCamp;
+            long pacingSeconds = (long) chunks * NpcLifeConfig.pregenChunkIntervalTicks / 20L;
+            // Stima disco onesta: chunk pieno overworld compresso ~10-25 KB,
+            // piu' chunk di dipendenza a status parziale intorno a ogni campo.
+            NpcLifeMod.LOGGER.info("NPC Life pregen: {} campi da pre-generare intorno allo spawn "
+                            + "(anello {}-{} blocchi, {} chunk pieni/campo = {} chunk, uno ogni {} tick: "
+                            + "almeno ~{}s di pacing, in pratica alcuni minuti). Disco stimato ~{}-{} MB "
+                            + "piu' dipendenze. pregenCamps=0 per spegnere.",
+                    remaining, NpcLifeConfig.pregenMinDistanceFromSpawn, NpcLifeConfig.pregenMaxRadius,
+                    NpcLifeConfig.pregenChunksPerCamp, chunks, NpcLifeConfig.pregenChunkIntervalTicks,
+                    pacingSeconds,
+                    String.format(java.util.Locale.ROOT, "%.1f", chunks * 10.0 / 1024.0),
+                    String.format(java.util.Locale.ROOT, "%.1f", chunks * 25.0 / 1024.0));
+        }
+        if (pregenCandidate == null) {
+            if (tickCounter < pregenNextChunkTick) return; // cooldown tra candidati
+            if (registry.camps().size() >= CampRegistry.MAX_REGISTERED_CAMPS) {
+                registry.markPregenExhausted(target);
+                NpcLifeMod.LOGGER.warn("NPC Life pregen: registro campi pieno ({}), "
+                        + "pre-generazione fermata a {}/{} campi",
+                        CampRegistry.MAX_REGISTERED_CAMPS, existing, target);
+                return;
+            }
+            int maxAttempts = target * PREGEN_MAX_ATTEMPTS_PER_CAMP;
+            if (registry.pregenAttempts() >= maxAttempts) {
+                registry.markPregenExhausted(target);
+                NpcLifeMod.LOGGER.warn("NPC Life pregen: {} tentativi candidato esauriti "
+                                + "(terreno/biomi non idonei nell'anello {}-{}?), fermata a {}/{} campi. "
+                                + "Alza pregenCamps in config per riprovare.",
+                        maxAttempts, NpcLifeConfig.pregenMinDistanceFromSpawn,
+                        NpcLifeConfig.pregenMaxRadius, existing, target);
+                return;
+            }
+            PregenCandidate candidate = pickPregenCandidate(level, registry, existing, target);
+            registry.recordPregenAttempt(); // anche se nessun punto idoneo: budget finito
+            if (candidate == null) {
+                pregenNextChunkTick = tickCounter + 1200; // riprova tra un minuto, senza generare
+                NpcLifeMod.LOGGER.debug("NPC Life pregen: nessun punto candidato idoneo "
+                        + "(bioma/distanza/bordo), riprovo tra 60s");
+                return;
+            }
+            pregenCandidate = candidate;
+            NpcLifeMod.LOGGER.info("NPC Life pregen: candidato campo {}/{} a {} {} "
+                            + "(genero {} chunk, uno alla volta)",
+                    existing + 1, target, candidate.centerX, candidate.centerZ, candidate.chunks.size());
+        }
+        PregenCandidate candidate = pregenCandidate;
+        if (candidate.pendingChunk != null) {
+            ChunkPos pending = candidate.pendingChunk;
+            if (level.hasChunk(pending.x, pending.z)) {
+                candidate.pendingChunk = null;
+                candidate.nextChunkIndex++;
+                pregenNextChunkTick = tickCounter + NpcLifeConfig.pregenChunkIntervalTicks;
+                if (!candidate.centerChecked) {
+                    candidate.centerChecked = true;
+                    // Controllo precoce sul solo chunk centrale: oceano/montagna/
+                    // struttura = si abbandona avendo generato 1 chunk, non 9.
+                    if (surfaceSpot(level, candidate.centerX, candidate.centerZ, null, false) == null) {
+                        abortPregenCandidate(level, "terreno centrale non idoneo");
+                        return;
+                    }
+                }
+                if (candidate.nextChunkIndex >= candidate.chunks.size()) {
+                    finishPregenCandidate(level, registry, candidate);
+                }
+            } else if (tickCounter - candidate.pendingSinceTick > PREGEN_CHUNK_TIMEOUT_TICKS) {
+                abortPregenCandidate(level, "timeout generazione chunk " + pending);
+            }
+            return;
+        }
+        if (candidate.nextChunkIndex >= candidate.chunks.size()) {
+            finishPregenCandidate(level, registry, candidate);
+            return;
+        }
+        if (tickCounter < pregenNextChunkTick) return; // pacing: un chunk ogni X tick
+        ChunkPos next = candidate.chunks.get(candidate.nextChunkIndex);
+        if (!level.getWorldBorder().isWithinBounds(next)) {
+            abortPregenCandidate(level, "chunk fuori dal bordo del mondo");
+            return;
+        }
+        // Ticket raggio 0: quel chunk a status pieno, generazione asincrona.
+        // Lo teniamo finche' il candidato e' finito, poi lo rilasciamo:
+        // il chunk si scarica e si salva su disco una volta sola.
+        level.getChunkSource().addRegionTicket(PREGEN_TICKET, next, 0, next);
+        candidate.heldTickets.add(next);
+        candidate.pendingChunk = next;
+        candidate.pendingSinceTick = tickCounter;
+    }
+
+    /**
+     * Sceglie un punto candidato nell'anello intorno allo spawn SENZA
+     * generare nulla: settore angolare per slot (campi sparsi, non a grappolo),
+     * raggio uniforme, distanza minima dagli altri campi, bioma
+     * pre-filtrato via noise (niente oceano/fiume/spiaggia), bordo mondo,
+     * nessun player vicino. Il centro e' allineato all'interno del chunk
+     * centrale cosi' il controllo terreno precoce resta in quel chunk.
+     * Margine 64 blocchi dal raggio massimo: anche i chunk di dipendenza
+     * generati da vanilla intorno ai nostri restano dentro pregenMaxRadius.
+     */
+    private static PregenCandidate pickPregenCandidate(ServerLevel level, CampRegistry registry,
+                                                       int slot, int target) {
+        BlockPos spawn = level.getSharedSpawnPos();
+        int minDist = NpcLifeConfig.pregenMinDistanceFromSpawn;
+        int maxDist = NpcLifeConfig.pregenMaxRadius - 64;
+        if (maxDist <= minDist) return null;
+        int[][] offsets = {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                {1, 1}, {1, -1}, {-1, 1}, {-1, -1}, {2, 0}};
+        for (int sample = 0; sample < 64; sample++) {
+            // Prima meta' campioni nel settore dello slot (campi sparsi in
+            // cerchio), seconda meta' liberi nell'anello: un settore tutto
+            // oceano non deve bloccare la fondazione (distanza minima tra
+            // campi resta comunque rispettata).
+            double sectorFrac = (sample * 0.6180339887 + level.random.nextDouble() * 0.25) % 1.0;
+            double angle = sample < 32
+                    ? Math.PI * 2 * (slot + sectorFrac) / Math.max(1, target)
+                    : level.random.nextDouble() * Math.PI * 2;
+            double radius = minDist + level.random.nextDouble() * (maxDist - minDist);
+            int rawX = spawn.getX() + (int) Math.round(Math.cos(angle) * radius);
+            int rawZ = spawn.getZ() + (int) Math.round(Math.sin(angle) * radius);
+            int centerChunkX = rawX >> 4;
+            int centerChunkZ = rawZ >> 4;
+            int centerX = centerChunkX * 16 + 8 + level.random.nextInt(7) - 3;
+            int centerZ = centerChunkZ * 16 + 8 + level.random.nextInt(7) - 3;
+            double dx = centerX - spawn.getX();
+            double dz = centerZ - spawn.getZ();
+            double distSqr = dx * dx + dz * dz;
+            if (distSqr < (double) minDist * minDist || distSqr > (double) maxDist * maxDist) continue;
+            if (!level.getWorldBorder().isWithinBounds(centerX, centerZ)) continue;
+            if (registry.isTooCloseToExistingCamp(new BlockPos(centerX, 0, centerZ),
+                    NpcLifeConfig.campMinDistanceBetweenCamps)) continue;
+            // Pre-filtro bioma dal noise: nessun chunk generato per scartare oceani.
+            var biome = level.getUncachedNoiseBiome(centerX >> 2, level.getSeaLevel() >> 2, centerZ >> 2);
+            if (biome.is(BiomeTags.IS_OCEAN) || biome.is(BiomeTags.IS_DEEP_OCEAN)
+                    || biome.is(BiomeTags.IS_RIVER) || biome.is(BiomeTags.IS_BEACH)) continue;
+            boolean playerNear = false;
+            for (ServerPlayer player : level.players()) {
+                double pdx = player.getX() - centerX;
+                double pdz = player.getZ() - centerZ;
+                if (pdx * pdx + pdz * pdz < 64.0 * 64.0) { playerNear = true; break; }
+            }
+            if (playerNear) continue;
+            List<ChunkPos> chunks = new ArrayList<>();
+            boolean chunksOk = true;
+            for (int i = 0; i < NpcLifeConfig.pregenChunksPerCamp; i++) {
+                ChunkPos chunk = new ChunkPos(centerChunkX + offsets[i][0],
+                        centerChunkZ + offsets[i][1]);
+                if (!level.getWorldBorder().isWithinBounds(chunk)) { chunksOk = false; break; }
+                // Mai oltre il raggio config: anche l'angolo piu' lontano del
+                // chunk richiesto deve restare dentro pregenMaxRadius.
+                int farX = Math.max(Math.abs(chunk.getMinBlockX() - spawn.getX()),
+                        Math.abs(chunk.getMaxBlockX() - spawn.getX()));
+                int farZ = Math.max(Math.abs(chunk.getMinBlockZ() - spawn.getZ()),
+                        Math.abs(chunk.getMaxBlockZ() - spawn.getZ()));
+                if ((double) farX * farX + (double) farZ * farZ
+                        > (double) NpcLifeConfig.pregenMaxRadius * NpcLifeConfig.pregenMaxRadius) {
+                    chunksOk = false;
+                    break;
+                }
+                chunks.add(chunk);
+            }
+            if (chunksOk) return new PregenCandidate(slot, centerX, centerZ, chunks);
+        }
+        return null;
+    }
+
+    /** Chunk generati: controllo completo, fondazione, spawn NPC lenti, rilascio ticket. */
+    private static void finishPregenCandidate(ServerLevel level, CampRegistry registry,
+                                              PregenCandidate candidate) {
+        BlockPos spot = surfaceSpot(level, candidate.centerX, candidate.centerZ, null);
+        if (spot == null) {
+            abortPregenCandidate(level, "terreno/strutture non idonei a generazione completa");
+            return;
+        }
+        if (registry.isTooCloseToExistingCamp(spot, NpcLifeConfig.campMinDistanceBetweenCamps)) {
+            abortPregenCandidate(level, "troppo vicino a un campo fondato nel frattempo");
+            return;
+        }
+        // Niente pop-in: se qualcuno e' arrivato qui mentre generavamo, si rinuncia.
+        if (!level.getEntitiesOfClass(NpcEntity.class, new AABB(spot).inflate(40)).isEmpty()
+                || !level.getEntitiesOfClass(AbstractVillager.class, new AABB(spot).inflate(40)).isEmpty()) {
+            abortPregenCandidate(level, "NPC/villager gia' presenti sul posto");
+            return;
+        }
+        for (ServerPlayer player : level.players()) {
+            if (player.blockPosition().distSqr(spot) < 48.0 * 48.0) {
+                abortPregenCandidate(level, "player arrivato sul posto durante la generazione");
+                return;
+            }
+        }
+        if (registry.camps().size() >= CampRegistry.MAX_REGISTERED_CAMPS) {
+            abortPregenCandidate(level, "registro campi pieno");
+            return;
+        }
+        buildSmallCamp(level, spot);
+        CampRegistry.Camp camp = registry.addCamp(spot, level.getGameTime(), true);
+        if (camp == null) {
+            abortPregenCandidate(level, "registro campi pieno");
+            return;
+        }
+        spawnCampNpcs(level, spot, true);
+        releasePregenTickets(level, candidate);
+        pregenCandidate = null;
+        pregenNextChunkTick = tickCounter + NpcLifeConfig.pregenChunkIntervalTicks;
+        NpcLifeMod.LOGGER.info("NPC Life pregen: campo {}/{} fondato a {} {} {} "
+                        + "(non scoperto: vita lenta a rotazione, ritmo x{})",
+                registry.pregeneratedCount(), NpcLifeConfig.pregenCamps,
+                spot.getX(), spot.getY(), spot.getZ(), NpcLifeConfig.preDiscoverySpeedFactor);
+    }
+
+    private static void abortPregenCandidate(ServerLevel level, String reason) {
+        PregenCandidate candidate = pregenCandidate;
+        if (candidate == null) return;
+        releasePregenTickets(level, candidate);
+        pregenCandidate = null;
+        pregenNextChunkTick = tickCounter + NpcLifeConfig.pregenChunkIntervalTicks;
+        NpcLifeMod.LOGGER.info("NPC Life pregen: candidato a {} {} abbandonato ({})",
+                candidate.centerX, candidate.centerZ, reason);
+    }
+
+    /** Rilascia solo i ticket nostri: i chunk si scaricano e si salvano su disco. */
+    private static void releasePregenTickets(ServerLevel level, PregenCandidate candidate) {
+        for (ChunkPos chunk : candidate.heldTickets) {
+            level.getChunkSource().removeRegionTicket(PREGEN_TICKET, chunk, 0, chunk);
+        }
+        candidate.heldTickets.clear();
     }
 
     /**
@@ -182,6 +507,17 @@ public final class CampManager {
      * Scansiona solo chunk già caricati: mai caricare/generare terreno nuovo.
      */
     private static BlockPos surfaceSpot(ServerLevel level, int x, int z, BlockPos exemptCenter) {
+        return surfaceSpot(level, x, z, exemptCenter, true);
+    }
+
+    /**
+     * Come sopra; con {@code requireNeighborChunks=false} (controllo precoce
+     * pre-generazione, solo chunk centrale generato) gli angoli di pendenza
+     * devono cadere nello stesso chunk e la scansione artificiali salta i
+     * chunk non caricati. Il controllo completo si rifa' a generazione finita.
+     */
+    private static BlockPos surfaceSpot(ServerLevel level, int x, int z, BlockPos exemptCenter,
+                                        boolean requireNeighborChunks) {
         if (!level.hasChunkAt(new BlockPos(x, 0, z))) return null;
         int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
         BlockPos pos = new BlockPos(x, y, z);
@@ -196,7 +532,11 @@ public final class CampManager {
         // Pendenza dolce: angoli entro 3 blocchi di altezza.
         int[][] corners = {{-4, -4}, {4, -4}, {-4, 4}, {4, 4}};
         for (int[] c : corners) {
-            if (!level.hasChunkAt(new BlockPos(x + c[0], 0, z + c[1]))) return null;
+            if (requireNeighborChunks) {
+                if (!level.hasChunkAt(new BlockPos(x + c[0], 0, z + c[1]))) return null;
+            } else if (((x + c[0]) >> 4) != (x >> 4) || ((z + c[1]) >> 4) != (z >> 4)) {
+                return null; // angolo fuori dal chunk centrale: non valutabile senza generare
+            }
             int cy = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x + c[0], z + c[1]);
             if (Math.abs(cy - y) > 3) return null;
         }
@@ -309,7 +649,7 @@ public final class CampManager {
         }
     }
 
-    private static void spawnCampNpcs(ServerLevel level, BlockPos center) {
+    private static void spawnCampNpcs(ServerLevel level, BlockPos center, boolean pregenerated) {
         int count = NpcLifeConfig.campMinNpcs
                 + level.random.nextInt(Math.max(1, NpcLifeConfig.campMaxNpcs - NpcLifeConfig.campMinNpcs + 1));
         List<NpcEntity> spawned = new ArrayList<>();
@@ -321,6 +661,9 @@ public final class CampManager {
                     center.getZ() + 0.5 + Math.sin(angle) * 2.5, level.random.nextFloat() * 360f, 0);
             npc.setHome(center);
             npc.setJob(JOBS[i % JOBS.length]);
+            // Campo pre-generato ignoto: ritmo lento da subito (poi lo
+            // ricalcola da solo dal registro a ogni pensiero).
+            if (pregenerated) npc.setLifeSpeedFactor(NpcLifeConfig.preDiscoverySpeedFactor);
             npc.ensureIdentity();
             level.addFreshEntity(npc);
             spawned.add(npc);
@@ -350,8 +693,19 @@ public final class CampManager {
                 registry.markDiscovered(camp, gameTime);
             }
             if (firstDiscovery) {
-                player.sendSystemMessage(Component.literal(
-                        "Hai scoperto un piccolo accampamento: qualcuno ha appena iniziato a vivere qui."));
+                // Ritmo normale da subito: sveglia gli NPC dal pensiero lento.
+                for (NpcEntity npc : level.getEntitiesOfClass(NpcEntity.class,
+                        new AABB(camp.center).inflate(48))) {
+                    npc.setLifeSpeedFactor(1.0);
+                }
+                player.sendSystemMessage(Component.literal(camp.pregenerated
+                        ? "Hai scoperto un accampamento: qualcuno vive qui da un po', in silenzio."
+                        : "Hai scoperto un piccolo accampamento: qualcuno ha appena iniziato a vivere qui."));
+                if (camp.pregenerated) {
+                    NpcLifeMod.LOGGER.info("NPC Life pregen: campo pre-generato a {} scoperto, "
+                            + "ritmo normale e area attiva da ultimo campo visitato",
+                            camp.center.toShortString());
+                }
             }
         }
     }
@@ -362,6 +716,13 @@ public final class CampManager {
      * scoperti = terreno già generato dal passaggio del player: forzare quei
      * chunk li ricarica dal disco, non genera terreno nuovo, anche a 10.000
      * blocchi di distanza.
+     *
+     * Rotazione pre-scoperta: in piu', UN campo pre-generato non scoperto
+     * alla volta (round-robin deterministico sul tempo di gioco, turno
+     * preDiscoveryTurnTicks) entra nell'area attiva se il budget chunk lo
+     * permette, senza mai rubare il posto ai campi scoperti. Mai 12/30 aree
+     * insieme: al massimo 1 campo scoperto (default) + 1 in rotazione,
+     * entro lo stesso budget globale (default 18 chunk = 9+9).
      *
      * Proprietà: forziamo/rilasciamo solo i chunk nostri (ownedForcedChunks
      * persistiti). Un chunk già forzato dal player (/forceload) non viene
@@ -378,6 +739,8 @@ public final class CampManager {
                 && (!NpcLifeConfig.activeAreaOnlyWithPlayers || playersOnline);
 
         List<CampRegistry.Camp> selected = new ArrayList<>();
+        List<CampRegistry.Camp> selectedDiscovered = new ArrayList<>();
+        CampRegistry.Camp selectedPregen = null;
         Set<Long> desired = new LinkedHashSet<>();
         if (enabled) {
             List<CampRegistry.Camp> candidates = new ArrayList<>();
@@ -392,13 +755,39 @@ public final class CampManager {
                     .thenComparingInt(camp -> camp.center.getX())
                     .thenComparingInt(camp -> camp.center.getZ()));
             for (CampRegistry.Camp camp : candidates) {
-                if (selected.size() >= NpcLifeConfig.activeAreaMaxCamps) break;
+                if (selectedDiscovered.size() >= NpcLifeConfig.activeAreaMaxCamps) break;
                 Set<Long> coverage = coverageChunks(camp.center, NpcLifeConfig.activeAreaRadiusBlocks);
                 // Budget globale: un campo entra solo intero (niente area a metà
                 // che congela gli NPC sul bordo); se non ci sta, si prova il prossimo.
                 if (desired.size() + coverage.size() > NpcLifeConfig.activeAreaMaxChunks) continue;
+                selectedDiscovered.add(camp);
                 selected.add(camp);
                 desired.addAll(coverage);
+            }
+            // Rotazione lenta pre-scoperta: un solo campo pre-generato ignoto
+            // alla volta. Slot dal tempo di gioco: equo, sopravvive ai
+            // riavvii, nessun campo resta attivo per sempre ne' dimenticato.
+            List<CampRegistry.Camp> undiscovered = new ArrayList<>();
+            for (CampRegistry.Camp camp : registry.camps()) {
+                if (camp.pregenerated && !camp.discovered) undiscovered.add(camp);
+            }
+            if (!undiscovered.isEmpty()) {
+                undiscovered.sort(Comparator
+                        .comparingLong((CampRegistry.Camp camp) -> camp.createdGameTime)
+                        .thenComparingInt(camp -> camp.center.getX())
+                        .thenComparingInt(camp -> camp.center.getZ()));
+                long turn = Math.max(200, NpcLifeConfig.preDiscoveryTurnTicks);
+                int slot = (int) Math.floorMod(level.getGameTime() / turn, undiscovered.size());
+                CampRegistry.Camp rotating = undiscovered.get(slot);
+                Set<Long> coverage = coverageChunks(rotating.center,
+                        NpcLifeConfig.activeAreaRadiusBlocks);
+                if (desired.size() + coverage.size() <= NpcLifeConfig.activeAreaMaxChunks) {
+                    selectedPregen = rotating;
+                    selected.add(rotating);
+                    desired.addAll(coverage);
+                }
+                // Budget insufficiente (es. 2 campi scoperti da 9 chunk):
+                // la rotazione aspetta, i campi scoperti hanno priorita'.
             }
         }
 
@@ -428,20 +817,35 @@ public final class CampManager {
             registry.markForced(camp, selected.contains(camp));
         }
 
-        String key = selected.stream().map(camp -> camp.center.toShortString()).toList()
-                + "|" + desired.size() + "|" + registry.ownedForcedChunks().size();
+        // Log info solo per l'area attiva "vera" (campi scoperti): la
+        // rotazione pre-scoperta cambia ogni turno, va in debug.
+        String pregenKey = selectedPregen == null ? "nessuno"
+                : selectedPregen.center.toShortString() + "|" + desired.size();
+        if (!pregenKey.equals(lastPregenActiveKey)) {
+            lastPregenActiveKey = pregenKey;
+            if (selectedPregen != null) {
+                NpcLifeMod.LOGGER.debug("NPC Life pregen: turno di vita lenta al campo {} "
+                                + "(chunk desiderati totali {}/{})",
+                        selectedPregen.center.toShortString(), desired.size(),
+                        NpcLifeConfig.activeAreaMaxChunks);
+            }
+        }
+        String key = selectedDiscovered.stream().map(camp -> camp.center.toShortString()).toList()
+                + "|" + enabled + "|" + playersOnline;
         if (!key.equals(lastActiveAreaKey)) {
             lastActiveAreaKey = key;
-            if (selected.isEmpty()) {
-                NpcLifeMod.LOGGER.info("NPC Life: area attiva spenta (enabled={}, player online={}, "
-                                + "chunk nostri rilasciati, restano {} forzati da noi)",
+            if (selectedDiscovered.isEmpty()) {
+                NpcLifeMod.LOGGER.info("NPC Life: nessun campo scoperto in area attiva "
+                                + "(enabled={}, player online={}, forzati da noi {} "
+                                + "- eventuale rotazione pre-scoperta inclusa)",
                         NpcLifeConfig.activeAreaEnabled, playersOnline,
                         registry.ownedForcedChunks().size());
             } else {
-                NpcLifeMod.LOGGER.info("NPC Life: area attiva su {} campo/i {} raggio ±{} blocchi, "
-                                + "chunk desiderati {}, forzati da noi {}/{} budget",
-                        selected.size(),
-                        selected.stream().map(camp -> camp.center.toShortString()).toList(),
+                NpcLifeMod.LOGGER.info("NPC Life: area attiva su {} campo/i scoperti {} raggio ±{} blocchi, "
+                                + "chunk desiderati {} (rotazione pre-scoperta inclusa), "
+                                + "forzati da noi {}/{} budget",
+                        selectedDiscovered.size(),
+                        selectedDiscovered.stream().map(camp -> camp.center.toShortString()).toList(),
                         NpcLifeConfig.activeAreaRadiusBlocks, desired.size(),
                         registry.ownedForcedChunks().size(), NpcLifeConfig.activeAreaMaxChunks);
             }
