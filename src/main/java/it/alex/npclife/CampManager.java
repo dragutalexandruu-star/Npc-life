@@ -334,7 +334,15 @@ public final class CampManager {
     private static void ensureFootprintChunksLoaded(ServerLevel level, BlockPos center) {
         for (int cx = (center.getX() - 8) >> 4; cx <= (center.getX() + 8) >> 4; cx++) {
             for (int cz = (center.getZ() - 8) >> 4; cz <= (center.getZ() + 8) >> 4; cz++) {
+                ChunkPos chunk = new ChunkPos(cx, cz);
+                // Ticket FORCED: senza, getChunk FULL non rende il chunk
+                // "presente" per hasChunk (verificato headless superflat:
+                // centro caricato, angolo footprint no). Rimozione subito
+                // dopo: lo scarico avviene nei tick successivi, la
+                // costruzione sincrona qui sotto li trova caricati.
+                level.getChunkSource().addRegionTicket(TicketType.FORCED, chunk, 2, chunk);
                 level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, true);
+                level.getChunkSource().removeRegionTicket(TicketType.FORCED, chunk, 2, chunk);
             }
         }
     }
