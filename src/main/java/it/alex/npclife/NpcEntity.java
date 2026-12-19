@@ -1482,6 +1482,20 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
+    private boolean placeIfAir(ServerLevel level, BlockPos pos, BlockState state) {
+        if (!chunkLoaded(level, pos)) return false;
+        if (!level.getBlockState(pos).isAir()) return false;
+        return level.setBlock(pos, state, 3);
+    }
+
+    private void maybePlaceCampfire(ServerLevel level, BlockPos pos) {
+        if (pos == null || !chunkLoaded(level, pos)) return;
+        if (level.getBlockState(pos).is(BlockTags.CAMPFIRES)) return;
+        if (level.getBlockState(pos).isAir() && countLogs() > 0) {
+            placeIfAir(level, pos, Blocks.CAMPFIRE.defaultBlockState());
+        }
+    }
+
     private void buildHouse(ServerLevel level) {
         if (!canModifyWorld(level) || countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST) return;
         BlockPos spot = findFreeSpotNearHome(level, 20);
@@ -3148,6 +3162,7 @@ public class NpcEntity extends PathfinderMob {
         // smeraldi veri, transazione atomica, niente duplicazione.
         tryInternalTrade(level, cfg);
         tryCampChest(level);
+        tryCollectGifts(level);
         if (foodLevel >= 10 || countItem(Items.BREAD) > 0) return;
         BusinessData shop = EconomyService.nearestOpenSelling(
                 registry.businesses(), this.blockPosition(), Items.BREAD, 16.0 * 16.0);
@@ -3219,6 +3234,28 @@ public class NpcEntity extends PathfinderMob {
                 brain.recordOutcome("store", "chest", true, 0.4);
                 return;
             }
+        }
+    }
+
+    /** Doni del giocatore vicino al falo'/cassa: raccolti, depositati/usati,
+     *  grazie breve. Mai oggetti lontani dal campo, mai casse giocatore. */
+    private void tryCollectGifts(ServerLevel level) {
+        if (home == null || this.blockPosition().distSqr(home) > 144) return;
+        for (net.minecraft.world.entity.item.ItemEntity drop : level.getEntitiesOfClass(
+                net.minecraft.world.entity.item.ItemEntity.class,
+                new net.minecraft.world.phys.AABB(home).inflate(8))) {
+            if (!drop.isAlive() || drop.hasPickUpDelay()) continue;
+            ItemStack stack = drop.getItem();
+            if (stack.isEmpty()) continue;
+            addToInventory(stack.copy());
+            drop.discard();
+            brain.recordOutcome("gift", "player", true, 0.7);
+            Player player = level.getNearestPlayer(this, 16);
+            if (player != null) {
+                player.sendSystemMessage(Component.literal(
+                        "<" + family.fullName() + "> Grazie, ci serve davvero."));
+            }
+            return;
         }
     }
 
