@@ -67,6 +67,7 @@ import it.alex.npclife.brain.BaseKnowledge;
 import it.alex.npclife.brain.CombatPolicy;
 import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
+import it.alex.npclife.brain.SpatialMemory;
 import it.alex.npclife.brain.WaterNavigation;
 import it.alex.npclife.trade.TradeService;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -350,6 +351,23 @@ public class NpcEntity extends PathfinderMob {
     private int gateFailures = 0;
     private BlockPos cachedGatePos = null;
     private long nextGateScanTick = 0;
+    // Memoria spaziale separata (brain/SpatialMemory): viaggio in corso
+    // tracciato a briciole, rotta nota riusata a tappe, condivisione
+    // serale con la bacheca del campo. Tutto transiente: cio' che deve
+    // sopravvivere al reload e' in NpcSpatialMemory + bacheca SavedData.
+    private Vec3 journeyFinal = null;          // meta del viaggio tracciato
+    private int journeyDestPlaceId = -1;       // luogo noto di destinazione
+    private long journeyStartTick = 0;
+    private BlockPos lastTrailPos = null;      // ultima briciola campionata
+    private List<SpatialMemory.Waypoint> activeRouteWps = null; // rotta riusata
+    private int activeRouteIndex = 0;
+    private Vec3 activeRouteFinal = null;
+    private int activeRouteFromId = -1, activeRouteToId = -1;
+    private long activeRouteLegSince = 0;
+    private int activeRouteLegRetries = 0;
+    private boolean issuingRouteLeg = false;   // navigateTo di una tappa rotta
+    private long lastSpatialShareDay = -1;     // condivisione serale 1x/giorno
+    private long nextSpatialHomeRecordTick = 0;
     private BlockPos openedEntrancePos = null;
     private long openedEntranceTick = 0, lastApologyTick = -99999;
     // Obiettivo principale corrente (uno alla volta, anti-confusione).
@@ -618,6 +636,10 @@ public class NpcEntity extends PathfinderMob {
         }
         if (this.blockPosition().distSqr(caravanDest) <= 14 * 14) {
             stopNavigation();
+            // Arrivo commercio: posto registrato, strada percorsa imparata.
+            rememberSpatial(level, SpatialMemory.PlaceKind.TRADE, caravanDest,
+                    caravanDest, SpatialMemory.DETAIL_CAMP, 0.0, true);
+            finishSpatialJourney(level, true);
             TradeService.onArrived(level, this);
             return;
         }
@@ -1017,6 +1039,9 @@ public class NpcEntity extends PathfinderMob {
         if (found != null) {
             cachedGatePos = found.immutable();
             registry.setGate(camp, cachedGatePos);
+            rememberSpatial(level, SpatialMemory.PlaceKind.PORTAL, cachedGatePos,
+                    gateApproach(level, cachedGatePos, true),
+                    SpatialMemory.DETAIL_GATE, 0.0, true);
         }
         return cachedGatePos;
     }
@@ -1158,6 +1183,7 @@ public class NpcEntity extends PathfinderMob {
             if (gateFailures >= 3) {
                 gateRetryTick = now + 600;
                 gateFailures = 0;
+                failSpatialJourney(level);
                 cancelGateRoute();
                 stopNavigation();
                 return;
@@ -1233,6 +1259,462 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
+    // ================= Memoria spaziale separata =================
+    // Richiesta Alex 2026-12-19: pathfinding con memoria separata dove
+    // si memorizzano le strade prese; quando trovano qualcosa da fare
+    // registrano quel posto (mining, risorse, deposito...). Personale
+    // (NpcSpatialMemory in NBT) + bacheca del campo (SavedData): uno
+    // scopre, i compagni imparano. Le decisioni tornano ai posti noti
+    // prima di cercare a caso; le strade percorse con successo si
+    // riusano a tappe (waypoint/portali cancello-porta); fallimenti e
+    // posti vuoti si ricordano e si evitano. Query solo ai confini
+    // decisionali, mai per tick (a tick: una distanza e, se serve, una
+    // briciola). Logica pura e tetti in brain/SpatialMemory.
+
+    /** Campo di casa dal registro (per la bacheca), o null fuori campo. */
+    private CampRegistry.Camp homeCamp(ServerLevel level) {
+        return home == null ? null : CampRegistry.get(level).campNear(home, 2);
+    }
+
+    /** Luogo HOME personale (ancora delle rotte), creato/aggiornato con throttle. */
+    private SpatialMemory.Place spatialHomePlace(ServerLevel level) {
+        if (home == null) return null;
+        for (SpatialMemory.Place p : brain.spatial().placesOfKind(
+                SpatialMemory.PlaceKind.HOME)) {
+            if (Math.abs(p.x() - home.getX()) <= 10
+                    && Math.abs(p.z() - home.getZ()) <= 10) return p;
+        }
+        BlockPos spot = homeSpot(level);
+        return brain.spatial().rememberPlace(SpatialMemory.PlaceKind.HOME,
+                home.getX(), home.getY(), home.getZ(),
+                spot.getX(), spot.getY(), spot.getZ(), true,
+                SpatialMemory.DETAIL_CAMP, true, 0.0, 0.0, "");
+    }
+
+    /**
+     * Registra un luogo vissuto nella memoria personale e, se
+     * condivisibile, in bacheca campo (i compagni lo imparano).
+     * Ritorna il luogo personale.
+     */
+    private SpatialMemory.Place rememberSpatial(ServerLevel level,
+            SpatialMemory.PlaceKind kind, BlockPos pos, BlockPos stand,
+            int detail, double resourceEstimate, boolean share) {
+        if (pos == null) return null;
+        boolean knownBefore = brain.spatial().nearestPlace(
+                pos.getX(), pos.getZ(), 6) != null
+                && brain.spatial().placesOfKind(kind).stream().anyMatch(p ->
+                        p.detailCode() == detail
+                        && Math.abs(p.x() - pos.getX()) <= 6
+                        && Math.abs(p.z() - pos.getZ()) <= 6);
+        SpatialMemory.Place place = brain.spatial().rememberPlace(kind,
+                pos.getX(), pos.getY(), pos.getZ(),
+                stand == null ? pos.getX() : stand.getX(),
+                stand == null ? pos.getY() : stand.getY(),
+                stand == null ? pos.getZ() : stand.getZ(),
+                stand != null, detail, true, 0.0, resourceEstimate,
+                this.getUUID().toString());
+        if (place != null && !knownBefore) metrics.placesLearned++;
+        if (share && place != null) sharePlaceToBoard(level, place);
+        return place;
+    }
+
+    /** Scrive un luogo personale in bacheca (scopritore = questo NPC). */
+    private void sharePlaceToBoard(ServerLevel level, SpatialMemory.Place place) {
+        CampRegistry.Camp camp = homeCamp(level);
+        if (camp == null || place == null) return;
+        if (place.kind() == SpatialMemory.PlaceKind.HOME) {
+            camp.spatialBoard.rememberPlace(SpatialMemory.PlaceKind.HOME,
+                    camp.center.getX(), camp.center.getY(), camp.center.getZ(),
+                    place.goalX(), place.goalY(), place.goalZ(), place.hasStand(),
+                    SpatialMemory.DETAIL_CAMP, true, 0.0, 0.0, "");
+        } else {
+            camp.spatialBoard.importShared(place, this.getUUID().toString());
+        }
+        CampRegistry.get(level).spatialBoardChanged();
+    }
+
+    private double spatialPlaceScore(SpatialMemory.Place p) {
+        double d = Math.sqrt(Math.pow(p.goalX() + 0.5 - this.getX(), 2)
+                + Math.pow(p.goalZ() + 0.5 - this.getZ(), 2));
+        return p.strength() * 2.0
+                + Math.min(1.0, p.resourceEstimate() / 24.0) * 0.6
+                + Math.min(5, p.successes()) * 0.06
+                - p.danger() * 1.6 - p.emptyCount() * 0.3
+                - Math.min(4, p.failures()) * 0.12
+                - Math.log1p(d / 16.0) * 0.35;
+    }
+
+    /**
+     * Miglior posto noto di un tipo: personale contro bacheca campo.
+     * Se vince la bacheca (scoperta di un compagno), l'NPC lo impara
+     * nella sua memoria personale (raccontato: forza scalata) e lo usa.
+     */
+    private SpatialMemory.Place bestKnownPlace(ServerLevel level,
+            SpatialMemory.PlaceKind kind, int detail, double maxDistance) {
+        SpatialMemory.Place homePlace = spatialHomePlace(level);
+        SpatialMemory.Place personal = brain.spatial().bestPlace(kind, detail,
+                this.blockPosition().getX(), this.blockPosition().getZ(),
+                maxDistance, homePlace == null ? -1 : homePlace.id());
+        CampRegistry.Camp camp = homeCamp(level);
+        SpatialMemory.Place board = camp == null ? null
+                : camp.spatialBoard.bestPlace(kind, detail,
+                        this.blockPosition().getX(), this.blockPosition().getZ(),
+                        maxDistance);
+        if (board == null) return personal;
+        if (personal != null
+                && spatialPlaceScore(personal) >= spatialPlaceScore(board) - 0.15) {
+            return personal;
+        }
+        // Conoscenza dei compagni: imparala e usala.
+        brain.spatial().importShared(board, board.discoverer());
+        SpatialMemory.Place learned = brain.spatial().bestPlace(kind, detail,
+                this.blockPosition().getX(), this.blockPosition().getZ(),
+                maxDistance, homePlace == null ? -1 : homePlace.id());
+        return learned != null ? learned : personal;
+    }
+
+    /** Posto trovato vuoto/cambiato: indebolisci personale e bacheca. */
+    private void invalidateSpatialPlace(ServerLevel level,
+            SpatialMemory.PlaceKind kind, BlockPos pos, int detail) {
+        if (pos == null) return;
+        brain.spatial().markEmpty(kind, pos.getX(), pos.getZ(), detail);
+        CampRegistry.Camp camp = homeCamp(level);
+        if (camp != null) {
+            camp.spatialBoard.markEmpty(kind, pos.getX(), pos.getZ(), detail);
+            CampRegistry.get(level).spatialBoardChanged();
+        }
+    }
+
+    /** Condivisione serale al falo': personale -> bacheca, bacheca -> personale. */
+    private void shareSpatialEvening(ServerLevel level, long now) {
+        long today = level.getDayTime() / 24000L;
+        if (today == lastSpatialShareDay || home == null) return;
+        lastSpatialShareDay = today;
+        CampRegistry.Camp camp = homeCamp(level);
+        if (camp == null) return;
+        CampRegistry registry = CampRegistry.get(level);
+        registry.advanceSpatialBoard(camp, now);
+        spatialHomePlace(level);
+        for (SpatialMemory.Place p : brain.spatial().exportShareable(16)) {
+            camp.spatialBoard.importShared(p, this.getUUID().toString());
+        }
+        // Rotte personali -> bacheca (endpoint tradotti per tipo/posizione).
+        for (SpatialMemory.Route route : brain.spatial().exportRoutes()) {
+            if (route.familiarity() < 0.3 || route.waypoints().isEmpty()) continue;
+            Integer from = boardPlaceIdFor(camp, brain.spatial().placeById(route.fromId()));
+            Integer to = boardPlaceIdFor(camp, brain.spatial().placeById(route.toId()));
+            if (from != null && to != null) {
+                camp.spatialBoard.importRoute(from, to, route.waypoints(),
+                        route.familiarity());
+            }
+        }
+        registry.spatialBoardChanged();
+        int learned = 0;
+        SpatialMemory.PlaceKind learnedKind = null;
+        for (SpatialMemory.Place p : camp.spatialBoard.exportShareable(16)) {
+            if (this.getUUID().toString().equals(p.discoverer())) continue;
+            if (brain.spatial().importShared(p, p.discoverer())) {
+                learned++;
+                learnedKind = p.kind();
+            }
+        }
+        // Rotte bacheca -> personale.
+        for (SpatialMemory.Route route : camp.spatialBoard.exportRoutes()) {
+            if (route.familiarity() < 0.3 || route.waypoints().isEmpty()) continue;
+            Integer from = personalPlaceIdFor(camp.spatialBoard.placeById(route.fromId()));
+            Integer to = personalPlaceIdFor(camp.spatialBoard.placeById(route.toId()));
+            if (from != null && to != null) {
+                brain.spatial().importRoute(from, to, route.waypoints(),
+                        route.familiarity());
+            }
+        }
+        if (learned > 0) {
+            metrics.placesLearned += learned;
+            if (this.random.nextFloat() < 0.35f && !family.stage().isMinor()) {
+                String what = switch (learnedKind) {
+                    case WOOD -> "dove trovare legna buona";
+                    case MINING -> "un posto dove scavare pietra e minerali";
+                    case FOOD -> "dove raccogliere cibo";
+                    case WATER -> "dove si attraversa l'acqua";
+                    case STORAGE -> "dove sta il deposito";
+                    case DANGER -> "un posto da evitare";
+                    case TRADE -> "dove si commercia";
+                    default -> "una strada utile qui intorno";
+                };
+                announceNearby(level, "<" + family.fullName()
+                        + "> Mi hanno raccontato " + what + ".", 20);
+            }
+        }
+    }
+
+    private Integer boardPlaceIdFor(CampRegistry.Camp camp, SpatialMemory.Place personal) {
+        if (personal == null || personal.kind() == SpatialMemory.PlaceKind.BED) return null;
+        if (personal.kind() == SpatialMemory.PlaceKind.HOME) {
+            SpatialMemory.Place boardHome = camp.spatialBoard.rememberPlace(
+                    SpatialMemory.PlaceKind.HOME,
+                    camp.center.getX(), camp.center.getY(), camp.center.getZ(),
+                    personal.goalX(), personal.goalY(), personal.goalZ(),
+                    personal.hasStand(), SpatialMemory.DETAIL_CAMP,
+                    true, 0.0, 0.0, "");
+            return boardHome == null ? null : boardHome.id();
+        }
+        camp.spatialBoard.importShared(personal, this.getUUID().toString());
+        SpatialMemory.Place match = camp.spatialBoard.bestPlace(personal.kind(),
+                personal.detailCode(), personal.x(), personal.z(), 12);
+        return match == null ? null : match.id();
+    }
+
+    private Integer personalPlaceIdFor(SpatialMemory.Place board) {
+        if (board == null || board.kind() == SpatialMemory.PlaceKind.BED) return null;
+        if (board.kind() == SpatialMemory.PlaceKind.HOME) {
+            SpatialMemory.Place homePlace = home == null ? null
+                    : brain.spatial().placesOfKind(SpatialMemory.PlaceKind.HOME)
+                            .stream().findFirst().orElse(null);
+            return homePlace == null ? null : homePlace.id();
+        }
+        brain.spatial().importShared(board, board.discoverer());
+        SpatialMemory.Place match = brain.spatial().bestPlace(board.kind(),
+                board.detailCode(), board.x(), board.z(), 12);
+        return match == null ? null : match.id();
+    }
+
+    // --- Viaggio tracciato e rotta riusata ---
+
+    /**
+     * Nuova meta di navigazione: ancora il viaggio tra luoghi noti e,
+     * se esiste una rotta familiare verso la destinazione, inizia a
+     * seguirla a tappe. Ritorna true se una tappa di rotta e' gia'
+     * stata emessa (il chiamante non deve emettere la meta finale).
+     */
+    private boolean onSpatialNavigateTarget(ServerLevel level, Vec3 target,
+                                            double speed, boolean urgent) {
+        if (issuingRouteLeg) return false;
+        long now = level.getGameTime();
+        // Carovana: viaggio unico casa <-> campo commercio, tappe intermedie
+        // non riavviano la traccia (la strada intera si impara).
+        if (isCaravanTravelling() && caravanDest != null && caravanHome != null) {
+            if (journeyFinal == null
+                    || journeyFinal.distanceToSqr(Vec3.atCenterOf(caravanDest)) > 256.0) {
+                SpatialMemory.Place from = rememberSpatial(level,
+                        SpatialMemory.PlaceKind.TRADE, caravanHome, caravanHome,
+                        SpatialMemory.DETAIL_CAMP, 0.0, false);
+                SpatialMemory.Place to = rememberSpatial(level,
+                        SpatialMemory.PlaceKind.TRADE, caravanDest, caravanDest,
+                        SpatialMemory.DETAIL_CAMP, 0.0, false);
+                if (from != null && to != null && from.id() != to.id()) {
+                    brain.spatial().beginJourney(from.id(), to.id(),
+                            this.blockPosition().getX(), this.blockPosition().getY(),
+                            this.blockPosition().getZ());
+                    journeyFinal = Vec3.atCenterOf(caravanDest);
+                    journeyDestPlaceId = to.id();
+                    journeyStartTick = now;
+                    lastTrailPos = this.blockPosition();
+                }
+            }
+            return false;
+        }
+        if (activeRouteWps != null && activeRouteFinal != null
+                && target.distanceToSqr(activeRouteFinal) < 36.0) {
+            return true; // think ripete la meta finale: comanda la rotta
+        }
+        if (journeyFinal != null && target.distanceToSqr(journeyFinal) < 36.0) {
+            journeyFinal = target; // stessa meta, aggiustata
+            return false;
+        }
+        // Meta nuova: il viaggio precedente non concluso si abbandona
+        // senza punizione (priorita' cambiata, non strada fallita).
+        cancelRouteFollower();
+        brain.spatial().cancelJourney();
+        journeyFinal = target;
+        journeyStartTick = now;
+        lastTrailPos = this.blockPosition();
+        SpatialMemory.Place dest = brain.spatial().nearestPlace(
+                (int) Math.floor(target.x), (int) Math.floor(target.z), 6);
+        SpatialMemory.Place from = brain.spatial().nearestPlace(
+                this.blockPosition().getX(), this.blockPosition().getZ(), 9);
+        if (from == null && home != null
+                && this.blockPosition().distSqr(home) <= 144) {
+            from = spatialHomePlace(level);
+        }
+        journeyDestPlaceId = dest == null ? -1 : dest.id();
+        if (from == null || dest == null || from.id() == dest.id()) return false;
+        brain.spatial().beginJourney(from.id(), dest.id(),
+                this.blockPosition().getX(), this.blockPosition().getY(),
+                this.blockPosition().getZ());
+        // Riuso strada nota: solo viaggi veri (>12 blocchi), non urgenze
+        // (in fuga comanda l'A* locale e il riflesso, non l'abitudine).
+        double dist = Math.sqrt(this.position().distanceToSqr(target));
+        if (urgent || dist <= 12.0) return false;
+        SpatialMemory.Route route = brain.spatial().reusableRoute(
+                from.id(), dest.id(), 0.35);
+        if (route == null) return false;
+        List<SpatialMemory.Waypoint> wps = new ArrayList<>();
+        for (SpatialMemory.Waypoint wp : route.waypointsFrom(from.id())) {
+            double wpDist = Math.sqrt(Math.pow(wp.x() + 0.5 - this.getX(), 2)
+                    + Math.pow(wp.z() + 0.5 - this.getZ(), 2));
+            if (wpDist < 4.0) continue; // gia' passato/qui
+            wps.add(wp);
+        }
+        if (wps.isEmpty()) return false;
+        activeRouteWps = wps;
+        activeRouteIndex = 0;
+        activeRouteFinal = target;
+        activeRouteFromId = from.id();
+        activeRouteToId = dest.id();
+        activeRouteLegSince = now;
+        activeRouteLegRetries = 0;
+        metrics.routeReuses++;
+        issueRouteLeg(level, speed, urgent);
+        return true;
+    }
+
+    private void issueRouteLeg(ServerLevel level, double speed, boolean urgent) {
+        if (activeRouteWps == null || activeRouteIndex >= activeRouteWps.size()) return;
+        SpatialMemory.Waypoint wp = activeRouteWps.get(activeRouteIndex);
+        activeRouteLegSince = level.getGameTime();
+        issuingRouteLeg = true;
+        try {
+            navigateTo(wp.x() + 0.5, wp.y(), wp.z() + 0.5,
+                    Math.max(speed, 0.82), urgent);
+        } finally {
+            issuingRouteLeg = false;
+        }
+    }
+
+    private void cancelRouteFollower() {
+        activeRouteWps = null;
+        activeRouteFinal = null;
+        activeRouteIndex = 0;
+        activeRouteFromId = -1;
+        activeRouteToId = -1;
+    }
+
+    /** Viaggio fallito (incastro/timeout): la strada si ricorda e si evita. */
+    private void failSpatialJourney(ServerLevel level) {
+        if (brain.spatial().journeyActive()) {
+            brain.spatial().finishJourney(false);
+        }
+        cancelRouteFollower();
+        journeyFinal = null;
+        journeyDestPlaceId = -1;
+    }
+
+    /** Arrivo esplicito (carovana: arrivo a raggio, non sul punto). */
+    private void finishSpatialJourney(ServerLevel level, boolean success) {
+        if (brain.spatial().journeyActive()) {
+            SpatialMemory.Route route = brain.spatial().finishJourney(success);
+            if (success && route != null) shareRouteToBoard(level, route);
+        }
+        cancelRouteFollower();
+        journeyFinal = null;
+        journeyDestPlaceId = -1;
+    }
+
+    private void shareRouteToBoard(ServerLevel level, SpatialMemory.Route route) {
+        CampRegistry.Camp camp = homeCamp(level);
+        if (camp == null || route == null || route.waypoints().isEmpty()) return;
+        Integer from = boardPlaceIdFor(camp, brain.spatial().placeById(route.fromId()));
+        Integer to = boardPlaceIdFor(camp, brain.spatial().placeById(route.toId()));
+        if (from != null && to != null) {
+            camp.spatialBoard.importRoute(from, to, route.waypoints(),
+                    route.familiarity());
+            CampRegistry.get(level).spatialBoardChanged();
+        }
+    }
+
+    /**
+     * A tick: briciole della strada percorsa, avanzamento tappe della
+     * rotta riusata, arrivo (commit rotta + ritorno a posto noto).
+     * Costo O(1): distanze, niente scansioni.
+     */
+    private void tickSpatialJourney(ServerLevel level, long now) {
+        if (sleepingInBed || swimAction != WaterNavigation.SwimAction.NONE
+                || boatPhase != BOAT_PHASE_NONE || this.isPassenger()) {
+            cancelRouteFollower();
+            return;
+        }
+        // Briciole: ogni ~4 blocchi di spostamento vero.
+        if (brain.spatial().journeyActive() && lastTrailPos != null
+                && this.blockPosition().distSqr(lastTrailPos) >= 16) {
+            BlockPos feet = this.blockPosition();
+            boolean portal = (gatePosKnown != null
+                    && feet.distSqr(gatePosKnown) <= 6)
+                    || (openedEntrancePos != null
+                    && feet.distSqr(openedEntrancePos) <= 6)
+                    || (chunkLoaded(level, feet)
+                    && (level.getBlockState(feet).is(BlockTags.FENCE_GATES)
+                    || level.getBlockState(feet).getBlock() instanceof DoorBlock));
+            brain.spatial().addTrailPoint(feet.getX(), feet.getY(), feet.getZ(), portal);
+            lastTrailPos = feet;
+        }
+        // Rotta riusata: tappa raggiunta -> prossima; tappa bloccata ->
+        // un riprova, poi abbandono con fallimento ricordato e A* diretto.
+        if (activeRouteWps != null && activeRouteFinal != null) {
+            double finalDistSqr = Math.pow(activeRouteFinal.x - this.getX(), 2)
+                    + Math.pow(activeRouteFinal.z - this.getZ(), 2);
+            if (finalDistSqr <= 6.76) {
+                cancelRouteFollower(); // arrivato comunque: commit sotto
+            } else {
+            SpatialMemory.Waypoint wp = activeRouteWps.get(activeRouteIndex);
+            double wpDistSqr = Math.pow(wp.x() + 0.5 - this.getX(), 2)
+                    + Math.pow(wp.z() + 0.5 - this.getZ(), 2);
+            if (wpDistSqr <= 5.76) { // entro 2,4 blocchi
+                activeRouteIndex++;
+                activeRouteLegRetries = 0;
+                if (activeRouteIndex >= activeRouteWps.size()) {
+                    Vec3 finalTarget = activeRouteFinal;
+                    cancelRouteFollower();
+                    issuingRouteLeg = true;
+                    try {
+                        navigateTo(finalTarget.x, finalTarget.y, finalTarget.z,
+                                0.85, false);
+                    } finally {
+                        issuingRouteLeg = false;
+                    }
+                } else {
+                    issueRouteLeg(level, 0.85, false);
+                }
+            } else if (now - activeRouteLegSince > 400
+                    || (this.getNavigation().isDone()
+                    && now - activeRouteLegSince > 100 && wpDistSqr > 9.0)) {
+                if (activeRouteLegRetries < 1) {
+                    activeRouteLegRetries++;
+                    issueRouteLeg(level, 0.9, true);
+                } else {
+                    brain.spatial().recordRouteFailure(
+                            activeRouteFromId, activeRouteToId);
+                    Vec3 finalTarget = activeRouteFinal;
+                    cancelRouteFollower();
+                    issuingRouteLeg = true;
+                    try {
+                        navigateTo(finalTarget.x, finalTarget.y, finalTarget.z,
+                                0.85, false);
+                    } finally {
+                        issuingRouteLeg = false;
+                    }
+                }
+            }
+            return; // l'arrivo finale si valuta a rotta conclusa
+            }
+        }
+        // Arrivo alla meta del viaggio tracciato.
+        if (journeyFinal != null && !isCaravanTravelling()) {
+            double distSqr = Math.pow(journeyFinal.x - this.getX(), 2)
+                    + Math.pow(journeyFinal.z - this.getZ(), 2);
+            if (distSqr <= 6.76 && (this.getNavigation().isDone() || distSqr <= 3.24)) {
+                boolean knownDest = journeyDestPlaceId > 0;
+                long travelledTicks = now - journeyStartTick;
+                finishSpatialJourney(level, true);
+                if (knownDest && travelledTicks > 40) metrics.knownPlaceReturns++;
+            }
+        }
+    }
+
+    /** Riassunto debug memoria spaziale personale. */
+    public String spatialSummary() {
+        return brain.spatial().summary();
+    }
+
     // ================= Fluidita' movimento =================
     // Problema di partenza: ogni think (~10 tick) richiamava
     // navigation.moveTo anche a meta' invariata (casa, mining, inseguimento,
@@ -1277,6 +1759,13 @@ public class NpcEntity extends PathfinderMob {
                 && swimAction == WaterNavigation.SwimAction.NONE
                 && boatPhase == BOAT_PHASE_NONE && !this.isPassenger()
                 && !sleepingInBed) {
+            // Memoria spaziale: traccia il viaggio e, se la strada verso
+            // un luogo noto e' gia' stata percorsa con successo, la riusa
+            // a tappe (waypoint/portali) invece di affidarsi solo all'A*
+            // locale. True = tappa di rotta gia' emessa, niente altro.
+            if (onSpatialNavigateTarget(level, new Vec3(x, y, z), speed, urgent)) {
+                return true;
+            }
             Vec3 target = new Vec3(x, y, z);
             if (crossesHomeFence(target)) {
                 return startGateRoute(level, target, speed, urgent);
@@ -1377,6 +1866,7 @@ public class NpcEntity extends PathfinderMob {
      */
     private boolean navigateToEntity(Entity target, double speed, boolean urgent) {
         if (target == null) return false;
+        cancelRouteFollower(); // meta' mobile: la rotta a tappe non comanda piu'
         if (this.isPassenger() && this.getVehicle() instanceof Boat) return false;
         if (swimAction != WaterNavigation.SwimAction.NONE) {
             // Come navigateTo: in acqua comanda l'impegno di nuoto.
@@ -1570,6 +2060,7 @@ public class NpcEntity extends PathfinderMob {
         // (apprendimento), sceglie altro al prossimo think.
         brain.recordDanger(this.blockPosition(), 0.55);
         brain.recordOutcome("move", "blocked", false, 0.6);
+        failSpatialJourney(level0()); // strada fallita: ricordata ed evitata
         if (mineTarget != null) {
             blacklistMine(mineTarget, mineKind, now);
             clearMineTarget(level0());
@@ -1743,6 +2234,13 @@ public class NpcEntity extends PathfinderMob {
                 failures += place.failures() - place.successes();
             }
         }
+        for (SpatialMemory.Place place : brain.spatial().placesOfKind(
+                SpatialMemory.PlaceKind.WATER)) {
+            double dx = place.x() - this.getX(), dz = place.z() - this.getZ();
+            if (dx * dx + dz * dz <= 256.0 && place.failures() > place.successes()) {
+                failures += place.failures() - place.successes();
+            }
+        }
         return failures;
     }
 
@@ -1884,6 +2382,18 @@ public class NpcEntity extends PathfinderMob {
         brain.memory().rememberPlace(ExperienceMemory.PlaceKind.WATER,
                 here.getX(), here.getY(), here.getZ(), detail, success,
                 success ? 0.0 : 0.35, 0.0, "crossing");
+        // Memoria spaziale: posto di attraversamento acqua, condiviso
+        // in bacheca se riuscito (i compagni imparano dove si passa).
+        if (this.level() instanceof ServerLevel serverLevel) {
+            if (success) {
+                rememberSpatial(serverLevel, SpatialMemory.PlaceKind.WATER,
+                        here, here, SpatialMemory.DETAIL_CROSSING, width, true);
+            } else {
+                brain.spatial().recordFailureAt(SpatialMemory.PlaceKind.WATER,
+                        here.getX(), here.getY(), here.getZ(),
+                        SpatialMemory.DETAIL_CROSSING);
+            }
+        }
         if (!success && width >= 20.0) {
             brain.memory().recordEpisode(ExperienceMemory.EpisodeKind.LOST,
                     "water-crossing", here.getX(), here.getY(), here.getZ(),
@@ -2653,6 +3163,7 @@ public class NpcEntity extends PathfinderMob {
         tickWater(level, now);  // nuoto impegnato / ingresso in acqua / detour
         stuckWatchdog(now);
         tickGateRoute(level, now);
+        tickSpatialJourney(level, now); // briciole strada + arrivo + rotte riusate
         tickEntrances(level, now);
         tickHazardSafety(level, now);
         tickAnimAction(now); // scadenza posa/fine pasto anche tra un think e l'altro
@@ -2702,6 +3213,16 @@ public class NpcEntity extends PathfinderMob {
         long dayTime = level.getDayTime() % 24000L;
         boolean night = dayTime >= 13000 && dayTime < 23000;
         boolean evening = dayTime >= 11000 && dayTime < 13000;
+        // Memoria spaziale: ancora casa + decadimento bacheca col tempo
+        // vissuto del campo (throttle, niente catch-up).
+        if (now >= nextSpatialHomeRecordTick && home != null
+                && !isCaravanTravelling() && !migrating) {
+            nextSpatialHomeRecordTick = now + 2400;
+            SpatialMemory.Place homePlace = spatialHomePlace(level);
+            if (homePlace != null) sharePlaceToBoard(level, homePlace);
+            CampRegistry.Camp camp = homeCamp(level);
+            if (camp != null) CampRegistry.get(level).advanceSpatialBoard(camp, now);
+        }
 
         // Sveglia all'alba (o se viaggio/migrazione partono da fuori):
         // il sonno vero finisce qui, poi la cascata normale riprende.
@@ -2770,6 +3291,7 @@ public class NpcEntity extends PathfinderMob {
                     campNeedKind = "lana";
                 }
             }
+            shareSpatialEvening(level, now); // racconti al falo': posti e strade
             moveHome(level, 0.72);
             maybePlaceCampfire(level, home);
             return;
@@ -3128,6 +3650,8 @@ public class NpcEntity extends PathfinderMob {
             // Attraversare resta possibile quando la meta e' oltre l'acqua
             // (carovana/migrazione), non come passeggiata casuale nel lago.
             if (isFluidAt(level, x, y, z) || isFluidAt(level, x, y - 1, z)) continue;
+            // Posti pericolosi ricordati: la passeggiata li evita.
+            if (brain.spatial().dangerAt(x, z, 10) > 0.6) continue;
             if (!haveFallback) {
                 fallbackX = x; fallbackY = y; fallbackZ = z; haveFallback = true;
             }
@@ -3343,10 +3867,32 @@ public class NpcEntity extends PathfinderMob {
         long now = level.getGameTime();
         if (now < nextChestScanTick) return null;
         nextChestScanTick = now + 600;
+        // Deposito noto (proprio o dai compagni) prima di layout/scansione.
+        SpatialMemory.Place knownChest = bestKnownPlace(level,
+                SpatialMemory.PlaceKind.STORAGE, SpatialMemory.DETAIL_CHEST, 48);
+        if (knownChest != null) {
+            BlockPos knownPos = new BlockPos(knownChest.x(), knownChest.y(), knownChest.z());
+            if (chunkLoaded(level, knownPos)
+                    && level.getBlockEntity(knownPos)
+                            instanceof net.minecraft.world.level.block.entity.ChestBlockEntity) {
+                cachedChestPos = knownPos.immutable();
+                rememberSpatial(level, SpatialMemory.PlaceKind.STORAGE, cachedChestPos,
+                        findStandPos(level, cachedChestPos),
+                        SpatialMemory.DETAIL_CHEST, 0.0, true);
+                return cachedChestPos;
+            }
+            if (chunkLoaded(level, knownPos)) {
+                invalidateSpatialPlace(level, SpatialMemory.PlaceKind.STORAGE,
+                        knownPos, SpatialMemory.DETAIL_CHEST);
+            }
+        }
         BlockPos layout = home.offset(0, 0, -5);
         if (chunkLoaded(level, layout) && level.getBlockEntity(layout)
                 instanceof net.minecraft.world.level.block.entity.ChestBlockEntity) {
             cachedChestPos = layout.immutable();
+            rememberSpatial(level, SpatialMemory.PlaceKind.STORAGE, cachedChestPos,
+                    findStandPos(level, cachedChestPos),
+                    SpatialMemory.DETAIL_CHEST, 0.0, true);
             return cachedChestPos;
         }
         BlockPos best = null;
@@ -3363,6 +3909,11 @@ public class NpcEntity extends PathfinderMob {
             }
         }
         if (best != null) cachedChestPos = best.immutable();
+        if (cachedChestPos != null) {
+            rememberSpatial(level, SpatialMemory.PlaceKind.STORAGE, cachedChestPos,
+                    findStandPos(level, cachedChestPos),
+                    SpatialMemory.DETAIL_CHEST, 0.0, true);
+        }
         return cachedChestPos;
     }
 
@@ -3377,6 +3928,23 @@ public class NpcEntity extends PathfinderMob {
         long now = level.getGameTime();
         if (now < nextBenchScanTick) return null;
         nextBenchScanTick = now + 600;
+        SpatialMemory.Place knownBench = bestKnownPlace(level,
+                SpatialMemory.PlaceKind.WORK, SpatialMemory.DETAIL_BENCH, 48);
+        if (knownBench != null) {
+            BlockPos knownPos = new BlockPos(knownBench.x(), knownBench.y(), knownBench.z());
+            if (chunkLoaded(level, knownPos)
+                    && level.getBlockState(knownPos).is(Blocks.CRAFTING_TABLE)) {
+                cachedBenchPos = knownPos.immutable();
+                rememberSpatial(level, SpatialMemory.PlaceKind.WORK, cachedBenchPos,
+                        findStandPos(level, cachedBenchPos),
+                        SpatialMemory.DETAIL_BENCH, 0.0, true);
+                return cachedBenchPos;
+            }
+            if (chunkLoaded(level, knownPos)) {
+                invalidateSpatialPlace(level, SpatialMemory.PlaceKind.WORK,
+                        knownPos, SpatialMemory.DETAIL_BENCH);
+            }
+        }
         BlockPos layout = home.offset(3, 0, 2);
         if (chunkLoaded(level, layout)
                 && level.getBlockState(layout).is(Blocks.CRAFTING_TABLE)) {
@@ -3396,6 +3964,11 @@ public class NpcEntity extends PathfinderMob {
             }
         }
         if (best != null) cachedBenchPos = best.immutable();
+        if (cachedBenchPos != null) {
+            rememberSpatial(level, SpatialMemory.PlaceKind.WORK, cachedBenchPos,
+                    findStandPos(level, cachedBenchPos),
+                    SpatialMemory.DETAIL_BENCH, 0.0, true);
+        }
         return cachedBenchPos;
     }
 
@@ -3445,6 +4018,7 @@ public class NpcEntity extends PathfinderMob {
     private void tickRoutine(ServerLevel level, long now, boolean far) {
         if (routinePhase == ROUTINE_NONE) return;
         if (now > routineUntilTick) { // incastro: libera, riprovera' dopo
+            failSpatialJourney(level);
             if (routinePhase == ROUTINE_CHEST) chestCooldownTick = now + 600;
             if (routinePhase == ROUTINE_BENCH) benchCooldownTick = now + 600;
             if (routinePhase == ROUTINE_BUILD) nextBuildSessionTick = now + 300;
@@ -3748,6 +4322,10 @@ public class NpcEntity extends PathfinderMob {
             this.swing(InteractionHand.MAIN_HAND);
             setAnimAction(ANIM_WORK, 36);
             brain.recordOutcome("store", "chest", true, 0.4);
+            if (routineTarget != null) {
+                rememberSpatial(level, SpatialMemory.PlaceKind.STORAGE, routineTarget,
+                        routineStandPos, SpatialMemory.DETAIL_CHEST, moved, true);
+            }
         }
     }
 
@@ -4204,9 +4782,35 @@ public class NpcEntity extends PathfinderMob {
             BlockPos head = bedHeadAt(level, bedPos);
             if (head != null && !bedClaimedByOther(level, head)) {
                 bedPos = head;
+                boolean remembered = brain.spatial().placesOfKind(
+                        SpatialMemory.PlaceKind.BED).stream().anyMatch(p ->
+                        Math.abs(p.x() - bedPos.getX()) <= 2
+                        && Math.abs(p.z() - bedPos.getZ()) <= 2);
+                if (!remembered) {
+                    rememberSpatial(level, SpatialMemory.PlaceKind.BED, bedPos,
+                            findStandPos(level, bedPos), SpatialMemory.DETAIL_ANY,
+                            0.0, false);
+                }
                 return;
             }
+            // Letto distrutto/preso: il ricordo si invalida subito.
+            for (SpatialMemory.Place p : brain.spatial().placesOfKind(
+                    SpatialMemory.PlaceKind.BED)) {
+                if (Math.abs(p.x() - bedPos.getX()) <= 2
+                        && Math.abs(p.z() - bedPos.getZ()) <= 2) {
+                    brain.spatial().markGone(p.id());
+                }
+            }
             bedPos = null;
+        }
+        // Letto ricordato (mio posto) prima di layout/scansione.
+        for (SpatialMemory.Place p : brain.spatial().placesOfKind(
+                SpatialMemory.PlaceKind.BED)) {
+            BlockPos head = bedHeadAt(level, new BlockPos(p.x(), p.y(), p.z()));
+            if (head != null && !bedClaimedByOther(level, head)) {
+                bedPos = head;
+                return;
+            }
         }
         if (now < nextBedSearchTick) return;
         nextBedSearchTick = now + 200;
@@ -4278,6 +4882,8 @@ public class NpcEntity extends PathfinderMob {
                     .setValue(BedBlock.PART, BedPart.HEAD)
                     .setValue(BedBlock.FACING, Direction.NORTH), 3);
             bedPos = head.immutable();
+            rememberSpatial(level, SpatialMemory.PlaceKind.BED, bedPos,
+                    foot, SpatialMemory.DETAIL_ANY, 0.0, false);
             workAt(head, 40);
             announceNearby(level, "<" + family.fullName()
                     + "> Mi sono fatto un letto vero.", 32);
@@ -4496,12 +5102,21 @@ public class NpcEntity extends PathfinderMob {
                 BlockState state = level.getBlockState(pos);
                 if (state.is(Blocks.FURNACE) || state.is(Blocks.SMOKER)) {
                     cachedCookPos = pos.immutable();
+                    rememberSpatial(level, SpatialMemory.PlaceKind.WORK, cachedCookPos,
+                            findStandPos(level, cachedCookPos),
+                            SpatialMemory.DETAIL_COOK, 0.0, true);
                     return cachedCookPos;
                 }
             }
         }
         BlockPos fire = findCampfireNearHome(level);
-        if (fire != null) { cachedCookPos = fire.immutable(); return cachedCookPos; }
+        if (fire != null) {
+            cachedCookPos = fire.immutable();
+            rememberSpatial(level, SpatialMemory.PlaceKind.WORK, cachedCookPos,
+                    findStandPos(level, cachedCookPos),
+                    SpatialMemory.DETAIL_COOK, 0.0, true);
+            return cachedCookPos;
+        }
         if (chunkLoaded(level, home)
                 && level.getBlockState(home).is(BlockTags.CAMPFIRES)) {
             cachedCookPos = home.immutable();
@@ -4671,6 +5286,56 @@ public class NpcEntity extends PathfinderMob {
         return true;
     }
 
+    /** Raccoglie a un posto cibo (noto o scansionato) e lo registra. */
+    private boolean harvestAt(ServerLevel level, BlockPos pos, BlockState state) {
+        long now = level.getGameTime();
+        if (state.getBlock() instanceof net.minecraft.world.level.block.CropBlock crop
+                && crop.isMaxAge(state)) {
+            if (!canModifyWorld(level)) return false;
+            navigateTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.8, false);
+            if (this.distanceToSqr(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5) > 9) {
+                return true; // ci sta andando
+            }
+            level.destroyBlock(pos, true, this);
+            workAt(pos, 36);
+            pendingCollectUntilTick = now + 15;
+            Item seed = state.is(Blocks.WHEAT) ? Items.WHEAT_SEEDS
+                    : state.is(Blocks.CARROTS) ? Items.CARROT
+                    : state.is(Blocks.POTATOES) ? Items.POTATO
+                    : state.is(Blocks.BEETROOTS) ? Items.BEETROOT_SEEDS : null;
+            BlockState replant = state.is(Blocks.WHEAT) ? Blocks.WHEAT.defaultBlockState()
+                    : state.is(Blocks.CARROTS) ? Blocks.CARROTS.defaultBlockState()
+                    : state.is(Blocks.POTATOES) ? Blocks.POTATOES.defaultBlockState()
+                    : state.is(Blocks.BEETROOTS) ? Blocks.BEETROOTS.defaultBlockState() : null;
+            if (seed != null && replant != null && countItem(seed) > 0
+                    && level.getBlockState(pos.below()).is(Blocks.FARMLAND)
+                    && consumeItem(seed, 1)) {
+                level.setBlock(pos, replant, 3);
+            }
+            brain.recordOutcome("harvest", "food", true, 0.6);
+            rememberSpatial(level, SpatialMemory.PlaceKind.FOOD, pos, pos,
+                    SpatialMemory.DETAIL_CROP, 4.0, true);
+            return true;
+        }
+        if (state.is(Blocks.SWEET_BERRY_BUSH)
+                && state.getValue(net.minecraft.world.level.block.SweetBerryBushBlock.AGE) >= 2) {
+            navigateTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.8, false);
+            if (this.distanceToSqr(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5) > 9) {
+                return true;
+            }
+            int berries = 2 + this.random.nextInt(2);
+            addOrDrop(new ItemStack(Items.SWEET_BERRIES, berries));
+            level.setBlock(pos, state.setValue(
+                    net.minecraft.world.level.block.SweetBerryBushBlock.AGE, 1), 3);
+            workAt(pos, 36);
+            brain.recordOutcome("harvest", "berries", true, 0.5);
+            rememberSpatial(level, SpatialMemory.PlaceKind.FOOD, pos, pos,
+                    SpatialMemory.DETAIL_BERRY, 3.0, true);
+            return true;
+        }
+        return false;
+    }
+
     /**
      * Raccolta orto/bacche: colture mature vicino a casa (grano, carote,
      * patate, barbabietole), bacche mature, ripianta semi veri. Uova e
@@ -4679,50 +5344,38 @@ public class NpcEntity extends PathfinderMob {
     private boolean tickHarvest(ServerLevel level, long now) {
         if (home == null || now < nextHarvestTick) return false;
         nextHarvestTick = now + 400 + this.random.nextInt(400);
+        // Posti cibo noti prima della scansione: se maturi si va li',
+        // se spariti il ricordo si indebolisce, se immaturi si aspetta.
+        for (SpatialMemory.Place p : brain.spatial().placesOfKind(
+                SpatialMemory.PlaceKind.FOOD)) {
+            BlockPos pos = new BlockPos(p.x(), p.y(), p.z());
+            if (!chunkLoaded(level, pos) || pos.distSqr(home) > 400) continue;
+            BlockState state = level.getBlockState(pos);
+            boolean crop = state.getBlock()
+                    instanceof net.minecraft.world.level.block.CropBlock;
+            boolean berry = state.is(Blocks.SWEET_BERRY_BUSH);
+            if (!crop && !berry) {
+                invalidateSpatialPlace(level, SpatialMemory.PlaceKind.FOOD,
+                        pos, p.detailCode());
+                continue;
+            }
+            boolean mature = crop
+                    ? ((net.minecraft.world.level.block.CropBlock) state.getBlock())
+                            .isMaxAge(state)
+                    : state.getValue(net.minecraft.world.level.block.SweetBerryBushBlock.AGE) >= 2;
+            if (mature && harvestAt(level, pos, state)) return true;
+        }
         for (int dx = -10; dx <= 10; dx++) for (int dz = -10; dz <= 10; dz++) {
             for (int dy = -1; dy <= 1; dy++) {
                 BlockPos pos = home.offset(dx, dy, dz);
                 if (!chunkLoaded(level, pos)) continue;
                 BlockState state = level.getBlockState(pos);
-                if (state.getBlock() instanceof net.minecraft.world.level.block.CropBlock crop
-                        && crop.isMaxAge(state)) {
-                    if (!canModifyWorld(level)) return false;
-                    navigateTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.8, false);
-                    if (this.distanceToSqr(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5) > 9) {
-                        return true; // ci sta andando
-                    }
-                    level.destroyBlock(pos, true, this);
-                    workAt(pos, 36);
-                    pendingCollectUntilTick = now + 15;
-                    // Ripianta subito se ha il seme giusto.
-                    Item seed = state.is(Blocks.WHEAT) ? Items.WHEAT_SEEDS
-                            : state.is(Blocks.CARROTS) ? Items.CARROT
-                            : state.is(Blocks.POTATOES) ? Items.POTATO
-                            : state.is(Blocks.BEETROOTS) ? Items.BEETROOT_SEEDS : null;
-                    BlockState replant = state.is(Blocks.WHEAT) ? Blocks.WHEAT.defaultBlockState()
-                            : state.is(Blocks.CARROTS) ? Blocks.CARROTS.defaultBlockState()
-                            : state.is(Blocks.POTATOES) ? Blocks.POTATOES.defaultBlockState()
-                            : state.is(Blocks.BEETROOTS) ? Blocks.BEETROOTS.defaultBlockState() : null;
-                    if (seed != null && replant != null && countItem(seed) > 0
-                            && level.getBlockState(pos.below()).is(Blocks.FARMLAND)
-                            && consumeItem(seed, 1)) {
-                        level.setBlock(pos, replant, 3);
-                    }
-                    brain.recordOutcome("harvest", "food", true, 0.6);
-                    return true;
-                }
-                if (state.is(Blocks.SWEET_BERRY_BUSH)
-                        && state.getValue(net.minecraft.world.level.block.SweetBerryBushBlock.AGE) >= 2) {
-                    navigateTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.8, false);
-                    if (this.distanceToSqr(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5) > 9) {
-                        return true;
-                    }
-                    int berries = 2 + this.random.nextInt(2);
-                    addOrDrop(new ItemStack(Items.SWEET_BERRIES, berries));
-                    level.setBlock(pos, state.setValue(
-                            net.minecraft.world.level.block.SweetBerryBushBlock.AGE, 1), 3);
-                    workAt(pos, 36);
-                    brain.recordOutcome("harvest", "berries", true, 0.5);
+                boolean matureCrop = state.getBlock()
+                        instanceof net.minecraft.world.level.block.CropBlock crop
+                        && crop.isMaxAge(state);
+                boolean matureBerry = state.is(Blocks.SWEET_BERRY_BUSH)
+                        && state.getValue(net.minecraft.world.level.block.SweetBerryBushBlock.AGE) >= 2;
+                if ((matureCrop || matureBerry) && harvestAt(level, pos, state)) {
                     return true;
                 }
             }
@@ -5856,6 +6509,117 @@ public class NpcEntity extends PathfinderMob {
         return best;
     }
 
+    /** Dettaglio spaziale dal blocco vero minato (legno/pietra/carbone/ferro). */
+    private int spatialDetailForBlock(ServerLevel level, BlockPos pos, String kind) {
+        if ("log".equals(kind)) return SpatialMemory.DETAIL_LOG;
+        BlockState state = level.getBlockState(pos);
+        if (state.is(Blocks.COAL_ORE)) return SpatialMemory.DETAIL_COAL;
+        if (state.is(Blocks.IRON_ORE)) return SpatialMemory.DETAIL_IRON;
+        return SpatialMemory.DETAIL_STONE;
+    }
+
+    /** Stima risorsa rimasta intorno a un posto (scan piccolo, cappato). */
+    private double estimateResourceAround(ServerLevel level, BlockPos center, String kind) {
+        int count = 0;
+        for (int dx = -3; dx <= 3 && count < 24; dx++) {
+            for (int dz = -3; dz <= 3 && count < 24; dz++) {
+                for (int dy = -2; dy <= 3 && count < 24; dy++) {
+                    BlockPos pos = center.offset(dx, dy, dz);
+                    if (chunkLoaded(level, pos) && isValidMineTarget(level, pos, kind)) {
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Mining al posto noto: valida blocchi veri intorno al ricordo
+     * (raggio 6), stand+path come la ricerca casuale. Se l'area e'
+     * caricata e vuota, il ricordo si indebolisce (vuoto/esaurito) e
+     * si passa alla ricerca casuale: niente inseguimento di fantasmi.
+     */
+    private boolean tryStartMiningAtKnownPlace(ServerLevel level, String kind, long now) {
+        SpatialMemory.PlaceKind placeKind = "log".equals(kind)
+                ? SpatialMemory.PlaceKind.WOOD : SpatialMemory.PlaceKind.MINING;
+        int detail = "log".equals(kind) ? SpatialMemory.DETAIL_LOG
+                : SpatialMemory.DETAIL_ANY;
+        SpatialMemory.Place known = bestKnownPlace(level, placeKind, detail, 64);
+        if (known == null) return false;
+        BlockPos center = new BlockPos(known.x(), known.y(), known.z());
+        if (!chunkLoaded(level, center)) return false; // ignoto, non vuoto
+        List<BlockPos> candidates = new ArrayList<>();
+        boolean allLoaded = true;
+        outer:
+        for (int dx = -6; dx <= 6; dx++) {
+            for (int dz = -6; dz <= 6; dz++) {
+                int x = center.getX() + dx, z = center.getZ() + dz;
+                if (!chunkLoaded(level, x, z)) { allLoaded = false; continue; }
+                for (int dy = -4; dy <= 6; dy++) {
+                    BlockPos pos = new BlockPos(x, center.getY() + dy, z);
+                    if (!isValidMineTarget(level, pos, kind)) continue;
+                    if (kind.equals("stone")) {
+                        boolean exposed = level.getBlockState(pos.above()).isAir();
+                        if (!exposed) {
+                            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                                if (level.getBlockState(pos.relative(dir)).isAir()) {
+                                    exposed = true; break;
+                                }
+                            }
+                        }
+                        if (!exposed || !hasPickaxeFor(level.getBlockState(pos))) continue;
+                    }
+                    if (!mineBlacklisted(pos, kind, now)
+                            && brain.spatial().dangerAt(x, z, 8) <= 0.65
+                            && !candidates.contains(pos)) {
+                        candidates.add(pos);
+                        if (candidates.size() >= 24) break outer;
+                    }
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            if (allLoaded) {
+                invalidateSpatialPlace(level, placeKind, center,
+                        known.detailCode());
+            }
+            return false;
+        }
+        candidates.sort(Comparator.comparingDouble(c -> c.distSqr(this.blockPosition())));
+        int pathChecks = 0;
+        for (BlockPos cand : candidates) {
+            if (pathChecks >= 3) break;
+            BlockPos stand = findStandPos(level, cand);
+            if (stand == null) { blacklistMine(cand, kind, now); continue; }
+            pathChecks++;
+            var path = this.getNavigation().createPath(stand, 0);
+            boolean reachable = path != null && path.canReach();
+            if (!reachable && insideHomeFence(this.blockPosition())
+                    && !insideHomeFence(stand)) {
+                BlockPos gate = resolveCampGate(level, now);
+                BlockPos approach = gate == null ? null : gateApproach(level, gate, true);
+                if (approach != null) {
+                    var gatePath = this.getNavigation().createPath(approach, 0);
+                    reachable = gatePath != null && gatePath.canReach();
+                }
+            }
+            if (!reachable) { blacklistMine(cand, kind, now); continue; }
+            mineTarget = cand.immutable();
+            mineStandPos = stand.immutable();
+            mineKind = kind;
+            mineStartTick = now;
+            mineProgress = 0;
+            mineActiveTicks = 0;
+            mineStuckSince = -1;
+            lastMineTick = -1;
+            equipToolFor(kind);
+            metrics.knownPlaceReturns++;
+            return true;
+        }
+        return false;
+    }
+
     /**
      * Cerca un blocco da minare: candidati raccolti e ordinati per distanza,
      * validati con stand+LOS+path (max 3 path check), blacklist dei fallimenti.
@@ -5865,6 +6629,9 @@ public class NpcEntity extends PathfinderMob {
     private boolean startMining(ServerLevel level, String kind) {
         if (!canModifyWorld(level)) return false;
         long now = level.getGameTime();
+        // Memoria spaziale: torna al posto di mining/legno noto (proprio
+        // o imparato dai compagni) prima di cercare a caso.
+        if (tryStartMiningAtKnownPlace(level, kind, now)) return true;
         List<BlockPos> candidates = new ArrayList<>();
         for (int i = 0; i < 240 && candidates.size() < 12; i++) {
             int x = home.getX() + this.random.nextInt(41) - 20;
@@ -5894,7 +6661,8 @@ public class NpcEntity extends PathfinderMob {
                 }
             }
             if (candidate != null && !mineBlacklisted(candidate, kind, now)
-                    && !candidates.contains(candidate)) {
+                    && !candidates.contains(candidate)
+                    && brain.spatial().dangerAt(candidate.getX(), candidate.getZ(), 8) <= 0.65) {
                 candidates.add(candidate);
             }
         }
@@ -5931,6 +6699,20 @@ public class NpcEntity extends PathfinderMob {
         return false;
     }
 
+    /** Fallimento mining: ricordo del posto indebolito personale+bacheca. */
+    private void recordMineFailure(ServerLevel level, BlockPos target, String kind) {
+        int detail = spatialDetailForBlock(level, target, kind);
+        brain.recordMined(target, null, detail, 0.0, false,
+                this.getUUID().toString());
+        CampRegistry.Camp camp = homeCamp(level);
+        if (camp != null) {
+            camp.spatialBoard.markEmpty(
+                    NpcBrainComponent.spatialKindForDetail(detail),
+                    target.getX(), target.getZ(), detail);
+            CampRegistry.get(level).spatialBoardChanged();
+        }
+    }
+
     /**
      * Mining vero: va allo stand validato, colpisce con velocita' utensile
      * vera e tempo trascorso, crepe visive, abbandono rapido se fermo fuori
@@ -5941,10 +6723,17 @@ public class NpcEntity extends PathfinderMob {
         mineActiveTicks += 10;
         if (mineActiveTicks > (isPreDiscoverySlow() ? 6000 : 1200)) {
             blacklistMine(mineTarget, mineKind, now);
-            brain.recordResource(mineTarget, mineKind, false);
+            recordMineFailure(level, mineTarget, mineKind);
+            failSpatialJourney(level);
             clearMineTarget(level); return;
         }
         if (!isValidMineTarget(level, mineTarget, mineKind)) {
+            // Posto cambiato/esaurito (minato da altri, blocco via):
+            // il ricordo del posto si indebolisce, non si insegue.
+            invalidateSpatialPlace(level,
+                    "log".equals(mineKind) ? SpatialMemory.PlaceKind.WOOD
+                            : SpatialMemory.PlaceKind.MINING,
+                    mineTarget, spatialDetailForBlock(level, mineTarget, mineKind));
             clearMineTarget(level); return;
         }
         BlockState state = level.getBlockState(mineTarget);
@@ -5972,7 +6761,8 @@ public class NpcEntity extends PathfinderMob {
                 if (mineStuckSince < 0) mineStuckSince = now;
                 else if (now - mineStuckSince > 100) { // 5s fermo fuori portata: basta
                     blacklistMine(mineTarget, mineKind, now);
-                    brain.recordResource(mineTarget, mineKind, false);
+                    recordMineFailure(level, mineTarget, mineKind);
+                    failSpatialJourney(level);
                     clearMineTarget(level);
                 }
             } else {
@@ -5998,9 +6788,15 @@ public class NpcEntity extends PathfinderMob {
             BlockPos stand = mineStandPos;
             clearMineTarget(level);
             if (isValidMineTarget(level, target, kind)) {
+                int detail = spatialDetailForBlock(level, target, kind);
                 level.destroyBlock(target, true, this);
                 metrics.blocksBroken++;
-                brain.recordResource(target, kind, true);
+                // Quel posto diventa "posto di mining/legno" ricordato
+                // (con stima di quanto resta) e condiviso in bacheca.
+                SpatialMemory.Place minedPlace = brain.recordMined(target, stand,
+                        detail, estimateResourceAround(level, target, kind),
+                        true, this.getUUID().toString());
+                if (minedPlace != null) sharePlaceToBoard(level, minedPlace);
                 damageToolInHand();
                 // Fame da lavoro: -1 ogni 4 blocchi minati, non a ogni blocco.
                 if (++minedSinceMeal >= 4) {
@@ -6947,6 +7743,11 @@ public class NpcEntity extends PathfinderMob {
         if (EconomyService.npcCustomerBuy(economyData, shop, bread, level.getDayTime(), cfg)) {
             addToInventory(new ItemStack(Items.BREAD, bread.bundleSize));
             registry.businessChanged();
+            if (shop.shopPos != null) {
+                rememberSpatial(level, SpatialMemory.PlaceKind.TRADE, shop.shopPos,
+                        findStandPos(level, shop.shopPos),
+                        SpatialMemory.DETAIL_SHOP, 0.0, true);
+            }
         }
     }
 
@@ -7142,6 +7943,9 @@ public class NpcEntity extends PathfinderMob {
             String need = "Faccio il " + jobLabel() + " qui al campo. "
                     + (foodLevel < 10 ? "A dire il vero ho una fame che non ci vedo. "
                     : countLogs() < 4 ? "Mi servirebbe legno, qui intorno scarseggia. "
+                    : brain.spatial().countOfKind(SpatialMemory.PlaceKind.WOOD)
+                            + brain.spatial().countOfKind(SpatialMemory.PlaceKind.MINING) > 0
+                        ? "So dove trovare legno e pietra qui intorno, ci torno quando serve. "
                     : "Qui ce la caviamo, un giorno alla volta. ");
             player.sendSystemMessage(Component.literal(
                     "<" + family.fullName() + "> " + opening + need
@@ -7166,6 +7970,10 @@ public class NpcEntity extends PathfinderMob {
         tag.putLong("NpcMetricDeposited", metrics.itemsDeposited);
         tag.putLong("NpcMetricWithdrawn", metrics.itemsWithdrawn);
         tag.putLong("NpcMetricCrafted", metrics.itemsCrafted);
+        tag.putLong("NpcMetricPlaces", metrics.placesLearned);
+        tag.putLong("NpcMetricReturns", metrics.knownPlaceReturns);
+        tag.putLong("NpcMetricRoutes", metrics.routeReuses);
+        tag.putLong("NpcSpatialShareDay", lastSpatialShareDay);
         tag.putString("NpcObjective", objectiveFocusId);
         tag.putString("NpcObjectiveTask", objectiveTask);
         tag.putInt("NpcHouses", housesBuilt);
@@ -7268,6 +8076,11 @@ public class NpcEntity extends PathfinderMob {
         metrics.itemsDeposited = Math.max(0, tag.getLong("NpcMetricDeposited"));
         metrics.itemsWithdrawn = Math.max(0, tag.getLong("NpcMetricWithdrawn"));
         metrics.itemsCrafted = Math.max(0, tag.getLong("NpcMetricCrafted"));
+        metrics.placesLearned = Math.max(0, tag.getLong("NpcMetricPlaces"));
+        metrics.knownPlaceReturns = Math.max(0, tag.getLong("NpcMetricReturns"));
+        metrics.routeReuses = Math.max(0, tag.getLong("NpcMetricRoutes"));
+        lastSpatialShareDay = tag.contains("NpcSpatialShareDay")
+                ? tag.getLong("NpcSpatialShareDay") : -1;
         objectiveFocusId = tag.getString("NpcObjective");
         objectiveTask = tag.getString("NpcObjectiveTask");
         housesBuilt = Math.max(0, Math.min(100000, tag.getInt("NpcHouses")));

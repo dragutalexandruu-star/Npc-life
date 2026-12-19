@@ -1,5 +1,6 @@
 package it.alex.npclife;
 
+import it.alex.npclife.brain.SpatialMemory;
 import it.alex.npclife.culture.CultureProfile;
 import it.alex.npclife.economy.BusinessData;
 import it.alex.npclife.economy.EconomyService;
@@ -68,6 +69,16 @@ public class CampRegistry extends SavedData {
         public BlockPos gatePos = null;
         /** Claim letti persistenti: UUID NPC -> testa letto. Capacita' 2 (coppia). */
         public final java.util.Map<UUID, BlockPos> bedClaims = new java.util.LinkedHashMap<>();
+        /** Bacheca spaziale del campo (memoria separata condivisa, richiesta
+         *  Alex 2026-12-19): luoghi tipizzati scoperti dai compagni (mining,
+         *  legno, cibo, acqua, deposito, pericolo, commercio, portali) e
+         *  rotte percorse. Tag NBT "SpatialBoard" nel campo: assente nei
+         *  mondi precedenti = bacheca vuota, downgrade ignora il tag. */
+        public SpatialMemory spatialBoard = new SpatialMemory(SpatialMemory.Caps.campBoard());
+        /** Ultimo tick di avanzamento decadimento bacheca (transiente):
+         *  il tempo della bacheca avanza solo mentre qualcuno del campo
+         *  vive a chunk caricati, con delta cappato: niente catch-up. */
+        public long spatialBoardLastAdvanceTick = -1;
 
         Camp(BlockPos center, boolean discovered, boolean forced, boolean pregenerated,
              long createdGameTime, long lastDiscoveredGameTime) {
@@ -174,6 +185,29 @@ public class CampRegistry extends SavedData {
 
     /** Da chiamare dopo ogni mutazione culturale di un campo (profilo/cronaca/festa). */
     public void cultureChanged() { setDirty(); }
+
+    /** Da chiamare dopo ogni mutazione della bacheca spaziale di un campo. */
+    public void spatialBoardChanged() { setDirty(); }
+
+    /**
+     * Avanza il decadimento della bacheca col tempo vissuto del campo:
+     * chiamato dai pensieri degli NPC del campo (chunk caricati), delta
+     * cappato a 400 tick per chiamata cosi' un campo rimasto scaricato
+     * a lungo non decade di colpo al ritorno (niente catch-up).
+     */
+    public void advanceSpatialBoard(Camp camp, long nowTick) {
+        if (camp == null) return;
+        if (camp.spatialBoardLastAdvanceTick < 0) {
+            camp.spatialBoardLastAdvanceTick = nowTick;
+            return;
+        }
+        long delta = Math.max(0, Math.min(400, nowTick - camp.spatialBoardLastAdvanceTick));
+        if (delta < 20) return;
+        camp.spatialBoardLastAdvanceTick = nowTick;
+        if (camp.spatialBoard.placeCount() == 0 && camp.spatialBoard.routeCount() == 0) return;
+        camp.spatialBoard.advanceLivedDays(delta / 24000.0);
+        if (delta >= 100) setDirty();
+    }
 
     public static CampRegistry get(ServerLevel level) {
         // Registro unico overworld: NPC in Nether/End non creano registri vuoti.
@@ -420,6 +454,9 @@ public class CampRegistry extends SavedData {
                 claims.add(cl);
             }
             c.put("BedClaims", claims);
+            if (camp.spatialBoard.placeCount() > 0 || camp.spatialBoard.routeCount() > 0) {
+                c.put("SpatialBoard", BrainNbt.toTag(camp.spatialBoard.toMap()));
+            }
             list.add(c);
         }
         tag.put("Camps", list);
@@ -467,6 +504,12 @@ public class CampRegistry extends SavedData {
             }
             if (c.contains("GateX")) camp.gatePos = new BlockPos(
                     c.getInt("GateX"), c.getInt("GateY"), c.getInt("GateZ"));
+            // Bacheca spaziale: tag assente (mondi precedenti) = vuota.
+            if (c.contains("SpatialBoard", Tag.TAG_COMPOUND)) {
+                camp.spatialBoard = SpatialMemory.fromMap(
+                        BrainNbt.fromTag(c.getCompound("SpatialBoard")),
+                        SpatialMemory.Caps.campBoard());
+            }
             ListTag claims = c.getList("BedClaims", Tag.TAG_COMPOUND);
             for (int j = 0; j < Math.min(claims.size(), 128); j++) {
                 CompoundTag cl = claims.getCompound(j);
@@ -491,6 +534,10 @@ public class CampRegistry extends SavedData {
                     duplicate.culture = camp.culture;
                 }
                 if (duplicate.gatePos == null) duplicate.gatePos = camp.gatePos;
+                if (duplicate.spatialBoard.placeCount() == 0
+                        && camp.spatialBoard.placeCount() > 0) {
+                    duplicate.spatialBoard = camp.spatialBoard;
+                }
                 camp.bedClaims.forEach(duplicate.bedClaims::putIfAbsent);
             }
         }

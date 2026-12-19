@@ -136,7 +136,8 @@ public class NpcLifeMod implements ModInitializer {
                                     for (var camp : registry.camps()) {
                                         sb.append(" | centro=").append(camp.center.toShortString())
                                           .append(" gate=").append(camp.gatePos == null ? "?" : camp.gatePos.toShortString())
-                                          .append(" lettiClaim=").append(camp.bedClaims.size());
+                                          .append(" lettiClaim=").append(camp.bedClaims.size())
+                                          .append(" bacheca[").append(camp.spatialBoard.summary().replace('=', ':')).append("]");
                                     }
                                     boolean auditShown = false;
                                     for (NpcEntity npc : level.getEntitiesOfClass(NpcEntity.class,
@@ -150,7 +151,8 @@ public class NpcLifeMod implements ModInitializer {
                                           .append(" incarico=").append(npc.objectiveTask())
                                           .append(" letto=").append(npc.bedPosition() == null ? "-" : npc.bedPosition().toShortString())
                                           .append(" posa=").append(npc.getPose())
-                                          .append(" tick=").append(npc.ticksAlive).append(" azioni=").append(npc.metrics.summary());
+                                          .append(" tick=").append(npc.ticksAlive).append(" azioni=").append(npc.metrics.summary())
+                                          .append(" memoria[").append(npc.spatialSummary().replace('=', ':')).append("]");
                                     }
                                     String msg = sb.toString();
                                     context.getSource().sendSuccess(() -> Component.literal(msg), false);

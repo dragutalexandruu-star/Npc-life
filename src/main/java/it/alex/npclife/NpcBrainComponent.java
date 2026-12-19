@@ -5,6 +5,7 @@ import it.alex.npclife.brain.DecisionContext;
 import it.alex.npclife.brain.DecisionEngine;
 import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
+import it.alex.npclife.brain.SpatialMemory;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 
@@ -23,6 +24,10 @@ import java.util.UUID;
 final class NpcBrainComponent {
     private DecisionEngine engine = new DecisionEngine();
     private ExperienceMemory memory = new ExperienceMemory();
+    /** Memoria spaziale separata: strade percorse e posti tipizzati
+     *  (mining, legno, cibo, acqua, deposito, letto, pericolo,
+     *  commercio, portali). Vedi brain/SpatialMemory. */
+    private SpatialMemory spatial = new SpatialMemory();
     private long lastLivedTick = -1;
     private GoalKind lastGoal = GoalKind.WORK;
     private String lastGoalId = "work";
@@ -30,6 +35,7 @@ final class NpcBrainComponent {
     GoalKind lastGoal() { return lastGoal; }
     String lastGoalId() { return lastGoalId; }
     ExperienceMemory memory() { return memory; }
+    SpatialMemory spatial() { return spatial; }
 
     /** Snapshot onesto dello stato reale al momento del pensiero. */
     record Snapshot(int foodLevel, double healthFraction, boolean night, boolean evening,
@@ -43,6 +49,7 @@ final class NpcBrainComponent {
             long delta = Math.max(0, Math.min(400, nowTick - lastLivedTick));
             engine.advanceLivedTicks(delta);
             memory.advanceLivedDays(delta / 24000.0);
+            spatial.advanceLivedDays(delta / 24000.0);
         }
         lastLivedTick = nowTick;
 
@@ -125,23 +132,54 @@ final class NpcBrainComponent {
     }
 
     void recordDanger(BlockPos pos, double severity) {
-        if (pos != null) memory.recordDanger(pos.getX(), pos.getY(), pos.getZ(), severity, "", 0, true);
+        if (pos == null) return;
+        memory.recordDanger(pos.getX(), pos.getY(), pos.getZ(), severity, "", 0, true);
+        spatial.recordDanger(pos.getX(), pos.getY(), pos.getZ(), severity, "");
     }
 
     void recordResource(BlockPos pos, String kind, boolean success) {
-        if (pos == null) return;
+        recordMined(pos, null, spatialDetailForKind(kind), 0.0, success, "");
+    }
+
+    /** Dettaglio spaziale stabile dal tipo di mining esistente. */
+    static int spatialDetailForKind(String kind) {
+        return "log".equals(kind) ? SpatialMemory.DETAIL_LOG
+                : SpatialMemory.DETAIL_STONE;
+    }
+
+    static SpatialMemory.PlaceKind spatialKindForDetail(int detail) {
+        return detail == SpatialMemory.DETAIL_LOG
+                ? SpatialMemory.PlaceKind.WOOD : SpatialMemory.PlaceKind.MINING;
+    }
+
+    /**
+     * Esito mining nella memoria spaziale separata: successo = quel
+     * posto diventa "posto di mining/legno" con cella in piedi e
+     * stima di quanto resta intorno; fallimento/vuoto = il ricordo
+     * si indebolisce e alla seconda volta si dimentica. Ritorna il
+     * luogo aggiornato (per condividerlo in bacheca campo) o null.
+     */
+    SpatialMemory.Place recordMined(BlockPos pos, BlockPos stand, int detail,
+                                    double resourceEstimate, boolean success,
+                                    String discoverer) {
+        if (pos == null) return null;
+        SpatialMemory.PlaceKind kind = spatialKindForDetail(detail);
+        String label = detail == SpatialMemory.DETAIL_LOG ? "log" : "stone";
         if (success) {
-            memory.rememberPlace(ExperienceMemory.PlaceKind.RESOURCE,
-                    pos.getX(), pos.getY(), pos.getZ(), kind == null ? 0 : kind.hashCode() & 0xFFFF,
-                    true, 0.0, 0.8, "");
-            memory.recordOutcome("gather", kind == null ? "resource" : kind, "work", true, 0.7,
+            SpatialMemory.Place place = spatial.rememberPlace(kind,
+                    pos.getX(), pos.getY(), pos.getZ(),
+                    stand == null ? pos.getX() : stand.getX(),
+                    stand == null ? pos.getY() : stand.getY(),
+                    stand == null ? pos.getZ() : stand.getZ(),
+                    stand != null, detail, true, 0.0, resourceEstimate, discoverer);
+            memory.recordOutcome("gather", label, "work", true, 0.7,
                     ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
-        } else {
-            memory.markPlaceEmpty(ExperienceMemory.PlaceKind.RESOURCE,
-                    pos.getX(), pos.getZ(), kind == null ? 0 : kind.hashCode() & 0xFFFF);
-            memory.recordOutcome("gather", kind == null ? "resource" : kind, "work", false, 0.4,
-                    ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
+            return place;
         }
+        spatial.markEmpty(kind, pos.getX(), pos.getZ(), detail);
+        memory.recordOutcome("gather", label, "work", false, 0.4,
+                ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
+        return null;
     }
 
     void recordHelp(UUID who, boolean received, double magnitude) {
@@ -160,6 +198,7 @@ final class NpcBrainComponent {
     void save(CompoundTag tag) {
         tag.put("NpcBrainDecision", BrainNbt.toTag(engine.toMap()));
         tag.put("NpcBrainMemory", BrainNbt.toTag(memory.toMap()));
+        tag.put("NpcSpatialMemory", BrainNbt.toTag(spatial.toMap()));
         tag.putString("NpcBrainGoal", lastGoal.name());
         tag.putString("NpcBrainGoalId", lastGoalId);
     }
@@ -171,6 +210,10 @@ final class NpcBrainComponent {
         memory = tag.contains("NpcBrainMemory")
                 ? ExperienceMemory.fromMap(BrainNbt.fromTag(tag.getCompound("NpcBrainMemory")))
                 : new ExperienceMemory();
+        // Mondi precedenti senza tag: memoria spaziale vuota, si riempie vivendo.
+        spatial = tag.contains("NpcSpatialMemory")
+                ? SpatialMemory.fromMap(BrainNbt.fromTag(tag.getCompound("NpcSpatialMemory")))
+                : new SpatialMemory();
         lastLivedTick = -1;
         try {
             lastGoal = GoalKind.valueOf(tag.getString("NpcBrainGoal"));
