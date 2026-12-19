@@ -2879,7 +2879,7 @@ public class NpcEntity extends PathfinderMob {
                 brawlTargetId = null; brawlUntilTick = -1;
                 return false;
             }
-            if (distanceToSqr(target) > 4) { navigateTo(target.blockPosition(), 0.9, false); return true; }
+            if (distanceToSqr(target) > 4) { navigateTo(target.getX(), target.getY(), target.getZ(), 0.9, false); return true; }
             if (now % 16 == 0) {
                 faceToward(target.getX(), target.getZ());
                 this.swing(InteractionHand.MAIN_HAND);
@@ -2891,6 +2891,24 @@ public class NpcEntity extends PathfinderMob {
         }
         if (now < nextBrawlCheckTick) return false;
         nextBrawlCheckTick = now + 1200 + this.random.nextInt(1200);
+        // Attrito con causa: scarsita' cibo/letti + vicinanza = lite verbale
+        // rara che abbassa l'affinita'. Senza causa, nessuna antipatia.
+        var audit = auditSettlement(level);
+        boolean scarcity = audit.food() < audit.population()
+                || audit.bedsPlaced() < audit.population();
+        if (scarcity && this.random.nextFloat() < 0.08f) {
+            for (NpcEntity other : campNpcs(level, 4)) {
+                if (other == this || !other.isAlive() || other.family.stage().isMinor()) continue;
+                if (other.getUUID().equals(family.partnerId)) continue;
+                affinity.add(other.getUUID(), -12f);
+                other.affinity.add(this.getUUID(), -12f);
+                announceNearby(level, "<" + family.fullName() + "> "
+                        + (audit.food() < audit.population()
+                            ? "Qui il cibo non basta per tutti, " + other.family.fullName() + "."
+                            : "Non ci sono letti per tutti, " + other.family.fullName() + "."), 20);
+                break;
+            }
+        }
         for (NpcEntity other : campNpcs(level, 4)) {
             if (other == this || !other.isAlive() || other.family.stage().isMinor()) continue;
             boolean sameFamily = other.getUUID().equals(family.partnerId)
@@ -3509,6 +3527,7 @@ public class NpcEntity extends PathfinderMob {
             return;
         }
         int crafted = doBenchCraft(level);
+        metrics.itemsCrafted += Math.max(0, crafted);
         benchCooldownTick = now + (crafted > 0 ? 400 : 1200) + this.random.nextInt(400);
         endRoutine();
     }
@@ -7140,6 +7159,13 @@ public class NpcEntity extends PathfinderMob {
         brain.save(tag);
         tag.putString("NpcJob", job == null ? "" : job);
         tag.putInt("NpcBuilds", buildsDone);
+        tag.putLong("NpcMetricBroken", metrics.blocksBroken);
+        tag.putLong("NpcMetricPlaced", metrics.blocksPlaced);
+        tag.putLong("NpcMetricDeposited", metrics.itemsDeposited);
+        tag.putLong("NpcMetricWithdrawn", metrics.itemsWithdrawn);
+        tag.putLong("NpcMetricCrafted", metrics.itemsCrafted);
+        tag.putString("NpcObjective", objectiveFocusId);
+        tag.putString("NpcObjectiveTask", objectiveTask);
         tag.putInt("NpcHouses", housesBuilt);
         tag.putBoolean("NpcMigrating", migrating);
         tag.putInt("NpcCaravanPhase", caravanPhase);
@@ -7235,6 +7261,13 @@ public class NpcEntity extends PathfinderMob {
             job = savedJob.isBlank() ? null : savedJob; // null: ensureIdentity assegna a caso
         }
         buildsDone = Math.max(0, Math.min(100000, tag.getInt("NpcBuilds")));
+        metrics.blocksBroken = Math.max(0, tag.getLong("NpcMetricBroken"));
+        metrics.blocksPlaced = Math.max(0, tag.getLong("NpcMetricPlaced"));
+        metrics.itemsDeposited = Math.max(0, tag.getLong("NpcMetricDeposited"));
+        metrics.itemsWithdrawn = Math.max(0, tag.getLong("NpcMetricWithdrawn"));
+        metrics.itemsCrafted = Math.max(0, tag.getLong("NpcMetricCrafted"));
+        objectiveFocusId = tag.getString("NpcObjective");
+        objectiveTask = tag.getString("NpcObjectiveTask");
         housesBuilt = Math.max(0, Math.min(100000, tag.getInt("NpcHouses")));
         migrating = tag.getBoolean("NpcMigrating");
         caravanPhase = Math.max(CARAVAN_NONE,
