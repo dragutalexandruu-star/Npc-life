@@ -323,6 +323,22 @@ public final class CampManager {
     }
 
     /**
+     * Comando esplicito (manuale/at): carica i chunk del footprint prima di
+     * costruire. Causa esatta del fallimento superflat headless: centro
+     * caricato ma chunk d'angolo del footprint no (simulation distance
+     * bassa / nessun player vicino), piano rifiutato per "chunk non
+     * caricato". Solo per comando esplicito: esplorazione naturale e pregen
+     * restano su terreno gia' generato/caricato, niente generazione lontana.
+     */
+    private static void ensureFootprintChunksLoaded(ServerLevel level, BlockPos center) {
+        for (int cx = (center.getX() - 8) >> 4; cx <= (center.getX() + 8) >> 4; cx++) {
+            for (int cz = (center.getZ() - 8) >> 4; cz <= (center.getZ() + 8) >> 4; cz++) {
+                level.getChunk(cx, cz);
+            }
+        }
+    }
+
+    /**
      * Fondazione a coordinate esplicite (/npc camp at x z, anche da console):
      * caso test obbligatorio superflat/headless. Stessa preparazione terreno
      * del comando manuale: il posto adatto lo crea il gioco livellando e
@@ -350,6 +366,7 @@ public final class CampManager {
                 if (spot == null) continue;
                 if (registry.isTooCloseToExistingCamp(spot, 24)) continue;
                 tried++;
+                ensureFootprintChunksLoaded(level, spot);
                 if (!buildSmallCamp(level, spot)) {
                     if (firstFailure == null) firstFailure = spot.toShortString() + ": " + lastBuildFailure;
                     continue;
@@ -453,6 +470,7 @@ public final class CampManager {
             // vale comunque provare i migliori.
             buildTried++;
             BlockPos spot = candidate.spot();
+            if (manual) ensureFootprintChunksLoaded(level, spot);
             if (!buildSmallCamp(level, spot)) continue;
             CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
             if (founded == null) {
