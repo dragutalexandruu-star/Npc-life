@@ -319,6 +319,7 @@ public class NpcEntity extends PathfinderMob {
     private long lastSleepHealTick = 0;
     private long wakeCooldownTick = 0;          // dopo sveglia per pericolo: non riaddormentarsi subito
     private long nextBedSearchTick = 0;
+    private long sleepTrySinceTick = -1; // anti-incastro percorso letto
     // Cantiere graduale con impegno: piano salvato (lotto riservato, fase,
     // materiali mancanti stimati), ripresa mattina/dopo rifornimento.
     private BlockPos buildLot = null;           // angolo (x0,y,z0) lotto 5x5 persistito
@@ -368,6 +369,7 @@ public class NpcEntity extends PathfinderMob {
     private boolean issuingRouteLeg = false;   // navigateTo di una tappa rotta
     private long lastSpatialShareDay = -1;     // condivisione serale 1x/giorno
     private long nextSpatialHomeRecordTick = 0;
+    private long lastSheepRecordTick = 0; // throttle registro luogo pecore
     private BlockPos openedEntrancePos = null;
     private long openedEntranceTick = 0, lastApologyTick = -99999;
     // Obiettivo principale corrente (uno alla volta, anti-confusione).
@@ -3459,9 +3461,20 @@ public class NpcEntity extends PathfinderMob {
         var audit = auditSettlement(level);
         int pop = audit.population();
         java.util.Map<String, Double> metrics = audit.metrics();
+        // Incarico fallito di recente (memoria negativa): l'obiettivo che
+        // lo richiede si salta e si passa al successivo eseguibile, invece
+        // di restare fermi su camp_beds/lana senza pecore (prova 19/12).
+        var objectives = it.alex.npclife.objective.ObjectiveEngine
+                .campStarterObjectives(pop).stream()
+                .filter(o -> o.requirements().stream()
+                        .noneMatch(r -> campNeedOnCooldown(r.taskKind(), now)))
+                .toList();
+        if (objectives.isEmpty()) {
+            objectives = it.alex.npclife.objective.ObjectiveEngine
+                    .campStarterObjectives(pop);
+        }
         var focus = it.alex.npclife.objective.ObjectiveEngine.chooseFocus(
-                it.alex.npclife.objective.ObjectiveEngine.campStarterObjectives(pop),
-                metrics, objectiveFocusId, 15);
+                objectives, metrics, objectiveFocusId, 15);
         objectiveFocusId = focus.objectiveId();
         objectiveTask = focus.taskKind();
         // Incarico obiettivo -> bisogno campo assegnato (se libero).
@@ -3469,7 +3482,7 @@ public class NpcEntity extends PathfinderMob {
                 && !"costruzione".equals(objectiveTask)
                 && campNeedTarget(objectiveTask) > 0) {
             CampNeed need = campNeeds().get(objectiveTask);
-            if (need == null) {
+            if (need == null && !campNeedOnCooldown(objectiveTask, now)) {
                 campNeeds().put(objectiveTask, new CampNeed(this.getUUID(), now));
                 campNeedKind = objectiveTask;
             }
@@ -5051,6 +5064,16 @@ public class NpcEntity extends PathfinderMob {
                 && level.getBlockState(target).is(Blocks.HAY_BLOCK);
         double distSqr = this.distanceToSqr(target.getX() + 0.5,
                 target.getY() + 0.5, target.getZ() + 0.5);
+        if (sleepTrySinceTick < 0) sleepTrySinceTick = now;
+        // Incastro in capanna affollata (prova distante: 3/4 in piedi tutta
+        // la notte a 3 blocchi dal letto): dopo 30s di percorso fallito e
+        // vicino al posto, si sdraia comunque invece di restare in piedi.
+        if (distSqr > 1.9 * 1.9 && now - sleepTrySinceTick > 600
+                && distSqr < 6.0 * 6.0) {
+            sleepTrySinceTick = -1;
+            lieDown(level, now, target, onHay);
+            return;
+        }
         if (distSqr > 1.9 * 1.9) {
             // Meta a lato del letto/giaciglio: path vero attraverso la porta.
             BlockPos stand = findStandPos(level, target);
@@ -5058,6 +5081,7 @@ public class NpcEntity extends PathfinderMob {
             navigateTo(goal.getX() + 0.5, goal.getY(), goal.getZ() + 0.5, 0.85, false);
             return;
         }
+        sleepTrySinceTick = -1;
         lieDown(level, now, target, onHay);
     }
 
@@ -5670,10 +5694,31 @@ public class NpcEntity extends PathfinderMob {
     private static final class CampNeed {
         UUID assignee;
         long sinceTick;
+        /** Stock del campo all'assegnazione/ultimo progresso: se non cresce
+         *  entro il timeout l'incarico e' impossibile adesso (es. lana
+         *  senza pecore ne' ferro per le cesoie) e fallisce, invece di
+         *  tenere l'obiettivo fermo per giorni (prova distante 19/12). */
+        int startStock = -1;
+        /** >0 = fallito di recente (memoria negativa del campo): niente
+         *  riassegnazione ne' obiettivo su questo incarico fino a quel tick. */
+        long retryAfterTick = 0;
         CampNeed(UUID assignee, long sinceTick) {
             this.assignee = assignee;
             this.sinceTick = sinceTick;
         }
+    }
+
+    /** Timeout incarico senza progresso stock (5 min di gioco). */
+    private static final long CAMP_NEED_TIMEOUT_TICKS = 6000;
+    /** Lana senza cesoie ne' ferro per farle: impossibile da subito,
+     *  timeout corto (2 min) poi si passa ad altro lavoro. */
+    private static final long CAMP_NEED_WOOL_NO_TOOLS_TIMEOUT = 2400;
+    /** Memoria negativa: mezzo giorno prima di riprovare un incarico fallito. */
+    private static final long CAMP_NEED_RETRY_COOLDOWN = 12000;
+
+    private boolean campNeedOnCooldown(String kind, long now) {
+        CampNeed need = campNeeds().get(kind);
+        return need != null && need.retryAfterTick > now;
     }
 
     /** Registro in memoria per campo (chiave: dimensione+centro). L'incarico
@@ -5860,12 +5905,51 @@ public class NpcEntity extends PathfinderMob {
                 continue;
             }
             if (stock >= target / 2 && need == null) continue; // nasce solo se manca davvero
+            if (need != null && need.retryAfterTick > now) {
+                continue; // fallito di recente: memoria negativa, si riprova dopo
+            }
+            if (need != null && need.retryAfterTick > 0) {
+                needs.remove(kind); // cooldown scaduto: incarico di nuovo libero
+                need = null;
+            }
             if (need != null) {
                 NpcEntity assignee = findNpc(level, need.assignee);
                 boolean stale = assignee == null || !assignee.isAlive()
-                        || now - need.sinceTick > 48000
                         || !kind.equals(assignee.campNeedKind);
-                if (!stale) continue; // gia' un incaricato: niente duplicazioni
+                if (!stale) {
+                    // Progresso vero: stock cresciuto -> timeout riparte.
+                    if (need.startStock < 0 || stock > need.startStock) {
+                        need.startStock = stock;
+                        need.sinceTick = now;
+                        continue;
+                    }
+                    long timeout = CAMP_NEED_TIMEOUT_TICKS;
+                    if (kind.equals("lana")
+                            && assignee.countItem(Items.SHEARS) == 0
+                            && campStock(level, "ferro") < 2) {
+                        timeout = CAMP_NEED_WOOL_NO_TOOLS_TIMEOUT;
+                    }
+                    if (now - need.sinceTick <= timeout) continue;
+                    // Impossibile adesso: fallisce, memoria negativa per il
+                    // campo, incaricato libero per obiettivo successivo /
+                    // lavoro semplice. Niente idle con incarico fantasma.
+                    need.assignee = null;
+                    need.retryAfterTick = now + CAMP_NEED_RETRY_COOLDOWN;
+                    assignee.campNeedKind = "";
+                    assignee.brain.recordOutcome("gather", kind, false, 0.5);
+                    if (kind.equals("lana") && assignee.home != null) {
+                        // Memoria negativa spaziale: qui intorno pecore/lana
+                        // non si sono trovate adesso.
+                        assignee.brain.spatial().recordFailureAt(
+                                SpatialMemory.PlaceKind.ANIMAL,
+                                assignee.home.getX(), assignee.home.getY(),
+                                assignee.home.getZ(), SpatialMemory.DETAIL_SHEEP);
+                    }
+                    assignee.announceNearby(level, "<" + assignee.family.fullName()
+                            + "> " + campNeedLabel(kind)
+                            + " non si trova adesso: faccio altro e riprovo dopo.", 32);
+                    continue;
+                }
                 needs.remove(kind);
                 need = null;
             }
@@ -5893,15 +5977,47 @@ public class NpcEntity extends PathfinderMob {
             return false; // prima le cesoie al banco (needsBenchCraft)
         }
         net.minecraft.world.entity.animal.Sheep sheep = null;
+        net.minecraft.world.entity.animal.Sheep anySheep = null;
+        int sheepCount = 0;
         double bestD = Double.MAX_VALUE;
         for (net.minecraft.world.entity.animal.Sheep candidate
                 : level.getEntitiesOfClass(net.minecraft.world.entity.animal.Sheep.class,
-                        this.getBoundingBox().inflate(24))) {
-            if (!candidate.isAlive() || !candidate.readyForShearing()) continue;
+                        this.getBoundingBox().inflate(48))) {
+            if (!candidate.isAlive() || candidate.isBaby()) continue;
+            sheepCount++;
+            if (anySheep == null) anySheep = candidate;
+            if (!candidate.readyForShearing()) continue;
             double d = this.distanceToSqr(candidate);
             if (d < bestD) { bestD = d; sheep = candidate; }
         }
+        // Luogo pecore/lana registrato e condiviso in bacheca (throttle):
+        // i compagni imparano dove tosare invece di cercare a caso.
+        if (anySheep != null && now >= lastSheepRecordTick) {
+            lastSheepRecordTick = now + 1200;
+            rememberSpatial(level, SpatialMemory.PlaceKind.ANIMAL,
+                    anySheep.blockPosition(), anySheep.blockPosition(),
+                    SpatialMemory.DETAIL_SHEEP, sheepCount, true);
+        }
         if (sheep == null) {
+            // Nessuna pronta qui: torna al posto pecore noto (proprio o
+            // dei compagni) prima di vagare; se li' non c'e' piu' nessuna
+            // pecora, il ricordo si indebolisce.
+            SpatialMemory.Place knownSheep = bestKnownPlace(level,
+                    SpatialMemory.PlaceKind.ANIMAL, SpatialMemory.DETAIL_SHEEP, 96);
+            if (knownSheep != null) {
+                double distSqr = Math.pow(knownSheep.goalX() + 0.5 - this.getX(), 2)
+                        + Math.pow(knownSheep.goalZ() + 0.5 - this.getZ(), 2);
+                if (distSqr > 100.0) {
+                    navigateTo(knownSheep.goalX() + 0.5, knownSheep.goalY(),
+                            knownSheep.goalZ() + 0.5, 0.85, false);
+                    return true;
+                }
+                if (anySheep == null) {
+                    invalidateSpatialPlace(level, SpatialMemory.PlaceKind.ANIMAL,
+                            new BlockPos(knownSheep.x(), knownSheep.y(), knownSheep.z()),
+                            SpatialMemory.DETAIL_SHEEP);
+                }
+            }
             wanderNear(home, 24, 0.65);
             return true;
         }
@@ -5916,6 +6032,10 @@ public class NpcEntity extends PathfinderMob {
         setAnimAction(ANIM_WORK, 36);
         sheep.shear(net.minecraft.sounds.SoundSource.PLAYERS);
         pendingCollectUntilTick = now + 15;
+        rememberSpatial(level, SpatialMemory.PlaceKind.ANIMAL,
+                sheep.blockPosition(), sheep.blockPosition(),
+                SpatialMemory.DETAIL_SHEEP, Math.max(1, sheepCount), true);
+        brain.recordOutcome("gather", "lana", true, 0.6);
         return true;
     }
 
@@ -6633,12 +6753,15 @@ public class NpcEntity extends PathfinderMob {
         // o imparato dai compagni) prima di cercare a caso.
         if (tryStartMiningAtKnownPlace(level, kind, now)) return true;
         List<BlockPos> candidates = new ArrayList<>();
-        for (int i = 0; i < 240 && candidates.size() < 12; i++) {
-            int x = home.getX() + this.random.nextInt(41) - 20;
-            int z = home.getZ() + this.random.nextInt(41) - 20;
+        // Raggio 32 dal campo (prima 20: in pianura senza alberi vicini
+        // nessuno minava mai, prova distante rotti=0). Solo chunk gia'
+        // caricati: nessuna generazione lontana, path validato dopo.
+        for (int i = 0; i < 320 && candidates.size() < 12; i++) {
+            int x = home.getX() + this.random.nextInt(65) - 32;
+            int z = home.getZ() + this.random.nextInt(65) - 32;
             if (!chunkLoaded(level, x, z)) continue;
             double ndx = x - this.getX(), ndz = z - this.getZ();
-            if (ndx * ndx + ndz * ndz > 32 * 32) continue;
+            if (ndx * ndx + ndz * ndz > 40 * 40) continue;
             int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
             int depth = kind.equals("log") ? -10 : -8;
             BlockPos candidate = null;

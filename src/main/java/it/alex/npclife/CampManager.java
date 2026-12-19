@@ -102,6 +102,14 @@ public final class CampManager {
      *  lo rimuoviamo noi a candidato finito/abbandonato. */
     private static final TicketType<ChunkPos> PREGEN_TICKET =
             TicketType.create("npclife_pregen", java.util.Comparator.comparingLong(ChunkPos::toLong));
+    /** Ticket footprint fondazione esplicita (raggio 2 = entity ticking).
+     *  MAI TicketType.FORCED: e' lo stesso ticket del /forceload vanilla e
+     *  dell'area attiva (setChunkForced); rilasciarlo a fine costruzione
+     *  cancellava il forceload altrui lasciando forcedChunks convinto che
+     *  fosse attivo: campo appena fondato congelato fino al riavvio
+     *  (prova distante 2026-12-19, delta 0, posizioni identiche). */
+    private static final TicketType<ChunkPos> FOOTPRINT_TICKET =
+            TicketType.create("npclife_footprint", java.util.Comparator.comparingLong(ChunkPos::toLong));
     /** Tetto tentativi candidato per campo da fondare (oltre: si rinuncia,
      *  persistito nel registro: niente generazione infinita in oceano). */
     private static final int PREGEN_MAX_ATTEMPTS_PER_CAMP = 12;
@@ -335,12 +343,12 @@ public final class CampManager {
         for (int cx = (center.getX() - 8) >> 4; cx <= (center.getX() + 8) >> 4; cx++) {
             for (int cz = (center.getZ() - 8) >> 4; cz <= (center.getZ() + 8) >> 4; cz++) {
                 ChunkPos chunk = new ChunkPos(cx, cz);
-                // Ticket FORCED: senza, getChunk FULL non rende il chunk
-                // "presente" per hasChunk (verificato headless superflat:
-                // centro caricato, angolo footprint no). Rimozione subito
-                // dopo: lo scarico avviene nei tick successivi, la
-                // costruzione sincrona qui sotto li trova caricati.
-                level.getChunkSource().addRegionTicket(TicketType.FORCED, chunk, 2, chunk);
+                // Ticket nostro raggio 2 (entity ticking): senza, getChunk
+                // FULL non rende il chunk "presente" per hasChunk
+                // (verificato headless superflat). Tipo proprio, non
+                // FORCED: il rilascio non deve toccare /forceload del
+                // player ne' area attiva (vedi FOOTPRINT_TICKET).
+                level.getChunkSource().addRegionTicket(FOOTPRINT_TICKET, chunk, 2, chunk);
                 level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, true);
             }
         }
@@ -350,7 +358,7 @@ public final class CampManager {
         for (int cx = (center.getX() - 8) >> 4; cx <= (center.getX() + 8) >> 4; cx++) {
             for (int cz = (center.getZ() - 8) >> 4; cz <= (center.getZ() + 8) >> 4; cz++) {
                 ChunkPos chunk = new ChunkPos(cx, cz);
-                level.getChunkSource().removeRegionTicket(TicketType.FORCED, chunk, 2, chunk);
+                level.getChunkSource().removeRegionTicket(FOOTPRINT_TICKET, chunk, 2, chunk);
             }
         }
     }
@@ -391,15 +399,21 @@ public final class CampManager {
                 tried++;
                 ensureFootprintChunksLoaded(level, spot);
                 boolean built = buildSmallCamp(level, spot);
-                releaseFootprintTickets(level, spot);
                 if (!built) {
                     if (firstFailure == null) firstFailure = spot.toShortString() + ": " + lastBuildFailure;
                     continue;
                 }
                 CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
-                if (founded == null) return new CampSpawnResult(false, "Registro campi pieno.");
+                if (founded == null) {
+                    releaseFootprintTickets(level, spot);
+                    return new CampSpawnResult(false, "Registro campi pieno.");
+                }
+                // Comando esplicito: campo noto da subito, entra in area
+                // attiva senza aspettare un player che lo "scopra".
+                registry.markDiscovered(founded, level.getGameTime());
                 int spawned = spawnCampNpcs(level, spot, false);
                 registerGate(level, registry, founded, spot);
+                releaseFootprintTickets(level, spot);
             CultureService.onCampFounded(level, founded);
                 NpcLifeMod.LOGGER.info(
                         "NPC Life: campo a coordinate {} {} {} con {} fondatori",
@@ -512,14 +526,21 @@ public final class CampManager {
             BlockPos spot = candidate.spot();
             if (manual) ensureFootprintChunksLoaded(level, spot);
             boolean built = buildSmallCamp(level, spot);
-            if (manual) releaseFootprintTickets(level, spot);
-            if (!built) continue;
+            if (!built) {
+                if (manual) releaseFootprintTickets(level, spot);
+                continue;
+            }
             CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
             if (founded == null) {
+                if (manual) releaseFootprintTickets(level, spot);
                 return new CampSpawnResult(false, "Registro campi pieno.");
             }
+            // Manuale = il player lo ha chiesto e sa dov'e': scoperto,
+            // area attiva immediata. Naturale: scoperto solo avvicinandosi.
+            if (manual) registry.markDiscovered(founded, level.getGameTime());
             int spawned = spawnCampNpcs(level, spot, false);
             registerGate(level, registry, founded, spot);
+            if (manual) releaseFootprintTickets(level, spot);
             CultureService.onCampFounded(level, founded);
             NpcLifeMod.LOGGER.info(
                     "NPC Life: nuovo accampamento a {} {} {} con {} fondatori (manuale={})",
@@ -2373,6 +2394,15 @@ public final class CampManager {
             }
         }
 
+        // Riparazione ticket: forcedChunks e' la verita' persistita; se un
+        // ticket FORCED e' stato rimosso da altri (bug footprint pre-fix)
+        // setChunkForced(true) non lo ricrea (il set contiene gia' il
+        // chunk). Riasserirlo e' idempotente (ticket deduplicati) e non
+        // resuscita forceload rimossi: quelli escono anche dal set.
+        for (long packed : level.getForcedChunks()) {
+            ChunkPos chunk = new ChunkPos(ChunkPos.getX(packed), ChunkPos.getZ(packed));
+            level.getChunkSource().addRegionTicket(TicketType.FORCED, chunk, 2, chunk);
+        }
         Set<Long> owned = registry.ownedForcedChunks();
         var actuallyForced = level.getForcedChunks();
         // Rilascia i nostri chunk non più desiderati (mai quelli del player:
