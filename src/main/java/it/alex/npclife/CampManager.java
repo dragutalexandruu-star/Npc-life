@@ -1620,7 +1620,7 @@ public final class CampManager {
                 || state.is(Blocks.NETHER_BRICKS) || state.is(Blocks.SMOOTH_STONE);
     }
 
-    /** Quota superficie a una colonna (solo chunk caricati), o -1. */
+    /** Quota superficie (puo' essere negativa: superflat y=-60), o MIN_VALUE se chunk assente. */
     private static int groundY(ServerLevel level, int x, int z) {
         return level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
     }
@@ -1870,7 +1870,7 @@ public final class CampManager {
     private static int planFenceColumn(ServerLevel level, CampPlan plan, int x, int z,
                                        int centerY, int prevY, BlockState state) {
         int surfaceY = groundY(level, x, z);
-        if (surfaceY < 0) {
+        if (surfaceY == Integer.MIN_VALUE) {
             plan.fail("chunk recinto non caricato a " + x + "," + z);
             return Integer.MIN_VALUE;
         }
@@ -1898,7 +1898,7 @@ public final class CampManager {
     private static boolean planFlatColumn(ServerLevel level, CampPlan plan, int x, int z,
                                           int baseY, boolean plankFloor, int clearTopY) {
         int surfaceY = groundY(level, x, z);
-        if (surfaceY < 0) return plan.fail("chunk non caricato a " + x + "," + z);
+        if (surfaceY == Integer.MIN_VALUE) return plan.fail("chunk non caricato a " + x + "," + z);
         if (Math.abs(surfaceY - baseY) > 4) {
             return plan.fail("pendenza eccessiva a " + x + "," + z
                     + " (superficie " + surfaceY + ", base " + baseY + ")");
@@ -2028,7 +2028,7 @@ public final class CampManager {
     private static void planPathColumn(ServerLevel level, CampPlan plan, int x, int z,
                                        int baseY, boolean flatOnly) {
         int surfaceY = groundY(level, x, z);
-        if (surfaceY < 0 || Math.abs(surfaceY - baseY) > 3) return;
+        if (surfaceY == Integer.MIN_VALUE || Math.abs(surfaceY - baseY) > 3) return;
         if (flatOnly && surfaceY != baseY) return;
         BlockPos ground = new BlockPos(x, surfaceY - 1, z);
         if (!level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) return;
