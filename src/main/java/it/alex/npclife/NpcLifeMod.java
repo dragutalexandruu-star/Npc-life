@@ -1,6 +1,7 @@
 package it.alex.npclife;
 
 import com.mojang.brigadier.Command;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import it.alex.npclife.items.NpcLifeItems;
 import it.alex.npclife.trade.TradeService;
 import net.fabricmc.api.ModInitializer;
@@ -88,6 +89,24 @@ public class NpcLifeMod implements ModInitializer {
                                 }))
                         .then(Commands.literal("camp")
                                 .requires(source -> source.hasPermission(2))
+                                .then(Commands.literal("at")
+                                        .then(Commands.argument("x", IntegerArgumentType.integer())
+                                                .then(Commands.argument("z", IntegerArgumentType.integer())
+                                                        .executes(context -> {
+                                                            CampManager.CampSpawnResult result =
+                                                                    CampManager.trySpawnCampAt(
+                                                                            context.getSource().getLevel(),
+                                                                            IntegerArgumentType.getInteger(context, "x"),
+                                                                            IntegerArgumentType.getInteger(context, "z"));
+                                                            if (result.ok()) {
+                                                                context.getSource().sendSuccess(
+                                                                        () -> Component.literal(result.message()), false);
+                                                            } else {
+                                                                context.getSource().sendFailure(
+                                                                        Component.literal(result.message()));
+                                                            }
+                                                            return Command.SINGLE_SUCCESS;
+                                                        }))))
                                 .executes(context -> {
                                     var player = context.getSource().getPlayerOrException();
                                     if (context.getSource().getLevel().dimension() != Level.OVERWORLD) {

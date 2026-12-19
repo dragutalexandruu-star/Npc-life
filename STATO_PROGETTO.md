@@ -1,5 +1,9 @@
 # NPC Life — NPC che vivono nel mondo con te
 
+> **Aggiornamento 19/12/2026 fix giro1** (primo playtest Alex): difesa/schivata, mining vero e cutout erba medicinale corretti; build verde run 131, jar aggiornato, headless+restart puliti. Dettaglio in TEST_IN_GIOCO_INSIEME.md sezione Fix giro 1 e diagnosi fix_giro1/. Da riverificare in gioco da Alex.
+
+> **Aggiornamento 19/12/2026 ~03:11** (sostituisce le sezioni "Stato build" più sotto, rimaste come storia): build verde su GitHub, jar nuovo consegnato in chat (`~/workspace/your_files/npc-life/npc-life-1.0.0.jar`), avvio e riavvio headless dello stesso mondo puliti, nessun errore della mod. Applicata l'analisi esterna filtrata dalla visione di Alex: stato tra mondi azzerato, serializzazione solida, cervello decisionale centrale, memoria esperienze, test automatici. Dettaglio in `ANALISI_ESTERNA_APPLICATA.md`. Manca ancora il playtest in gioco con player vero.
+
 Mod per **Minecraft Java Edition 1.21.1 + Fabric**. Obiettivo: un mondo più vivo.
 Viaggiando per il mondo trovi **piccoli accampamenti appena cominciati**: tenda, falò
 e 2-4 NPC con nome e mestiere. Da quando li scopri, vivono davvero: routine
@@ -209,3 +213,18 @@ Quindi: **non esiste ancora un jar da mettere in mods/**. Appena compilato su PC
 4. Costruzioni belle: catalogo ~50 costruzioni diverse pianificate, costruite dagli NPC.
 5. Niente multiplayer per ora: solo single-player, si cambierà se serve.
 6. Animali e AI vanilla restano uguali: gli NPC si adattano a Minecraft; lo trasformano perché loro sono la cosa nuova.
+
+Aggiornamento giro 2 (2026-12-19): vedi TEST_IN_GIOCO_INSIEME.md sezione
+Fix giro 2, design_istinto_sopravvivenza.md, design_modelli_insediamento.md.
+Build Actions 140 verde. Jar locale in your_files/npc-life/ e' l'ultimo
+(416.787 byte, nightly.link 200, stessa dimensione: non run 136).
+
+## Regola Alex (2026-12-19): il campo si crea il posto
+Il campo NON deve dipendere da un posto perfetto gia' esistente: il gioco deve
+crearsi il posto adatto — livellare/preparare il terreno, rimuovere gli
+ostacoli naturali nel footprint — e piazzare il campo. Solo limiti veri:
+costruzioni del giocatore/strutture artificiali, acqua profonda o lava,
+pendenza estrema; in quei casi si cerca un candidato vicino, non si rinuncia.
+Caso test obbligatorio: superflat senza alberi/acqua/minerali vicini — il
+campo spawna comunque (risorse essenziali seminate in modo credibile o kit).
+Comando di test anche da console: `/npc camp at <x> <z>`.

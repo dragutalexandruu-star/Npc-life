@@ -322,6 +322,52 @@ public final class CampManager {
         return trySpawnCamp(level, player, true);
     }
 
+    /**
+     * Fondazione a coordinate esplicite (/npc camp at x z, anche da console):
+     * caso test obbligatorio superflat/headless. Stessa preparazione terreno
+     * del comando manuale: il posto adatto lo crea il gioco livellando e
+     * pulendo il footprint, non deve gia' esistere perfetto. Se il punto
+     * esatto e' impossibile (costruzione giocatore, acqua profonda/lava,
+     * pendenza estrema) cerca candidati vicini a spirale.
+     */
+    public static CampSpawnResult trySpawnCampAt(ServerLevel level, int targetX, int targetZ) {
+        if (level.dimension() != Level.OVERWORLD) {
+            return new CampSpawnResult(false, "Gli accampamenti esistono solo in overworld.");
+        }
+        CampRegistry registry = CampRegistry.get(level);
+        if (registry.camps().size() >= CampRegistry.MAX_REGISTERED_CAMPS) {
+            return new CampSpawnResult(false, "Registro campi pieno.");
+        }
+        int tried = 0;
+        for (int ring = 0; ring <= 64; ring += 8) {
+            int steps = ring == 0 ? 1 : 16;
+            for (int i = 0; i < steps; i++) {
+                double angle = Math.PI * 2 * i / steps + ring * 0.37;
+                int x = targetX + (int) Math.round(Math.cos(angle) * ring);
+                int z = targetZ + (int) Math.round(Math.sin(angle) * ring);
+                BlockPos spot = surfaceSpot(level, x, z, null);
+                if (spot == null) continue;
+                if (registry.isTooCloseToExistingCamp(spot, 24)) continue;
+                tried++;
+                if (!buildSmallCamp(level, spot)) continue;
+                CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
+                if (founded == null) return new CampSpawnResult(false, "Registro campi pieno.");
+                int spawned = spawnCampNpcs(level, spot, false);
+                CultureService.onCampFounded(level, founded);
+                NpcLifeMod.LOGGER.info(
+                        "NPC Life: campo a coordinate {} {} {} con {} fondatori",
+                        spot.getX(), spot.getY(), spot.getZ(), spawned);
+                return new CampSpawnResult(true,
+                        "Accampamento fondato a " + spot.getX() + ", " + spot.getY()
+                                + ", " + spot.getZ() + " con " + spawned + " abitanti.");
+            }
+        }
+        return new CampSpawnResult(false, "Nessun campo fondato vicino a " + targetX
+                + "," + targetZ + ": siti provati " + tried
+                + (lastBuildFailure != null ? ", ultimo motivo: " + lastBuildFailure : "")
+                + " (chunk caricati? costruzioni/acqua profonda/pendenza estrema?)");
+    }
+
     private static CampSpawnResult trySpawnCamp(ServerLevel level, ServerPlayer player,
                                                 boolean manual) {
         if (level.dimension() != Level.OVERWORLD) {
