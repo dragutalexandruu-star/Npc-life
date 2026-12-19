@@ -109,3 +109,8 @@ via erba/fiori/arbusti, buche riempite con terra vera raccolta, piattaforma
 naturale per capanna/recinto/cantiere e sentieri. Mai costruzioni del
 giocatore, alberi grandi solo se necessario con ripiantumazione, niente
 scavi enormi. Catena: scelta lotto -> preparazione terreno -> costruzione.
+
+Sonno e phantom: di notte riposo nella capanna con letti (sonno vero nei
+letti resta giro successivo); con phantom o volanti/ranged sopra il campo
+gli NPC si rifugiano sotto tetto invece di restare allo scoperto, cosi'
+l'insonnia del giocatore non massacra i campi senza difesa possibile.

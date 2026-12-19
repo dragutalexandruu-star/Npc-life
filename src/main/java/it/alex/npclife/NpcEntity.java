@@ -1916,6 +1916,16 @@ public class NpcEntity extends PathfinderMob {
         double best = 16 * 16, bestCreeper = 10 * 10;
         boolean targetingMe = false, targetingAlly = false;
         int hostileCount = 0, rangedCount = 0;
+        // Phantom e volanti: non si combatte allo scoperto, rifugio sotto tetto.
+        for (net.minecraft.world.entity.monster.Phantom ph : level.getEntitiesOfClass(
+                net.minecraft.world.entity.monster.Phantom.class, this.getBoundingBox().inflate(24))) {
+            if (ph.isAlive() && home != null) {
+                BlockPos shelter = home.offset(0, 0, -5);
+                navigateTo(shelter.getX() + 0.5, shelter.getY(), shelter.getZ() + 0.5, 1.1, true);
+                brain.recordDanger(ph.blockPosition(), 0.8);
+                return true;
+            }
+        }
         for (Monster m : level.getEntitiesOfClass(Monster.class, this.getBoundingBox().inflate(16))) {
             double d = this.distanceToSqr(m);
             if (d < best) { best = d; hostile = m; }
