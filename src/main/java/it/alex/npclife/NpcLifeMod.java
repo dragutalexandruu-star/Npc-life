@@ -126,6 +126,33 @@ public class NpcLifeMod implements ModInitializer {
                                     }
                                     return Command.SINGLE_SUCCESS;
                                 }))
+                        .then(Commands.literal("debug")
+                                .requires(source -> source.hasPermission(2)
+                                        || (source.getPlayer() != null && source.getServer().isSingleplayerOwner(source.getPlayer().getGameProfile())))
+                                .then(Commands.literal("camp").executes(context -> {
+                                    ServerLevel level = context.getSource().getLevel();
+                                    var registry = CampRegistry.get(level);
+                                    StringBuilder sb = new StringBuilder("QA campi=" + registry.camps().size());
+                                    for (var camp : registry.camps()) {
+                                        sb.append(" | centro=").append(camp.center.toShortString())
+                                          .append(" gate=").append(camp.gatePos == null ? "?" : camp.gatePos.toShortString())
+                                          .append(" lettiClaim=").append(camp.bedClaims.size());
+                                    }
+                                    for (NpcEntity npc : level.getEntitiesOfClass(NpcEntity.class,
+                                            new net.minecraft.world.phys.AABB(
+                                                context.getSource().getPosition(),
+                                                context.getSource().getPosition()).inflate(64))) {
+                                        sb.append("\nQA npc=").append(npc.getDisplayName().getString())
+                                          .append(" pos=").append(npc.blockPosition().toShortString())
+                                          .append(" obiettivo=").append(npc.objectiveFocusId())
+                                          .append(" incarico=").append(npc.objectiveTask())
+                                          .append(" letto=").append(npc.bedPosition() == null ? "-" : npc.bedPosition().toShortString())
+                                          .append(" posa=").append(npc.getPose());
+                                    }
+                                    String msg = sb.toString();
+                                    context.getSource().sendSuccess(() -> Component.literal(msg), false);
+                                    return Command.SINGLE_SUCCESS;
+                                })))
                         .then(Commands.literal("trade")
                                 .then(Commands.literal("status")
                                         .executes(context -> {
