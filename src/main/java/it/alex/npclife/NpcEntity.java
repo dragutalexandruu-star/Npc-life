@@ -48,7 +48,7 @@ import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
-import net.minecraft.world.entity.vehicle.AbstractBoat;
+
 import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
@@ -978,7 +978,7 @@ public class NpcEntity extends PathfinderMob {
             boatPhase = BOAT_PHASE_NONE; // fuga: molla il craft, scappa
             boatFinalGoal = null;
         } else if (boatPhase != BOAT_PHASE_NONE) return true;
-        if (this.isPassenger() && this.getVehicle() instanceof AbstractBoat) return false;
+        if (this.isPassenger() && this.getVehicle() instanceof Boat) return false;
         if (swimAction != WaterNavigation.SwimAction.NONE) {
             // Impegno di nuoto: le mete ripetute del think (tappe carovana,
             // wander, rientro serale) NON devono combattere con la direzione
@@ -1059,7 +1059,7 @@ public class NpcEntity extends PathfinderMob {
      */
     private boolean navigateToEntity(Entity target, double speed, boolean urgent) {
         if (target == null) return false;
-        if (this.isPassenger() && this.getVehicle() instanceof AbstractBoat) return false;
+        if (this.isPassenger() && this.getVehicle() instanceof Boat) return false;
         if (swimAction != WaterNavigation.SwimAction.NONE) {
             // Come navigateTo: in acqua comanda l'impegno di nuoto.
             if (urgent && swimTarget != null
@@ -1102,7 +1102,7 @@ public class NpcEntity extends PathfinderMob {
 
     /** Waypoint urgente (strafe): salta i guard anti-ricalcolo, throttle del chiamante. */
     private boolean navigateToForced(double x, double y, double z, double speed) {
-        if (this.isPassenger() && this.getVehicle() instanceof AbstractBoat) return false;
+        if (this.isPassenger() && this.getVehicle() instanceof Boat) return false;
         if (swimAction != WaterNavigation.SwimAction.NONE
                 && this.level() instanceof ServerLevel serverLevel) {
             // Waypoint urgente (fuoco/strafe) in acqua: ri-decidi il nuoto
@@ -1204,7 +1204,7 @@ public class NpcEntity extends PathfinderMob {
     private void stuckWatchdog(long now) {
         // Nuoto e barca hanno i loro controlli di progresso/timeout.
         if (swimAction != WaterNavigation.SwimAction.NONE
-                || (this.isPassenger() && this.getVehicle() instanceof AbstractBoat)) {
+                || (this.isPassenger() && this.getVehicle() instanceof Boat)) {
             stuckCheckPos = null;
             return;
         }
@@ -1297,13 +1297,13 @@ public class NpcEntity extends PathfinderMob {
      *  della barca (craft/posa/guida) potra' alzare intentionalBoatRide. */
     @Override
     protected boolean canRide(Entity vehicle) {
-        if (vehicle instanceof AbstractBoat && !intentionalBoatRide) return false;
+        if (vehicle instanceof Boat && !intentionalBoatRide) return false;
         return super.canRide(vehicle);
     }
 
     @Override
     public boolean startRiding(Entity vehicle, boolean force) {
-        if (vehicle instanceof AbstractBoat && !intentionalBoatRide) return false;
+        if (vehicle instanceof Boat && !intentionalBoatRide) return false;
         return super.startRiding(vehicle, force);
     }
 
@@ -1817,7 +1817,7 @@ public class NpcEntity extends PathfinderMob {
     }
 
     // --- Barca vera: craft/posa/salita/guida/sbarco/recupero ---
-    // API 1.21.1 onesta: AbstractBoat.setInput/controlBoat sono lato
+    // API 1.21.1 onesta: Boat.setInput/controlBoat sono lato
     // client (il player manda paddle/move-vehicle al server), quindi un
     // NPC server-side non guida con setInput. Qui si sterza l'entita'
     // barca dal server come il nuoto: yaw graduale + velocita'
@@ -1921,7 +1921,7 @@ public class NpcEntity extends PathfinderMob {
 
     /** Sale (voluto) e guida verso lo sbarco; invita un compagno sul
      *  secondo posto (stesso gruppo carovana o familiare vicino). */
-    private void boardAndDrive(ServerLevel level, AbstractBoat boat, long now) {
+    private void boardAndDrive(ServerLevel level, Boat boat, long now) {
         clearSwim();
         stopNavigation();
         intentionalBoatRide = true;
@@ -1952,7 +1952,7 @@ public class NpcEntity extends PathfinderMob {
         inviteBoatCompanion(level, boat);
     }
 
-    private void inviteBoatCompanion(ServerLevel level, AbstractBoat boat) {
+    private void inviteBoatCompanion(ServerLevel level, Boat boat) {
         if (boat.getPassengers().size() >= 2) return;
         NpcEntity best = null;
         double bestDist = Double.MAX_VALUE;
@@ -1987,7 +1987,7 @@ public class NpcEntity extends PathfinderMob {
     private boolean tryBoardNearbyBoat(ServerLevel level, Vec3 goal, long now) {
         AbstractBoat best = null;
         double bestDist = Double.MAX_VALUE;
-        for (AbstractBoat boat : level.getEntitiesOfClass(AbstractBoat.class,
+        for (Boat boat : level.getEntitiesOfClass(AbstractBoat.class,
                 this.getBoundingBox().inflate(4.0))) {
             if (!boat.getPassengers().isEmpty()) continue;
             double dist = this.distanceToSqr(boat);
@@ -2004,7 +2004,7 @@ public class NpcEntity extends PathfinderMob {
 
     /** Guida server-side: yaw graduale, spinta orizzontale, buoyancy
      *  vanilla sulla verticale, pagaie alternate, sbarco/progresso. */
-    private void tickBoatDriving(ServerLevel level, AbstractBoat boat, long now) {
+    private void tickBoatDriving(ServerLevel level, Boat boat, long now) {
         if (boatLanding == null) boatLanding = boatFinalGoal;
         if (boatLanding == null) { arriveBoat(level, boat, now, false); return; }
         double distLanding = Math.sqrt(
@@ -2092,7 +2092,7 @@ public class NpcEntity extends PathfinderMob {
 
     /** Sbarco: compagni giu' per primi, poi guida, recupero barca propria,
      *  ripresa viaggio. Fallimento: cooldown barca + nuoto/rotta di terra. */
-    private void arriveBoat(ServerLevel level, AbstractBoat boat, long now, boolean success) {
+    private void arriveBoat(ServerLevel level, Boat boat, long now, boolean success) {
         Vec3 goal = boatFinalGoal;
         BlockPos shore = findDryStandNear(level, boat.getX(), boat.getZ(),
                 boat.getY(), 5, 1.6, 2.5);
@@ -2141,7 +2141,7 @@ public class NpcEntity extends PathfinderMob {
      *  possibile, con timeout duro. La meta di viaggio viene conservata. */
     private void tickBoat(ServerLevel level, long now) {
         if (boatPhase == BOAT_PHASE_PREP) { tickBoatPrep(level, now); return; }
-        if (!(this.getVehicle() instanceof AbstractBoat boat)) {
+        if (!(this.getVehicle() instanceof Boat boat)) {
             boatPassengerSinceTick = -1;
             boatTrapRecorded = false;
             boatExitGoal = null;
@@ -2195,7 +2195,7 @@ public class NpcEntity extends PathfinderMob {
 
     /** Scende verso terra sicura vicina (passo a riva, non teleport
      *  lontano); senza riva, in acqua accanto alla barca e poi nuota. */
-    private void disembarkBoat(ServerLevel level, AbstractBoat boat,
+    private void disembarkBoat(ServerLevel level, Boat boat,
                                BlockPos safeShore, long now) {
         Vec3 goal = boatExitGoal != null ? boatExitGoal : swimGoalCandidate();
         this.stopRiding();
@@ -2257,7 +2257,7 @@ public class NpcEntity extends PathfinderMob {
                 || feet.is(Blocks.MAGMA_BLOCK);
         if (this.isOnFire() || burningBlock) {
             this.clearFire();
-            if (this.isPassenger() && this.getVehicle() instanceof AbstractBoat boat) {
+            if (this.isPassenger() && this.getVehicle() instanceof Boat boat) {
                 disembarkBoat(level, boat, null, now); // giu' dalla barca, poi fuga/nuoto
                 return;
             }
