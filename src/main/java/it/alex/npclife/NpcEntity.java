@@ -43,6 +43,9 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BedBlock;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.BlockState;
@@ -336,6 +339,23 @@ public class NpcEntity extends PathfinderMob {
     private long nextCookScanTick = 0;
     private long nextSleepSpotSearchTick = 0;
     private BlockPos cachedCookPos = null;
+    // Ingresso campo: rotta a tappe via cancello (transiente).
+    private static final int GATE_NONE = 0, GATE_TO_APPROACH = 1, GATE_THROUGH = 2, GATE_TO_FINAL = 3;
+    private int gatePhase = GATE_NONE;
+    private Vec3 gateFinal = null;
+    private double gateSpeed = 0.82;
+    private boolean gateUrgent = false, gateEntering = true;
+    private BlockPos gatePosKnown = null, gateApproachPos = null, gateOtherPos = null;
+    private long gatePhaseSince = 0, gateRetryTick = 0;
+    private int gateFailures = 0;
+    private BlockPos cachedGatePos = null;
+    private long nextGateScanTick = 0;
+    private BlockPos openedEntrancePos = null;
+    private long openedEntranceTick = 0, lastApologyTick = -99999;
+    // Obiettivo principale corrente (uno alla volta, anti-confusione).
+    private String objectiveFocusId = "";
+    private String objectiveTask = "";
+    private long nextObjectiveTick = 0;
 
     public NpcEntity(EntityType<? extends PathfinderMob> type, Level level) {
         super(type, level);
@@ -931,6 +951,281 @@ public class NpcEntity extends PathfinderMob {
     private boolean canModifyWorld(ServerLevel level) {
         return level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING);
     }
+
+    // ================= Ingresso campo: cancello/porta conosciuti =================
+    // Causa playtest: recinto completo cancello chiuso + porta capanna
+    // chiusa, nessuno li apriva mai: NPC prigionieri del proprio campo,
+    // mining/cassa/letto irraggiungibili. Ora: rotta a tappe via cancello
+    // (fuori->approach->apri->dentro->chiudi->meta, simmetrico), apertura
+    // fisica porta/cancello adiacenti, ultimo chiude la sera.
+
+    private boolean insideHomeFence(BlockPos pos) {
+        return home != null && Math.abs(pos.getX() - home.getX()) <= 6
+                && Math.abs(pos.getZ() - home.getZ()) <= 6;
+    }
+
+    private boolean crossesHomeFence(Vec3 target) {
+        if (home == null || this.level().dimension() != Level.OVERWORLD) return false;
+        if (CampRegistry.get((ServerLevel) this.level()).campNear(home, 2) == null) return false;
+        return insideHomeFence(this.blockPosition())
+                != insideHomeFence(BlockPos.containing(target));
+    }
+
+    private BlockPos resolveCampGate(ServerLevel level, long now) {
+        if (home == null) return null;
+        if (cachedGatePos != null && chunkLoaded(level, cachedGatePos)
+                && level.getBlockState(cachedGatePos).is(BlockTags.FENCE_GATES)) {
+            return cachedGatePos;
+        }
+        cachedGatePos = null;
+        CampRegistry registry = CampRegistry.get(level);
+        CampRegistry.Camp camp = registry.campNear(home, 2);
+        if (camp == null) return null;
+        if (camp.gatePos != null && chunkLoaded(level, camp.gatePos)
+                && level.getBlockState(camp.gatePos).is(BlockTags.FENCE_GATES)) {
+            cachedGatePos = camp.gatePos;
+            return cachedGatePos;
+        }
+        if (now < nextGateScanTick) return null;
+        nextGateScanTick = now + 600;
+        BlockPos found = null;
+        for (int dy = -4; dy <= 4 && found == null; dy++) {
+            BlockPos pos = home.offset(0, dy, 7);
+            if (chunkLoaded(level, pos)
+                    && level.getBlockState(pos).is(BlockTags.FENCE_GATES)) found = pos;
+        }
+        if (found == null) {
+            outer:
+            for (int d = -7; d <= 7; d++) {
+                for (BlockPos base : new BlockPos[]{home.offset(d, 0, 7),
+                        home.offset(d, 0, -7), home.offset(7, 0, d), home.offset(-7, 0, d)}) {
+                    for (int dy = -4; dy <= 4; dy++) {
+                        BlockPos pos = base.above(dy);
+                        if (chunkLoaded(level, pos) && level.getBlockState(pos)
+                                .is(BlockTags.FENCE_GATES)) { found = pos; break outer; }
+                    }
+                }
+            }
+        }
+        if (found != null) {
+            cachedGatePos = found.immutable();
+            registry.setGate(camp, cachedGatePos);
+        }
+        return cachedGatePos;
+    }
+
+    private boolean standableCell(ServerLevel level, BlockPos pos) {
+        return chunkLoaded(level, pos)
+                && level.getBlockState(pos).getCollisionShape(level, pos).isEmpty()
+                && level.getBlockState(pos.above()).getCollisionShape(level, pos.above()).isEmpty()
+                && !level.getBlockState(pos.below()).getCollisionShape(level, pos.below()).isEmpty()
+                && level.getFluidState(pos).isEmpty();
+    }
+
+    /** Approach 2 celle dal cancello, lato inside/outside, offset personale. */
+    private BlockPos gateApproach(ServerLevel level, BlockPos gate, boolean inside) {
+        // Normale dal centro al cancello (layout sud, fallback lati).
+        int nx = Integer.signum(gate.getX() - home.getX());
+        int nz = Integer.signum(gate.getZ() - home.getZ());
+        if (Math.abs(gate.getX() - home.getX()) < Math.abs(gate.getZ() - home.getZ())) nx = 0;
+        else nz = 0;
+        if (nx == 0 && nz == 0) nz = 1;
+        int sign = inside ? -1 : 1;
+        int lateral = Math.floorMod(this.getUUID().hashCode(), 3) - 1;
+        for (int[] cand : new int[][]{{lateral, 2}, {0, 2}, {-lateral, 2}, {0, 1}, {0, 3}}) {
+            int x = gate.getX() + nx * sign * cand[1] + (nz != 0 ? cand[0] : 0);
+            int z = gate.getZ() + nz * sign * cand[1] + (nx != 0 ? cand[0] : 0);
+            if (!chunkLoaded(level, x, z)) continue;
+            int y = level.getHeight(net.minecraft.world.level.levelgen
+                    .Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+            BlockPos pos = new BlockPos(x, y, z);
+            if (standableCell(level, pos)) return pos;
+        }
+        return null;
+    }
+
+    private void setGateOpen(ServerLevel level, BlockPos gate, boolean open) {
+        if (gate == null || !chunkLoaded(level, gate)) return;
+        BlockState state = level.getBlockState(gate);
+        if (!state.is(BlockTags.FENCE_GATES)
+                || state.getValue(FenceGateBlock.OPEN) == open) return;
+        faceToward(gate.getX() + 0.5, gate.getZ() + 0.5);
+        this.swing(InteractionHand.MAIN_HAND);
+        level.setBlock(gate, state.setValue(FenceGateBlock.OPEN, open), 3);
+        level.playSound(null, gate, open ? SoundEvents.FENCE_GATE_OPEN
+                : SoundEvents.FENCE_GATE_CLOSE, SoundSource.BLOCKS, 0.9f, 1.0f);
+        if (open) { openedEntrancePos = gate.immutable(); openedEntranceTick = level.getGameTime(); }
+    }
+
+    private void setDoorOpen(ServerLevel level, BlockPos door, boolean open) {
+        if (door == null || !chunkLoaded(level, door)) return;
+        BlockState state = level.getBlockState(door);
+        if (state.getBlock() instanceof DoorBlock doorBlock
+                && state.getValue(DoorBlock.OPEN) != open) {
+            doorBlock.setOpen(this, level, state, door, open);
+            if (open) { openedEntrancePos = door.immutable(); openedEntranceTick = level.getGameTime(); }
+        }
+    }
+
+    private boolean entranceBusy(ServerLevel level, BlockPos pos, double radius) {
+        double r2 = radius * radius;
+        for (NpcEntity other : campNpcs(level, 16)) {
+            if (other.isAlive() && !other.sleepingInBed
+                    && other.distanceToSqr(pos.getX() + 0.5, other.getY(), pos.getZ() + 0.5) < r2) {
+                return true;
+            }
+        }
+        return !level.getEntitiesOfClass(Player.class, new AABB(pos).inflate(radius)).isEmpty();
+    }
+
+    private boolean startGateRoute(ServerLevel level, Vec3 target, double speed, boolean urgent) {
+        long now = level.getGameTime();
+        if (gatePhase != GATE_NONE && gateFinal != null
+                && target.distanceToSqr(gateFinal) < 16.0) {
+            gateFinal = target; gateSpeed = speed; gateUrgent = urgent;
+            return true;
+        }
+        if (now < gateRetryTick && !urgent) return false;
+        BlockPos gate = resolveCampGate(level, now);
+        if (gate == null) return navigateToDirect(target.x, target.y, target.z, speed, urgent);
+        gateEntering = !insideHomeFence(this.blockPosition());
+        gateApproachPos = gateApproach(level, gate, !gateEntering);
+        gateOtherPos = gateApproach(level, gate, gateEntering);
+        if (gateApproachPos == null || gateOtherPos == null) {
+            return navigateToDirect(target.x, target.y, target.z, speed, urgent);
+        }
+        gatePosKnown = gate;
+        gateFinal = target; gateSpeed = speed; gateUrgent = urgent;
+        gatePhase = GATE_TO_APPROACH;
+        gatePhaseSince = now;
+        navigateToDirect(gateApproachPos.getX() + 0.5, gateApproachPos.getY(),
+                gateApproachPos.getZ() + 0.5, speed, urgent);
+        return true;
+    }
+
+    private void cancelGateRoute() {
+        gatePhase = GATE_NONE; gateFinal = null;
+    }
+
+    private void finishGateRoute(ServerLevel level, boolean ok) {
+        if (ok && gatePosKnown != null && !entranceBusy(level, gatePosKnown, 3.0)) {
+            setGateOpen(level, gatePosKnown, false);
+        }
+        if (ok) { gateFailures = 0; brain.recordOutcome("move", "gate", true, 0.3); }
+        cancelGateRoute();
+    }
+
+    private void tickGateRoute(ServerLevel level, long now) {
+        if (gatePhase == GATE_NONE || gateFinal == null) return;
+        if (sleepingInBed || swimAction != WaterNavigation.SwimAction.NONE
+                || boatPhase != BOAT_PHASE_NONE || this.isPassenger()) {
+            cancelGateRoute(); return;
+        }
+        BlockPos goal = gatePhase == GATE_TO_APPROACH ? gateApproachPos
+                : gatePhase == GATE_THROUGH ? gateOtherPos : null;
+        double goalDist = goal != null
+                ? Math.sqrt(this.distanceToSqr(goal.getX() + 0.5, goal.getY(), goal.getZ() + 0.5))
+                : Math.sqrt(this.position().distanceToSqr(gateFinal));
+        boolean crossed = insideHomeFence(this.blockPosition()) == gateEntering;
+        if (gatePhase == GATE_TO_APPROACH && (goalDist < 1.7
+                || this.blockPosition().distSqr(gatePosKnown) <= 4)) {
+            setGateOpen(level, gatePosKnown, true);
+            gatePhase = GATE_THROUGH; gatePhaseSince = now;
+            navigateToDirect(gateOtherPos.getX() + 0.5, gateOtherPos.getY(),
+                    gateOtherPos.getZ() + 0.5, Math.max(gateSpeed, 0.85), gateUrgent);
+            return;
+        }
+        if (gatePhase == GATE_THROUGH && (crossed && goalDist < 2.2 || crossed && now - gatePhaseSince > 60)) {
+            if (!entranceBusy(level, gatePosKnown, 2.6)) setGateOpen(level, gatePosKnown, false);
+            gatePhase = GATE_TO_FINAL; gatePhaseSince = now;
+            navigateToDirect(gateFinal.x, gateFinal.y, gateFinal.z, gateSpeed, gateUrgent);
+            return;
+        }
+        if (gatePhase == GATE_TO_FINAL && goalDist < 1.8) {
+            finishGateRoute(level, true); return;
+        }
+        // Timeout fase: ricalcola una volta, poi abbandona senza oscillare.
+        if (now - gatePhaseSince > 300) {
+            gateFailures++;
+            brain.recordOutcome("move", "gate", false, 0.5);
+            if (gateFailures >= 3) {
+                gateRetryTick = now + 600;
+                gateFailures = 0;
+                cancelGateRoute();
+                stopNavigation();
+                return;
+            }
+            gatePhaseSince = now;
+            BlockPos retry = gatePhase == GATE_TO_APPROACH ? gateApproachPos
+                    : gatePhase == GATE_THROUGH ? gateOtherPos : null;
+            if (gatePhase == GATE_THROUGH) setGateOpen(level, gatePosKnown, true);
+            if (retry != null) {
+                navigateToDirect(retry.getX() + 0.5, retry.getY(), retry.getZ() + 0.5,
+                        Math.max(gateSpeed, 0.85), true);
+            } else {
+                navigateToDirect(gateFinal.x, gateFinal.y, gateFinal.z, gateSpeed, true);
+            }
+            return;
+        }
+        // Path finito ma non arrivato: rilancia la leg (think raro lontano).
+        if (this.getNavigation().isDone() && now - gatePhaseSince > 40 && goalDist >= 1.7) {
+            gatePhaseSince = now;
+            if (goal != null) {
+                navigateToDirect(goal.getX() + 0.5, goal.getY(), goal.getZ() + 0.5,
+                        Math.max(gateSpeed, 0.85), gateUrgent);
+            }
+        }
+    }
+
+    /** Apertura fisica porta/cancello adiacenti + ultimo chiude (sera/notte). */
+    private void tickEntrances(ServerLevel level, long now) {
+        if (sleepingInBed || home == null) return;
+        if (!this.getNavigation().isDone()) {
+            BlockPos feet = this.blockPosition();
+            for (BlockPos pos : new BlockPos[]{feet, feet.relative(this.getDirection()),
+                    feet.above()}) {
+                if (!chunkLoaded(level, pos)) continue;
+                BlockState state = level.getBlockState(pos);
+                if (state.getBlock() instanceof DoorBlock
+                        && !state.getValue(DoorBlock.OPEN)
+                        && state.getValue(DoorBlock.HALF)
+                            == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER) {
+                    setDoorOpen(level, pos, true);
+                } else if (state.is(BlockTags.FENCE_GATES)
+                        && !state.getValue(FenceGateBlock.OPEN)) {
+                    setGateOpen(level, pos, true);
+                }
+            }
+        }
+        if ((now + Math.floorMod(this.getUUID().hashCode(), 20)) % 20 != 0) return;
+        if (openedEntrancePos != null && now - openedEntranceTick > 40
+                && this.blockPosition().distSqr(openedEntrancePos) > 9
+                && !entranceBusy(level, openedEntrancePos, 3.0)) {
+            BlockState state = level.getBlockState(openedEntrancePos);
+            if (state.is(BlockTags.FENCE_GATES)) setGateOpen(level, openedEntrancePos, false);
+            else if (state.getBlock() instanceof DoorBlock) setDoorOpen(level, openedEntrancePos, false);
+            openedEntrancePos = null;
+        }
+        long dayTime = level.getDayTime() % 24000L;
+        if (gatePhase == GATE_NONE && dayTime >= 10000 && dayTime < 23000) {
+            BlockPos gate = resolveCampGate(level, now);
+            if (gate != null && level.getBlockState(gate).is(BlockTags.FENCE_GATES)
+                    && level.getBlockState(gate).getValue(FenceGateBlock.OPEN)
+                    && !entranceBusy(level, gate, 3.5)) {
+                setGateOpen(level, gate, false);
+            }
+            for (int dx : new int[]{0, -1, 1}) {
+                BlockPos door = home.offset(dx, 0, -3);
+                if (chunkLoaded(level, door)
+                        && level.getBlockState(door).getBlock() instanceof DoorBlock
+                        && level.getBlockState(door).getValue(DoorBlock.OPEN)
+                        && !entranceBusy(level, door, 3.5)) {
+                    setDoorOpen(level, door, false);
+                }
+            }
+        }
+    }
+
     // ================= Fluidita' movimento =================
     // Problema di partenza: ogni think (~10 tick) richiamava
     // navigation.moveTo anche a meta' invariata (casa, mining, inseguimento,
@@ -971,6 +1266,22 @@ public class NpcEntity extends PathfinderMob {
      * a ogni think contro un muro (vibrazione + pathfinding continuo).
      */
     private boolean navigateTo(double x, double y, double z, double speed, boolean urgent) {
+        if (this.level() instanceof ServerLevel level
+                && swimAction == WaterNavigation.SwimAction.NONE
+                && boatPhase == BOAT_PHASE_NONE && !this.isPassenger()
+                && !sleepingInBed) {
+            Vec3 target = new Vec3(x, y, z);
+            if (crossesHomeFence(target)) {
+                return startGateRoute(level, target, speed, urgent);
+            }
+            if (gatePhase == GATE_TO_FINAL) finishGateRoute(level, true);
+            else if (gatePhase != GATE_NONE && gateFinal != null
+                    && target.distanceToSqr(gateFinal) > 16.0) cancelGateRoute();
+        }
+        return navigateToDirect(x, y, z, speed, urgent);
+    }
+
+    private boolean navigateToDirect(double x, double y, double z, double speed, boolean urgent) {
         long now = this.level().getGameTime();
         // Passeggero in barca / preparazione barca: comanda tickBoat,
         // niente path da seduto o mete che interrompono il craft a riva.
@@ -2266,7 +2577,7 @@ public class NpcEntity extends PathfinderMob {
             brain.recordDanger(this.blockPosition(), 0.95);
             brain.recordOutcome("avoid", "fire", false, 0.9);
             BlockPos spot = homeSpot(level);
-            navigateToForced(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, 1.2);
+            navigateTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, 1.2, true);
             return;
         }
         // In acqua NON si richiama a casa: era la causa dell'oscillazione
@@ -2333,6 +2644,8 @@ public class NpcEntity extends PathfinderMob {
         tickBoat(level, now);   // anti-trappola barca, prima di tutto il resto
         tickWater(level, now);  // nuoto impegnato / ingresso in acqua / detour
         stuckWatchdog(now);
+        tickGateRoute(level, now);
+        tickEntrances(level, now);
         tickHazardSafety(level, now);
         tickAnimAction(now); // scadenza posa/fine pasto anche tra un think e l'altro
         if (!timersJittered) jitterTimers(now); // spawn/reload: niente raffiche sincronizzate
@@ -2440,6 +2753,15 @@ public class NpcEntity extends PathfinderMob {
                 tickRoutine(level, now, far);
                 return;
             }
+            // Controllo serale letto (Alex): chi non ha letto assegnato
+            // se lo fa / prende incarico lana prima della notte.
+            assignBed(level, now);
+            if (bedPos == null && campNeedKind.isEmpty()) {
+                campNeeds().putIfAbsent("lana", new CampNeed(this.getUUID(), now));
+                if (this.getUUID().equals(campNeeds().get("lana").assignee)) {
+                    campNeedKind = "lana";
+                }
+            }
             moveHome(level, 0.72);
             maybePlaceCampfire(level, home);
             return;
@@ -2486,8 +2808,51 @@ public class NpcEntity extends PathfinderMob {
      * banco, deposito) -> lavoro del mestiere con fallback immediato
      * tra legno e pietra -> sociale/riposo.
      */
+    /** Obiettivo principale campo (nucleo generale): uno alla volta,
+     *  sotto-incarico concreto, mai idle confuso di giorno. */
+    private void reviewObjectiveFocus(ServerLevel level, long now) {
+        if (now < nextObjectiveTick || home == null) return;
+        nextObjectiveTick = now + 600;
+        int pop = 0, beds = 0, tools = 0;
+        for (NpcEntity other : campNpcs(level, 40)) {
+            if (!other.isAlive() || other.home == null
+                    || other.home.distSqr(home) > 16) continue;
+            pop++;
+            if (other.bedPos != null) beds++;
+            if (other.ownedToolTier(Items.WOODEN_PICKAXE, Items.STONE_PICKAXE,
+                    Items.IRON_PICKAXE) >= 2) tools++;
+        }
+        java.util.Map<String, Double> metrics = java.util.Map.of(
+                "beds", (double) beds, "population", (double) Math.max(1, pop),
+                "food", (double) campStock(level, "cibo"),
+                "wood", (double) campStock(level, "legno"),
+                "stone", (double) campStock(level, "pietra"),
+                "tools", (double) tools,
+                "house", housesBuilt > 0 || buildLot != null ? 1.0 : 0.0);
+        var focus = it.alex.npclife.objective.ObjectiveEngine.chooseFocus(
+                it.alex.npclife.objective.ObjectiveEngine.campStarterObjectives(pop),
+                metrics, objectiveFocusId, 15);
+        objectiveFocusId = focus.objectiveId();
+        objectiveTask = focus.taskKind();
+        // Incarico obiettivo -> bisogno campo assegnato (se libero).
+        if (focus.hasTask() && campNeedKind.isEmpty()
+                && !"costruzione".equals(objectiveTask)
+                && campNeedTarget(objectiveTask) > 0) {
+            CampNeed need = campNeeds().get(objectiveTask);
+            if (need == null) {
+                campNeeds().put(objectiveTask, new CampNeed(this.getUUID(), now));
+                campNeedKind = objectiveTask;
+            }
+        }
+    }
+
+    public String objectiveFocusId() { return objectiveFocusId; }
+    public String objectiveTask() { return objectiveTask; }
+    public BlockPos bedPosition() { return bedPos; }
+
     private void tickDayWork(ServerLevel level, long now, boolean far) {
         reviewRole(level, now);
+        reviewObjectiveFocus(level, now);
         if (routinePhase != ROUTINE_NONE) { tickRoutine(level, now, far); return; }
         collectNearbyDrops(level);
         if (mineTarget != null) { tickMining(level, now); return; }
@@ -2953,7 +3318,7 @@ public class NpcEntity extends PathfinderMob {
             if (buildLot != null && countItem(Items.OAK_PLANKS) >= 4) {
                 return startBuildRoutine(level, now);
             }
-            if (buildLot == null && countItem(Items.OAK_PLANKS) >= 12
+            if (buildLot == null && countItem(Items.OAK_PLANKS) >= 8
                     && chooseBuildLot(level)) {
                 return startBuildRoutine(level, now);
             }
@@ -3131,9 +3496,9 @@ public class NpcEntity extends PathfinderMob {
     /** Surplus da depositare oltre la scorta personale del mestiere. */
     private List<StockRule> chestDepositSurplus() {
         List<StockRule> surplus = new ArrayList<>();
-        int plankKeep = "costruttore".equals(job) ? (buildLot != null ? 24 : 16) : 12;
+        int plankKeep = "costruttore".equals(job) ? (buildLot != null ? 16 : 12) : 8;
         addSurplus(surplus, Items.OAK_PLANKS, plankKeep);
-        addSurplus(surplus, Items.COBBLESTONE, 16);
+        addSurplus(surplus, Items.COBBLESTONE, 8);
         addSurplus(surplus, Items.COAL, 4);
         addSurplus(surplus, Items.RAW_IRON, 4);
         addSurplus(surplus, Items.IRON_INGOT, 4);
@@ -3156,7 +3521,7 @@ public class NpcEntity extends PathfinderMob {
         addSurplus(surplus, Items.POTATO, 4);
         addSurplus(surplus, Items.EGG, 4);
         addSurplus(surplus, Items.MILK_BUCKET, 0);
-        int logSurplus = countLogs() - 8;
+        int logSurplus = countLogs() - 4;
         if (logSurplus > 0) {
             Item[] logs = {Items.OAK_LOG, Items.BIRCH_LOG, Items.SPRUCE_LOG,
                     Items.JUNGLE_LOG, Items.ACACIA_LOG, Items.DARK_OAK_LOG};
@@ -3192,9 +3557,9 @@ public class NpcEntity extends PathfinderMob {
     }
 
     private boolean surplusIsBig() {
-        return countItem(Items.OAK_PLANKS) > 48 || countLogs() > 16
-                || countItem(Items.COBBLESTONE) > 32 || countItem(Items.BREAD) > 8
-                || countItem(Items.COAL) > 12 || countItem(Items.RAW_IRON) > 8
+        return countItem(Items.OAK_PLANKS) >= 24 || countLogs() >= 8
+                || countItem(Items.COBBLESTONE) >= 16 || countItem(Items.BREAD) >= 6
+                || countItem(Items.COAL) >= 6 || countItem(Items.RAW_IRON) >= 4
                 || !campNeedKind.isEmpty() && campNeedCarryingEnough();
     }
 
@@ -3278,8 +3643,8 @@ public class NpcEntity extends PathfinderMob {
 
     private int benchPlankGoal() {
         return switch (job == null ? "" : job) {
-            case "costruttore" -> 48;
-            case "raccoglitore", "mercante" -> 24;
+            case "costruttore" -> 32;
+            case "raccoglitore", "mercante" -> 16;
             default -> 16;
         };
     }
@@ -3690,6 +4055,20 @@ public class NpcEntity extends PathfinderMob {
 
     /** Letto gia' rivendicato da un altro NPC (coppia/genitore esclusi: si condivide). */
     private boolean bedClaimedByOther(ServerLevel level, BlockPos head) {
+        CampRegistry.Camp camp = home == null ? null
+                : CampRegistry.get(level).campNear(home, 2);
+        if (camp != null) {
+            long holders = camp.bedClaims.entrySet().stream()
+                    .filter(e -> e.getValue().equals(head)
+                            && !e.getKey().equals(this.getUUID())
+                            && !e.getKey().equals(family.partnerId)).count();
+            if (holders >= 1 && camp.bedClaims.get(this.getUUID()) == null
+                    && !head.equals(camp.bedClaims.get(family.partnerId))) {
+                // Un letto, un titolare (+coppia): niente furti.
+                boolean partnerBed = head.equals(camp.bedClaims.get(family.partnerId));
+                if (!partnerBed) return true;
+            }
+        }
         for (NpcEntity other : campNpcs(level, 40)) {
             if (other == this || !other.isAlive()) continue;
             if (head.equals(other.bedPos)) {
@@ -3866,6 +4245,17 @@ public class NpcEntity extends PathfinderMob {
         this.setPos(liePos.getX() + 0.5, y, liePos.getZ() + 0.5);
         this.setDeltaMovement(0.0, 0.0, 0.0);
         stopNavigation();
+        // Posa vanilla vera: startSleeping sincronizza sleepingPos, il
+        // renderer ribalta il corpo sul letto (testa sul cuscino).
+        // Senza, restava in piedi sul letto con la testa nel muro.
+        if (bedPos != null && pos.equals(bedPos)) {
+            this.startSleeping(bedPos);
+        } else {
+            // Fieno/giaciglio in capanna: sdraiato vero, orientato al falo'.
+            if (home != null) faceToward(home.getX() + 0.5, home.getZ() + 0.5);
+            this.setSleepingPos(pos.immutable());
+            this.setPose(Pose.SLEEPING);
+        }
         this.setPose(Pose.SLEEPING);
         sleepingInBed = true;
         sleepingOnHay = onHay;
@@ -3880,7 +4270,14 @@ public class NpcEntity extends PathfinderMob {
         sleepingOnHay = false;
         sleepSinceTick = -1;
         wakeCooldownTick = now + 200;
+        this.clearSleepingPos();
         this.setPose(Pose.STANDING);
+        // Alzata visibile: passo a lato del letto, niente in piedi sul letto.
+        if (bedPos != null) {
+            BlockPos stand = findStandPos(level, bedPos);
+            if (stand != null) this.setPos(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5);
+        }
+        setAnimAction(ANIM_WAVE, 20);
         if (bedPos != null) setBedOccupied(level, bedPos, false);
         setAnimAction(ANIM_NONE, 1);
     }
@@ -3911,6 +4308,11 @@ public class NpcEntity extends PathfinderMob {
             return;
         }
         assignBed(level, now);
+        if (bedPos != null && home != null) {
+            CampRegistry registry = CampRegistry.get(level);
+            CampRegistry.Camp camp = registry.campNear(home, 2);
+            if (camp != null) registry.claimBed(camp, this.getUUID(), bedPos);
+        }
         BlockPos target = bedPos != null ? bedPos : findSleepSpot(level);
         if (target == null) {
             // Ultimo ripiego: dentro la capanna, testa china (mai esposto).
@@ -4992,8 +5394,38 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
+    /** Compagno: stesso campo, famiglia o player. Mai un bersaglio. */
+    private boolean isAlly(net.minecraft.world.entity.Entity e) {
+        if (e instanceof Player) return true;
+        if (!(e instanceof NpcEntity other)) return false;
+        if (other == this) return true;
+        UUID id = other.getUUID();
+        if (id.equals(family.partnerId) || id.equals(family.parentIds[0])
+                || id.equals(family.parentIds[1]) || family.childIds.contains(id)) return true;
+        return home != null && other.home != null && other.home.distSqr(home) <= 16;
+    }
+
+    @Override
+    public boolean canAttack(net.minecraft.world.entity.LivingEntity target) {
+        return target instanceof Monster && target.isAlive() && !isAlly(target);
+    }
+
     @Override
     public boolean hurt(DamageSource source, float amount) {
+        // Niente friendly fire: colpo di un compagno = errore, danno
+        // annullato, nessuna ritorsione a catena, scuse dell'aggressore.
+        if (!this.level().isClientSide() && source.getEntity() instanceof NpcEntity attacker
+                && isAlly(attacker)) {
+            this.setLastHurtByMob(null);
+            attacker.combatThreatId = null;
+            long now = this.level().getGameTime();
+            if (now - attacker.lastApologyTick > 1200) {
+                attacker.lastApologyTick = now;
+                attacker.announceNearby((ServerLevel) this.level(),
+                        "<" + attacker.family.fullName() + "> Scusa, non volevo colpirti!", 24);
+            }
+            return false;
+        }
         boolean ok = super.hurt(source, amount);
         if (ok && !this.level().isClientSide() && sleepingInBed) {
             wakeUp((ServerLevel) this.level(), this.level().getGameTime());
@@ -5067,6 +5499,23 @@ public class NpcEntity extends PathfinderMob {
      * dall'inventario, riparo con LOS invece del centro campo, strafe
      * anti-arciere nel riflesso, allarme ai compagni, isteresi ritirata.
      */
+    private boolean allyInMeleeLine(ServerLevel level, Monster hostile) {
+        Vec3 from = this.getEyePosition();
+        Vec3 to = hostile.getEyePosition();
+        double hostileDist = from.distanceTo(to);
+        for (NpcEntity ally : campNpcs(level, 8)) {
+            if (ally == this || !ally.isAlive()) continue;
+            Vec3 c = ally.position().add(0, 0.9, 0);
+            Vec3 ab = to.subtract(from);
+            double t = ab.lengthSqr() == 0 ? 0
+                    : Math.max(0, Math.min(1, c.subtract(from).dot(ab) / ab.lengthSqr()));
+            Vec3 closest = from.add(ab.scale(t));
+            if (t > 0.1 && t < 0.95 && closest.distanceTo(c) < 0.7
+                    && from.distanceTo(c) < hostileDist) return true;
+        }
+        return false;
+    }
+
     private boolean tickCombat(ServerLevel level, long now) {
         if (now < nextCombatScanTick) return false;
         nextCombatScanTick = now + 10;
@@ -5145,6 +5594,10 @@ public class NpcEntity extends PathfinderMob {
             // Contro arciere il riflesso fa lo strafe; qui path di base.
             if (!(hostile instanceof AbstractSkeleton)) navigateToEntity(hostile, 1.08, true);
             else if (this.getNavigation().isDone()) navigateToEntity(hostile, 1.08, true);
+        } else if (now >= nextMeleeTick && this.hasLineOfSight(hostile)
+                && allyInMeleeLine(level, hostile)) {
+            nextMeleeTick = now + 10; // compagno in mezzo: trattieni il colpo
+            return true;
         } else if (now >= nextMeleeTick && this.hasLineOfSight(hostile)) {
             nextMeleeTick = now + 12;
             faceToward(hostile.getX(), hostile.getZ());
@@ -5296,9 +5749,9 @@ public class NpcEntity extends PathfinderMob {
         if (!canModifyWorld(level)) return false;
         long now = level.getGameTime();
         List<BlockPos> candidates = new ArrayList<>();
-        for (int i = 0; i < 60 && candidates.size() < 8; i++) {
-            int x = home.getX() + this.random.nextInt(33) - 16;
-            int z = home.getZ() + this.random.nextInt(33) - 16;
+        for (int i = 0; i < 240 && candidates.size() < 12; i++) {
+            int x = home.getX() + this.random.nextInt(41) - 20;
+            int z = home.getZ() + this.random.nextInt(41) - 20;
             if (!chunkLoaded(level, x, z)) continue;
             double ndx = x - this.getX(), ndz = z - this.getZ();
             if (ndx * ndx + ndz * ndz > 32 * 32) continue;
@@ -5333,9 +5786,20 @@ public class NpcEntity extends PathfinderMob {
         for (BlockPos cand : candidates) {
             BlockPos stand = findStandPos(level, cand);
             if (stand == null) { blacklistMine(cand, kind, now); continue; }
-            if (pathChecks++ >= 3) break;
+            if (pathChecks++ >= 5) break;
             var path = this.getNavigation().createPath(stand, 0);
-            if (path == null || !path.canReach()) { blacklistMine(cand, kind, now); continue; }
+            boolean reachable = path != null && path.canReach();
+            if (!reachable && insideHomeFence(this.blockPosition())
+                    && !insideHomeFence(stand)) {
+                // Oltre il recinto: raggiungibile via cancello (rotta a tappe).
+                BlockPos gate = resolveCampGate(level, now);
+                BlockPos approach = gate == null ? null : gateApproach(level, gate, true);
+                if (approach != null) {
+                    var gatePath = this.getNavigation().createPath(approach, 0);
+                    reachable = gatePath != null && gatePath.canReach();
+                }
+            }
+            if (!reachable) { blacklistMine(cand, kind, now); continue; }
             mineTarget = cand.immutable();
             mineStandPos = stand.immutable();
             mineKind = kind;
