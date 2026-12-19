@@ -43,6 +43,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.npc.AbstractVillager;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Block;
@@ -333,7 +334,7 @@ public final class CampManager {
     private static void ensureFootprintChunksLoaded(ServerLevel level, BlockPos center) {
         for (int cx = (center.getX() - 8) >> 4; cx <= (center.getX() + 8) >> 4; cx++) {
             for (int cz = (center.getZ() - 8) >> 4; cz <= (center.getZ() + 8) >> 4; cz++) {
-                level.getChunk(cx, cz);
+                level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, true);
             }
         }
     }
