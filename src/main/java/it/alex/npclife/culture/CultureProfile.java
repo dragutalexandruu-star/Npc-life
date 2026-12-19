@@ -195,6 +195,7 @@ public final class CultureProfile {
 
     /** Muove i valori verso il bersaglio: al massimo {@code step} per valore. */
     public void driftToward(int[] target, int step) {
+        step = Math.max(0, step);
         for (int i = 0; i < values.length && i < target.length; i++) {
             int delta = target[i] - values[i];
             values[i] += Math.max(-step, Math.min(step, delta));
