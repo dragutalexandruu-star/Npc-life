@@ -1496,6 +1496,29 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
+    private BlockPos findFreeSpotNearHome(ServerLevel level, int radius) {
+        if (home == null) return null;
+        for (int i = 0; i < 24; i++) {
+            int dx = this.random.nextInt(radius * 2 + 1) - radius;
+            int dz = this.random.nextInt(radius * 2 + 1) - radius;
+            if (Math.abs(dx) < 3 && Math.abs(dz) < 3) continue;
+            BlockPos pos = home.offset(dx, 0, dz);
+            if (!chunkLoaded(level, pos)) continue;
+            int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                    pos.getX(), pos.getZ());
+            pos = new BlockPos(pos.getX(), y, pos.getZ());
+            BlockState ground = level.getBlockState(pos.below());
+            if (level.getBlockState(pos).isAir()
+                    && (ground.is(Blocks.GRASS_BLOCK) || ground.is(Blocks.DIRT)
+                    || ground.is(Blocks.PODZOL) || ground.is(Blocks.COARSE_DIRT)
+                    || ground.is(Blocks.SAND) || ground.is(Blocks.GRAVEL)
+                    || ground.is(Blocks.SNOW_BLOCK) || ground.is(Blocks.MOSS_BLOCK))) {
+                return pos;
+            }
+        }
+        return null;
+    }
+
     private void buildHouse(ServerLevel level) {
         if (!canModifyWorld(level) || countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST) return;
         BlockPos spot = findFreeSpotNearHome(level, 20);
