@@ -69,6 +69,84 @@ public final class BaseKnowledge {
         return minor ? 0.35 : teen ? 0.7 : 1.0;
     }
 
+    // --- Cibo: commestibile, cottura, ricette, procurarsi cibo ---
+
+    /**
+     * Classificazione cibo: "pronto" sicuro, "crudo" da cuocere,
+     * "rischio" fame/veleno se crudo, "mai" non mangiare mai,
+     * "ingrediente" non si mangia cosi'.
+     */
+    public static String foodKind(String item) {
+        return switch (item) {
+            case "bread", "apple", "cooked_beef", "cooked_porkchop",
+                 "cooked_chicken", "cooked_mutton", "cooked_rabbit",
+                 "cooked_cod", "cooked_salmon", "baked_potato",
+                 "sweet_berries", "carrot", "melon_slice", "cookie",
+                 "pumpkin_pie", "mushroom_stew", "dried_kelp" -> "pronto";
+            case "beef", "porkchop", "mutton", "rabbit", "cod", "salmon",
+                 "potato" -> "crudo";
+            case "chicken", "rotten_flesh", "spider_eye" -> "rischio";
+            case "poisonous_potato", "pufferfish" -> "mai";
+            case "wheat", "egg", "milk_bucket", "sugar", "cocoa_beans",
+                 "wheat_seeds", "beetroot_seeds" -> "ingrediente";
+            default -> "sconosciuto";
+        };
+    }
+
+    /** Risultato cottura (fornace/fumicatore/falo'), "" se non si cuoce. */
+    public static String cookResult(String item) {
+        return switch (item) {
+            case "beef" -> "cooked_beef";
+            case "porkchop" -> "cooked_porkchop";
+            case "chicken" -> "cooked_chicken";
+            case "mutton" -> "cooked_mutton";
+            case "rabbit" -> "cooked_rabbit";
+            case "potato" -> "baked_potato";
+            case "cod" -> "cooked_cod";
+            case "salmon" -> "cooked_salmon";
+            default -> "";
+        };
+    }
+
+    /** Ricette cibo essenziali: ingrediente principale e quantita'. */
+    public static int foodRecipeCost(String food) {
+        return switch (food) {
+            case "bread" -> 3;        // 3 grano
+            case "cake" -> 3;         // 3 grano + 3 latte + 2 zucchero + 1 uovo
+            case "cookie" -> 2;       // 2 grano + 1 cacao -> 8
+            case "pumpkin_pie" -> 1;  // zucca + zucchero + uovo
+            case "mushroom_stew" -> 2; // fungo rosso + marrone + ciotola
+            case "bucket" -> 3;       // 3 lingotti, per mungitura
+            case "shears" -> 2;       // 2 lingotti, per tosatura
+            default -> 0;
+        };
+    }
+
+    /** Dove procurarsi cibo, in ordine di preferenza rispettosa. */
+    public static String foodSource(String need) {
+        return switch (need) {
+            case "carne" -> "caccia solo se popolazione sopra soglia, lascia riproduttori, mai cuccioli";
+            case "latte" -> "secchio sulla mucca; latte toglie veleno ed effetti";
+            case "lana" -> "tosatura pecora con cesoie, non ucciderla per la lana";
+            case "uova" -> "raccogli uova cadute vicino ai polli";
+            case "bacche" -> "cespuglio maturo, lascia ricrescere";
+            case "mele" -> "raccogli mele cadute dalle foglie";
+            case "orto" -> "carote/patate/grano/barbabietole maturi, ripianta semi";
+            case "pane" -> "3 grano al banco da lavoro";
+            case "cottura" -> "falo senza combustibile, fornace/fumicatore con carbone o legno";
+            default -> "cassa comune, compagni, raccolta";
+        };
+    }
+
+    /** Soglia popolazione per cacciare una specie (riproduttori salvi). */
+    public static int huntPopulationThreshold(String species) {
+        return switch (species) {
+            case "sheep" -> 8; // la pecora serve viva per la lana
+            case "cow", "pig", "chicken" -> 6;
+            default -> Integer.MAX_VALUE; // altre specie: non cacciare
+        };
+    }
+
     /** Schema insediamento per fase (vedi design_modelli_insediamento). */
     public static String settlementSchema(String phase) {
         return switch (phase) {

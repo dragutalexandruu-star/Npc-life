@@ -79,7 +79,7 @@ final class NpcBrainComponent {
                 .knownDanger(s.knownDangerHere()).build());
         candidates.add(DecisionCandidate.builder("safety-home", GoalKind.SAFETY)
                 .safetyGain(0.9).distanceBlocks(Math.min(14, s.distanceHome()))
-                .obligation(s.night() ? 0.8 : 0.2).build());
+                .obligation(s.night() ? 0.9 : 0.2).build()); // scala: notte=4, sicurezza alta
         candidates.add(DecisionCandidate.builder("family-care", GoalKind.FAMILY)
                 .familyValue(s.childHungry() ? 1.0 : 0.55).socialGain(0.4)
                 .obligation(s.childHungry() ? 0.95 : 0.3)
@@ -95,6 +95,8 @@ final class NpcBrainComponent {
                 .preferenceBias(memory.preferenceFor("work", s.night() ? "night" : "day"))
                 .knownDanger(s.knownDangerHere())
                 .vetoFactor(s.night() ? 0.0 : 1.0).build());
+        // Scala priorita' (PRIORITA_NPC.md): lavoro vietato di notte (4>7),
+        // riposo obbligato di notte, famiglia affamata (5) sopra lavoro.
         candidates.add(DecisionCandidate.builder("rest", GoalKind.REST)
                 .restGain(0.9).routine(s.night() ? 0.9 : 0.1)
                 .vetoFactor(s.night() || s.evening() ? 1.0 : 0.0).build());
@@ -109,10 +111,16 @@ final class NpcBrainComponent {
         return lastGoal;
     }
 
-    /** Reward/punishment leggero: esito vero -> valore azione+contesto, con decadimento. */
+    /**
+     * Reward/punishment leggero: esito vero -> valore azione+contesto.
+     * La magnitudine e' sempre positiva in ingresso, il segno lo mette
+     * l'esito: successo premia, fallimento punisce. (Prima il clamp a
+     * positivo premiava anche i fallimenti.)
+     */
     void recordOutcome(String action, String context, boolean success, double magnitude) {
+        double signed = Math.max(0.05, Math.min(1.0, Math.abs(magnitude)));
         memory.recordOutcome(action, context, "survival", success,
-                Math.max(0.05, Math.min(1.0, magnitude)),
+                success ? signed : -signed,
                 ExperienceMemory.LearningMode.PRACTICE, 60, false, false);
     }
 

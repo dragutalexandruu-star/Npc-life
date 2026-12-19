@@ -23,6 +23,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -47,6 +48,8 @@ import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.PathType;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
+import net.minecraft.world.entity.vehicle.AbstractBoat;
+import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 import it.alex.npclife.family.Affinity;
@@ -59,7 +62,9 @@ import it.alex.npclife.family.Genealogy;
 import it.alex.npclife.family.LifeStage;
 import it.alex.npclife.brain.BaseKnowledge;
 import it.alex.npclife.brain.CombatPolicy;
+import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
+import it.alex.npclife.brain.WaterNavigation;
 import it.alex.npclife.trade.TradeService;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
@@ -207,8 +212,56 @@ public class NpcEntity extends PathfinderMob {
     private long lastNavIssueTick = -100000; // ultimo pathfinding vero
     private long navBackoffUntilTick = 0;    // anti-ripetizione stessa meta
     private long nextWanderTick = 0;         // pausa naturale tra due passeggiate
-    private Vec3 stuckCheckPos = null;       // watchdog incastro
+    private Vec3 stuckCheckPos = null;       // watchdog incastro (finestra progresso)
     private long nextStuckCheckTick = 0;
+    private long stuckWindowStartTick = 0;
+    private double stuckWindowGoalDist = Double.MAX_VALUE;
+    private Vec3 stuckWindowTarget = null;
+    // --- Acqua/barche (transienti, mai in NBT: cio' che deve sopravvivere
+    // al reload e' l'esperienza in ExperienceMemory, gia' persistita) ---
+    private WaterNavigation.SwimAction swimAction = WaterNavigation.SwimAction.NONE;
+    private Vec3 swimTarget = null;       // uscita/meta impegnata (niente ripensamenti)
+    private Vec3 swimFinalGoal = null;    // meta finale oltre l'acqua
+    private Vec3 swimEntryPos = null;     // dove e' entrato in acqua
+    private Vec3 swimSidestepTarget = null;
+    private long swimSidestepUntilTick = 0;
+    private long swimStartTick = -1;
+    private long swimLastProgressTick = 0;
+    private double swimBestDist = Double.MAX_VALUE;
+    private double swimEstimatedWidth = 0;
+    private int swimSidestepCount = 0;
+    private long eyeUnderwaterSinceTick = -1;
+    private Vec3 detourWaypoint = null;   // rotta di terra dopo fallimento in acqua
+    private Vec3 detourFinalGoal = null;
+    private long detourUntilTick = 0;
+    private int waterFailureCount = 0;    // di sessione: scala l'offset del detour
+    private long boatPassengerSinceTick = -1;
+    private boolean boatTrapRecorded = false;
+    private BlockPos boatSafeShore = null;
+    private Vec3 boatExitGoal = null;     // meta conservata mentre e' in barca
+    private long nextBoatShoreScanTick = 0;
+    /** Viaggio in barca voluto (craft/posa/guida propri, o compagno sul
+     *  secondo posto): solo con questo true puo' salire su una barca. */
+    private boolean intentionalBoatRide = false;
+    private static final int BOAT_PHASE_NONE = 0;
+    private static final int BOAT_PHASE_PREP = 1;    // craft/posa a riva
+    private static final int BOAT_PHASE_DRIVING = 2; // guida verso lo sbarco
+    private int boatPhase = BOAT_PHASE_NONE;
+    private long boatPrepUntilTick = 0;
+    private Vec3 boatLaunchPos = null;
+    private Vec3 boatLanding = null;
+    private Vec3 boatFinalGoal = null;
+    private UUID boatOwnedId = null;   // barca craftata da lui: da recuperare
+    private UUID boatDriverId = null;  // se compagno: chi guida
+    private long boatDriveStartTick = 0;
+    private long boatLastProgressTick = 0;
+    private double boatBestDist = Double.MAX_VALUE;
+    private int boatSidestepCount = 0;
+    private long boatSidestepUntilTick = 0;
+    private int boatSidestepSide = 1;
+    private long boatCooldownUntilTick = 0; // dopo fallimento: rotta di terra
+    private Vec3 pendingBoatGoal = null;    // dopo uscita a riva: prepara barca
+    private Vec3 pendingBoatLanding = null;
     // --- Effetti visivi leggeri (transienti, mai in NBT) ---
     private long nextVisualTick = 0;      // cadenza particelle sfalsata per NPC
     private String lastNameplate = "";    // cache targhetta: niente sync a vuoto
@@ -228,6 +281,61 @@ public class NpcEntity extends PathfinderMob {
     private int clientPrevAnimActionStartTick = 0;
     private int clientPrevAnimActionEndTick = -1000;
     private double appliedScale = -1.0;   // ultima scala crescita applicata
+    // --- Progresso visibile + impegno (PRIORITA_NPC.md) ---
+    // Routine visibili vai-e-fai: cassa del campo, banco da lavoro,
+    // sessione di cantiere. Una alla volta, portate a termine salvo
+    // priorita' superiore (PriorityScale). Transienti: il checkpoint
+    // vero (lotto/fase cantiere, letto) e' persistito sotto.
+    private static final int ROUTINE_NONE = 0;
+    private static final int ROUTINE_CHEST = 1; // vai alla cassa, apri, deposita/ritira
+    private static final int ROUTINE_BENCH = 2; // vai al banco, crafta visibile
+    private static final int ROUTINE_BUILD = 3; // sessione cantiere graduale
+    private static final int ROUTINE_COOK = 4;  // cottura al falo'/fornace
+    private int routinePhase = ROUTINE_NONE;
+    private BlockPos routineTarget = null;      // cassa/banco della routine
+    private BlockPos routineStandPos = null;    // cella in piedi validata
+    private long routineUntilTick = 0;          // timeout routine (anti-incastro)
+    private long routineWorkUntilTick = 0;      // fine fase lavoro sul posto (0 = in viaggio)
+    private int routineQuota = 0;               // blocchi restanti nella sessione cantiere
+    private long chestCooldownTick = 0;         // anti ping-pong cassa
+    private long benchCooldownTick = 0;         // anti ping-pong banco
+    private long lastEveningDepositDay = -1;    // deposito serale una volta al giorno
+    private BlockPos cachedChestPos = null;     // cassa campo nota (layout o scansione)
+    private BlockPos cachedBenchPos = null;     // banco campo noto (layout o scansione)
+    private long nextLogMineTick = 0;           // timer separati: un fallimento
+    private long nextStoneMineTick = 0;         // non blocca l'altro ramo
+    private int minedSinceMeal = 0;             // fame mining: -1 ogni 4 blocchi (persistito)
+    // Sonno vero: letto assegnato per NPC/coppia (testa letto, persistito),
+    // giaciglio di fieno/pavimento se i letti non bastano (persistito).
+    private BlockPos bedPos = null;
+    private BlockPos sleepSpotPos = null;
+    private boolean sleepingInBed = false;      // sdraiato adesso (Pose.SLEEPING)
+    private boolean sleepingOnHay = false;
+    private long sleepSinceTick = -1;
+    private long lastSleepHealTick = 0;
+    private long wakeCooldownTick = 0;          // dopo sveglia per pericolo: non riaddormentarsi subito
+    private long nextBedSearchTick = 0;
+    // Cantiere graduale con impegno: piano salvato (lotto riservato, fase,
+    // materiali mancanti stimati), ripresa mattina/dopo rifornimento.
+    private BlockPos buildLot = null;           // angolo (x0,y,z0) lotto 5x5 persistito
+    private int buildStage = 0;                 // blocchi del piano gia' piazzati (persistito)
+    private int buildMaterialsMissing = 0;      // assi mancanti stimate (persistito)
+    private long nextBuildSessionTick = 0;
+    // Bisogno campo assegnato a me (persistito): legno/pietra/cibo/ferro/lana.
+    private String campNeedKind = "";
+    private long nextCampNeedCheckTick = 0;
+    // Caccia rispettosa e routine cibo (transienti).
+    private UUID huntTargetId = null;
+    private long huntUntilTick = 0;
+    private long nextHuntTick = 0;
+    private long nextHarvestTick = 0;
+    private String role = "";            // specializzazione (persistita), sopra job base
+    private long nextRoleReviewTick = 0;
+    private long nextChestScanTick = 0;  // throttle scansioni layout assente
+    private long nextBenchScanTick = 0;
+    private long nextCookScanTick = 0;
+    private long nextSleepSpotSearchTick = 0;
+    private BlockPos cachedCookPos = null;
 
     public NpcEntity(EntityType<? extends PathfinderMob> type, Level level) {
         super(type, level);
@@ -237,6 +345,7 @@ public class NpcEntity extends PathfinderMob {
         if (this.getNavigation() instanceof GroundPathNavigation groundNav) {
             groundNav.setCanOpenDoors(true);
             groundNav.setCanPassDoors(true);
+            groundNav.setCanFloat(true); // in acqua galleggia, non affonda sul path
         }
         this.setPathfindingMalus(PathType.DOOR_WOOD_CLOSED, 0.0f);
         // Istinto: mai path attraverso fuoco/lava/cactus, acqua solo se serve.
@@ -432,6 +541,9 @@ public class NpcEntity extends PathfinderMob {
         caravanCargoItemId = cargoItemId == null ? "" : cargoItemId;
         caravanGroupId = groupId == null ? UUID.randomUUID() : groupId;
         caravanLeader = leader;
+        if (sleepingInBed && this.level() instanceof ServerLevel serverLevel) {
+            wakeUp(serverLevel, serverLevel.getGameTime());
+        }
         caravanStartTick = this.level().getGameTime();
         this.entityData.set(DATA_BACKPACK, true);
         stopNavigation();
@@ -482,6 +594,10 @@ public class NpcEntity extends PathfinderMob {
             TradeService.onArrived(level, this);
             return;
         }
+        // In acqua comanda tickWater (impegno verso caravanDest): niente
+        // stop notturno a mollo e niente tappe che invertono la direzione.
+        if (swimAction != WaterNavigation.SwimAction.NONE || this.isInWater()
+                || boatPhase != BOAT_PHASE_NONE) return;
         long dayTime = level.getDayTime() % 24000L;
         if (dayTime >= 13000 && dayTime < 23000) {
             stopNavigation(); // notte: campo improvvisato, zaino in spalla
@@ -504,6 +620,34 @@ public class NpcEntity extends PathfinderMob {
         }
         int stepY = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
                 stepX, stepZ);
+        // Controllo fluido sulla tappa: fiume/lago stretto si nuota verso
+        // caravanDest; acqua larga/ignota con assi = barca vera da riva;
+        // senza materiali rotta di terra lungo la costa, senza entrare
+        // in un oceano a nuoto. Mai richiamo a casa.
+        if (isFluidAt(level, stepX, stepY, stepZ) || isFluidAt(level, stepX, stepY - 1, stepZ)
+                || isFluidAt(level, midX, level.getHeight(
+                        net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                        midX, midZ) - 1, midZ)) {
+            Vec3 dest = Vec3.atCenterOf(caravanDest);
+            BlockPos farShore = findShoreToward(level,
+                    dest.x - this.getX(), dest.z - this.getZ(), 72);
+            double farDist = farShore == null ? -1.0
+                    : horizDistTo(farShore.getX() + 0.5, farShore.getZ() + 0.5);
+            WaterNavigation.CrossingMode mode = WaterNavigation.decideCrossingMode(
+                    farShore != null, farDist, personalMaxCrossingWidth(),
+                    hasBoatMaterials(), false, family.stage().isMinor(),
+                    now < boatCooldownUntilTick);
+            if (mode == WaterNavigation.CrossingMode.BOAT) {
+                startBoatPrep(level, dest,
+                        farShore != null ? Vec3.atBottomCenterOf(farShore) : null, now);
+                return;
+            }
+            if (mode == WaterNavigation.CrossingMode.DETOUR && detourWaypoint == null) {
+                swimEntryPos = this.position();
+                startLandDetour(level, dest, now);
+                return;
+            }
+        }
         navigateTo(stepX + 0.5, stepY, stepZ + 0.5, 0.78, false);
     }
     public void setJob(String job) { this.job = job; refreshNameplate(); }
@@ -575,8 +719,16 @@ public class NpcEntity extends PathfinderMob {
      */
     public boolean shareFoodWith(NpcEntity other) {
         if (other == null || other == this || !other.isAlive() || other.foodLevel >= 16) return false;
-        Item[] foods = {Items.BREAD, Items.APPLE, Items.COOKED_BEEF, Items.COOKED_PORKCHOP,
-                Items.SWEET_BERRIES, Items.CARROT, Items.BAKED_POTATO};
+        // Solo cibo pronto/sicuro (BaseKnowledge): mai patata velenosa,
+        // mai pesce palla, mai pollo crudo. Carne cruda solo disperato.
+        Item[] foods = foodLevel <= 4
+                ? new Item[]{Items.BREAD, Items.APPLE, Items.COOKED_BEEF, Items.COOKED_PORKCHOP,
+                        Items.COOKED_CHICKEN, Items.COOKED_MUTTON, Items.BAKED_POTATO,
+                        Items.SWEET_BERRIES, Items.CARROT, Items.BEEF, Items.PORKCHOP, Items.MUTTON}
+                : new Item[]{Items.BREAD, Items.APPLE, Items.COOKED_BEEF, Items.COOKED_PORKCHOP,
+                        Items.COOKED_CHICKEN, Items.COOKED_MUTTON, Items.COOKED_RABBIT,
+                        Items.BAKED_POTATO, Items.SWEET_BERRIES, Items.CARROT,
+                        Items.MELON_SLICE, Items.COOKIE, Items.PUMPKIN_PIE};
         for (Item food : foods) {
             int count = countItem(food);
             if (count >= 2 || (count >= 1 && foodLevel >= 16)) {
@@ -820,6 +972,48 @@ public class NpcEntity extends PathfinderMob {
      */
     private boolean navigateTo(double x, double y, double z, double speed, boolean urgent) {
         long now = this.level().getGameTime();
+        // Passeggero in barca / preparazione barca: comanda tickBoat,
+        // niente path da seduto o mete che interrompono il craft a riva.
+        if (boatPhase == BOAT_PHASE_PREP && urgent) {
+            boatPhase = BOAT_PHASE_NONE; // fuga: molla il craft, scappa
+            boatFinalGoal = null;
+        } else if (boatPhase != BOAT_PHASE_NONE) return true;
+        if (this.isPassenger() && this.getVehicle() instanceof AbstractBoat) return false;
+        if (swimAction != WaterNavigation.SwimAction.NONE) {
+            // Impegno di nuoto: le mete ripetute del think (tappe carovana,
+            // wander, rientro serale) NON devono combattere con la direzione
+            // di nuoto (era l'oscillazione avanti-indietro). Aggiorna solo la
+            // meta finale; una meta urgente davvero diversa (fuga) ri-decide.
+            Vec3 wanted = new Vec3(x, y, z);
+            if (urgent && swimTarget != null
+                    && wanted.distanceToSqr(swimTarget) > 144.0
+                    && this.level() instanceof ServerLevel serverLevel) {
+                navTargetPos = wanted;
+                swimAction = WaterNavigation.SwimAction.NONE;
+                beginSwimDecision(serverLevel, now, true);
+            } else if (!isCaravanTravelling() && !migrating) {
+                swimFinalGoal = wanted;
+            }
+            return true;
+        }
+        if (detourWaypoint != null && !urgent) {
+            Vec3 wanted = new Vec3(x, y, z);
+            boolean toDetour = wanted.distanceToSqr(detourWaypoint) < 4.0;
+            boolean homeward = home != null && !isCaravanTravelling() && !migrating
+                    && wanted.distanceToSqr(Vec3.atCenterOf(home)) < 36.0
+                    && (detourFinalGoal == null
+                        || detourFinalGoal.distanceToSqr(Vec3.atCenterOf(home)) > 36.0);
+            if (homeward) {
+                clearDetour(); // sera/notte/famiglia: la rotta alternativa si annulla
+            } else if (!toDetour && (isCaravanTravelling() || migrating
+                    || (detourFinalGoal != null
+                        && wanted.distanceToSqr(detourFinalGoal) < 784.0))) {
+                // Viaggio/esplorazione continua lungo la costa, non rientra
+                // in acqua allo stesso punto: redirect al waypoint di terra.
+                return navigateTo(detourWaypoint.x, detourWaypoint.y,
+                        detourWaypoint.z, speed, false);
+            }
+        }
         double adjusted = adjustedSpeed(speed, urgent);
         Vec3 target = new Vec3(x, y, z);
         boolean sameTarget = navTargetEntityId == null && navTargetPos != null
@@ -865,6 +1059,20 @@ public class NpcEntity extends PathfinderMob {
      */
     private boolean navigateToEntity(Entity target, double speed, boolean urgent) {
         if (target == null) return false;
+        if (this.isPassenger() && this.getVehicle() instanceof AbstractBoat) return false;
+        if (swimAction != WaterNavigation.SwimAction.NONE) {
+            // Come navigateTo: in acqua comanda l'impegno di nuoto.
+            if (urgent && swimTarget != null
+                    && target.position().distanceToSqr(swimTarget) > 144.0
+                    && this.level() instanceof ServerLevel serverLevel) {
+                navTargetPos = target.position();
+                swimAction = WaterNavigation.SwimAction.NONE;
+                beginSwimDecision(serverLevel, this.level().getGameTime(), true);
+            } else {
+                swimFinalGoal = target.position();
+            }
+            return true;
+        }
         long now = this.level().getGameTime();
         double adjusted = adjustedSpeed(speed, urgent);
         boolean sameEntity = target.getUUID().equals(navTargetEntityId);
@@ -894,6 +1102,16 @@ public class NpcEntity extends PathfinderMob {
 
     /** Waypoint urgente (strafe): salta i guard anti-ricalcolo, throttle del chiamante. */
     private boolean navigateToForced(double x, double y, double z, double speed) {
+        if (this.isPassenger() && this.getVehicle() instanceof AbstractBoat) return false;
+        if (swimAction != WaterNavigation.SwimAction.NONE
+                && this.level() instanceof ServerLevel serverLevel) {
+            // Waypoint urgente (fuoco/strafe) in acqua: ri-decidi il nuoto
+            // verso quella direzione invece di pathfinding che affonda.
+            navTargetPos = new Vec3(x, y, z);
+            swimAction = WaterNavigation.SwimAction.NONE;
+            beginSwimDecision(serverLevel, this.level().getGameTime(), true);
+            return true;
+        }
         double adjusted = adjustedSpeed(speed, true);
         boolean ok = this.getNavigation().moveTo(x, y, z, adjusted);
         navTargetPos = new Vec3(x, y, z);
@@ -976,39 +1194,1041 @@ public class NpcEntity extends PathfinderMob {
     }
 
     /**
-     * Watchdog incastro: path attivo ma quasi fermo per 2 secondi lontano
-     * dalla meta = incastrato (porta bloccata, angolo, altro NPC). Ferma,
-     * breve pausa se calmo, poi il think riprova con meta/path nuovi
-     * invece di vibrare contro l'ostacolo. In acqua non interviene
-     * (nuoto lento legittimo), in urgenza niente pausa.
+     * Watchdog incastro su progresso netto: in 4 secondi vissuti, mentre
+     * cerca di muoversi lontano dalla meta, ne' spostamento ne'
+     * avvicinamento alla meta = incastrato o in oscillazione tra mete
+     * alternate. In nuoto/barca comandano i loro timeout dedicati.
      */
     private ServerLevel level0() { return (ServerLevel) this.level(); }
 
     private void stuckWatchdog(long now) {
-        if (now < nextStuckCheckTick) return;
-        nextStuckCheckTick = now + 40;
-        Vec3 pos = this.position();
-        boolean noProgress = stuckCheckPos != null
-                && pos.distanceToSqr(stuckCheckPos) < 0.16
-                && navTargetPos != null && pos.distanceToSqr(navTargetPos) > 4.0
-                && now - lastNavIssueTick >= 40;
-        if (noProgress && (!this.getNavigation().isDone() || this.isInWater()
-                || this.getNavigation().isDone())) {
-            // Contratto anti-stuck: abbandona meta, registra fallimento
-            // (apprendimento), sceglie altro al prossimo think.
-            brain.recordDanger(this.blockPosition(), 0.55);
-            brain.recordOutcome("move", "blocked", false, 0.6);
-            if (mineTarget != null) {
-                blacklistMine(mineTarget, mineKind, now);
-                clearMineTarget(level0());
-            }
-            stopNavigation();
-            nextWanderTick = Math.max(nextWanderTick, now + 20 + this.random.nextInt(20));
-            nextActionTick = Math.min(nextActionTick, now + 40);
+        // Nuoto e barca hanno i loro controlli di progresso/timeout.
+        if (swimAction != WaterNavigation.SwimAction.NONE
+                || (this.isPassenger() && this.getVehicle() instanceof AbstractBoat)) {
             stuckCheckPos = null;
             return;
         }
+        if (now < nextStuckCheckTick) return;
+        nextStuckCheckTick = now + 40;
+        Vec3 pos = this.position();
+        double goalDist = navTargetPos == null ? Double.MAX_VALUE
+                : Math.sqrt((pos.x - navTargetPos.x) * (pos.x - navTargetPos.x)
+                        + (pos.z - navTargetPos.z) * (pos.z - navTargetPos.z));
+        boolean tryingToMove = !this.getNavigation().isDone()
+                || (this.isInWater() && goalDist > 4.0);
+        if (!tryingToMove || goalDist <= 2.5) {
+            stuckCheckPos = pos;
+            stuckWindowStartTick = now;
+            stuckWindowGoalDist = goalDist;
+            stuckWindowTarget = navTargetPos;
+            return;
+        }
+        if (stuckCheckPos == null) {
+            stuckCheckPos = pos;
+            stuckWindowStartTick = now;
+            stuckWindowGoalDist = goalDist;
+            stuckWindowTarget = navTargetPos;
+            return;
+        }
+        // Finestra di 4s vissuti indipendente dall'ultima richiesta di path:
+        // mete alternate (casa <-> meta) non resettano piu' il timer, e
+        // l'oscillazione sul posto viene vista come zero progresso netto
+        // sia in spostamento sia in avvicinamento alla meta.
+        if (now - stuckWindowStartTick < 80) return;
+        double displacement = Math.sqrt(
+                (pos.x - stuckCheckPos.x) * (pos.x - stuckCheckPos.x)
+                + (pos.z - stuckCheckPos.z) * (pos.z - stuckCheckPos.z));
+        // Progresso verso meta valido solo se la meta e' la stessa della
+        // finestra: un cambio meta non deve simulare progresso.
+        boolean sameGoal = stuckWindowTarget != null && navTargetPos != null
+                && stuckWindowTarget.distanceToSqr(navTargetPos) < 16.0;
+        double goalProgress = sameGoal ? stuckWindowGoalDist - goalDist : 0.0;
         stuckCheckPos = pos;
+        stuckWindowStartTick = now;
+        stuckWindowGoalDist = goalDist;
+        stuckWindowTarget = navTargetPos;
+        if (displacement >= 0.6 || goalProgress >= 0.6) return;
+        // Contratto anti-stuck: abbandona meta, registra fallimento
+        // (apprendimento), sceglie altro al prossimo think.
+        brain.recordDanger(this.blockPosition(), 0.55);
+        brain.recordOutcome("move", "blocked", false, 0.6);
+        if (mineTarget != null) {
+            blacklistMine(mineTarget, mineKind, now);
+            clearMineTarget(level0());
+        }
+        if (this.isInWater()) {
+            // In acqua senza impegno attivo (acqua bassa diventata profonda,
+            // reload a mollo): decidi il nuoto invece di fermarti.
+            beginSwimDecision(level0(), now, false);
+            return;
+        }
+        if (detourWaypoint != null && detourFinalGoal != null) {
+            // Waypoint di costa irraggiungibile: altro lato/offset piu'
+            // largo, il viaggio continua invece di arrendersi.
+            waterFailureCount++;
+            Vec3 finalGoal = detourFinalGoal;
+            clearDetour();
+            startLandDetour(level0(), finalGoal, now);
+            return;
+        }
+        stopNavigation();
+        nextWanderTick = Math.max(nextWanderTick, now + 20 + this.random.nextInt(20));
+        nextActionTick = Math.min(nextActionTick, now + 40);
+        stuckCheckPos = null;
+    }
+
+    // ================= Acqua: nuoto, rive, rotta di terra, barche =================
+    // Playtest: esploratore/mercante in acqua provavano a tornare a terra e
+    // non proseguivano. Cause: nessuna navigazione nuoto (GroundPathNavigation
+    // + FloatGoal senza spinta), tickHazardSafety che richiamava a homeSpot
+    // alle spalle ogni secondo, think che rimetteva la meta opposta (tappe
+    // carovana/wander senza controllo fluidi): oscillazione, e watchdog che
+    // non scattava perche' il timer si resettava a ogni meta alternata.
+    // Qui: decisione all'ingresso (WaterNavigation, logica pura), impegno
+    // verso l'uscita oltre l'acqua o verso la riva vicina, sterzo in
+    // superficie con risalita per aria, salita sulla riva, memoria del
+    // fallimento (ExperienceMemory) e rotta di terra lungo la costa che
+    // continua esplorazione/commercio. Barche: mai salire per collisione,
+    // se passeggero scende a riva (anti-trappola con timeout).
+
+    /** Mai passeggero di una barca altrui per collisione/pathfinding:
+     *  in vanilla una barca raccoglie i mob che la toccano, e l'NPC
+     *  restava intrappolato senza saper scendere ne' guidare. L'uso vero
+     *  della barca (craft/posa/guida) potra' alzare intentionalBoatRide. */
+    @Override
+    protected boolean canRide(Entity vehicle) {
+        if (vehicle instanceof AbstractBoat && !intentionalBoatRide) return false;
+        return super.canRide(vehicle);
+    }
+
+    @Override
+    public boolean startRiding(Entity vehicle, boolean force) {
+        if (vehicle instanceof AbstractBoat && !intentionalBoatRide) return false;
+        return super.startRiding(vehicle, force);
+    }
+
+    private boolean isFluidAt(ServerLevel level, int x, int y, int z) {
+        return chunkLoaded(level, x, z)
+                && !level.getFluidState(new BlockPos(x, y, z)).isEmpty();
+    }
+
+    private boolean isWaterAt(ServerLevel level, BlockPos pos) {
+        return chunkLoaded(level, pos)
+                && !level.getFluidState(pos).isEmpty()
+                && !level.getBlockState(pos).is(Blocks.LAVA);
+    }
+
+    /** Acqua profonda: fluido ai piedi e sotto, o non tocca terra.
+     *  Il guado basso (1 blocco) resta pathfinding normale. */
+    private boolean inDeepWater(ServerLevel level) {
+        if (!this.isInWater() || this.isPassenger()) return false;
+        BlockPos feet = this.blockPosition();
+        return isWaterAt(level, feet)
+                && (isWaterAt(level, feet.below()) || !this.onGround());
+    }
+
+    private double horizDistTo(double x, double z) {
+        double dx = x - this.getX(), dz = z - this.getZ();
+        return Math.sqrt(dx * dx + dz * dz);
+    }
+
+    /** Cella asciutta in piedi in questa colonna, entro tolleranze da refY:
+     *  suolo solido sotto, piedi/testa liberi e senza fluido. Null se no. */
+    private BlockPos dryStandInColumn(ServerLevel level, int x, int z,
+                                      double refY, double tolUp, double tolDown) {
+        if (!chunkLoaded(level, x, z)) return null;
+        int topY = level.getHeight(
+                net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+        for (int standY = topY; standY > topY - 4; standY--) {
+            if (standY > refY + tolUp || standY < refY - tolDown) continue;
+            BlockPos feet = new BlockPos(x, standY, z);
+            BlockPos ground = feet.below();
+            if (!level.getBlockState(ground).isFaceSturdy(level, ground, Direction.UP)) continue;
+            if (isFluidAt(level, x, standY, z)) continue;
+            if (!level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()) continue;
+            BlockPos head = feet.above();
+            if (!level.getBlockState(head).getCollisionShape(level, head).isEmpty()) continue;
+            return feet;
+        }
+        return null;
+    }
+
+    /** Prima riva asciutta salibile nella direzione data, o null entro maxDist
+     *  (o al confine dei chunk caricati: oltre e' ignoto, mai generare). */
+    private BlockPos findShoreToward(ServerLevel level, double dirX, double dirZ, int maxDist) {
+        double len = Math.sqrt(dirX * dirX + dirZ * dirZ);
+        if (!(len > 0.001)) return null;
+        double ux = dirX / len, uz = dirZ / len;
+        for (int d = 2; d <= maxDist; d++) {
+            int x = (int) Math.floor(this.getX() + ux * d);
+            int z = (int) Math.floor(this.getZ() + uz * d);
+            if (!chunkLoaded(level, x, z)) return null;
+            BlockPos shore = dryStandInColumn(level, x, z, this.getY(), 2.6, 3.0);
+            if (shore != null) return shore;
+        }
+        return null;
+    }
+
+    /** Riva asciutta salibile piu' vicina in qualsiasi direzione (16 raggi). */
+    private BlockPos findNearestShore(ServerLevel level, int maxRadius) {
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (int i = 0; i < 16; i++) {
+            double angle = i * Math.PI / 8.0;
+            BlockPos shore = findShoreToward(level, Math.cos(angle), Math.sin(angle), maxRadius);
+            if (shore == null) continue;
+            double dist = horizDistTo(shore.getX() + 0.5, shore.getZ() + 0.5);
+            if (dist < bestDist) { bestDist = dist; best = shore; }
+        }
+        return best;
+    }
+
+    /** Punto asciutto in piedi vicino a (cx,cz): discesa barca / waypoint costa. */
+    private BlockPos findDryStandNear(ServerLevel level, double cx, double cz,
+                                      double refY, int radius, double tolUp, double tolDown) {
+        BlockPos best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                int x = (int) Math.floor(cx) + dx;
+                int z = (int) Math.floor(cz) + dz;
+                BlockPos stand = dryStandInColumn(level, x, z, refY, tolUp, tolDown);
+                if (stand == null) continue;
+                double score = (stand.getX() + 0.5 - cx) * (stand.getX() + 0.5 - cx)
+                        + (stand.getZ() + 0.5 - cz) * (stand.getZ() + 0.5 - cz);
+                if (score < bestScore) { bestScore = score; best = stand; }
+            }
+        }
+        return best;
+    }
+
+    /** Meta finale che l'NPC stava perseguendo entrando in acqua, o null. */
+    private Vec3 swimGoalCandidate() {
+        if (isCaravanTravelling() && caravanDest != null) return Vec3.atCenterOf(caravanDest);
+        if (migrating && !Double.isNaN(migrateAngle)) {
+            return new Vec3(this.getX() + Math.cos(migrateAngle) * 48.0,
+                    this.getY(), this.getZ() + Math.sin(migrateAngle) * 48.0);
+        }
+        if (navTargetPos != null) return navTargetPos;
+        if (detourFinalGoal != null) return detourFinalGoal;
+        return null;
+    }
+
+    /** Fallimenti di attraversamento ricordati vicino a qui (luoghi WATER
+     *  con piu' fallimenti che successi): l'esperienza stringe la prudenza. */
+    private int rememberedWaterFailuresHere() {
+        int failures = 0;
+        for (ExperienceMemory.Place place : brain.memory().places()) {
+            if (place.kind() != ExperienceMemory.PlaceKind.WATER) continue;
+            double dx = place.x() - this.getX(), dz = place.z() - this.getZ();
+            if (dx * dx + dz * dz <= 256.0 && place.failures() > place.successes()) {
+                failures += place.failures() - place.successes();
+            }
+        }
+        return failures;
+    }
+
+    private void setWaterMalus(boolean avoidWater) {
+        this.setPathfindingMalus(PathType.WATER, avoidWater ? 24.0f : 8.0f);
+        this.setPathfindingMalus(PathType.WATER_BORDER, avoidWater ? 12.0f : 4.0f);
+    }
+
+    /**
+     * Decisione all'ingresso in acqua profonda: attraversare impegnati
+     * verso l'uscita nella direzione della meta, oppure uscire alla riva
+     * vicina e cercare rotta di terra. Misura la larghezza vera dell'acqua
+     * verso la meta (scansione solo in chunk caricati) e consulta memoria,
+     * abilita' nuoto, mestiere, eta', salute e fame.
+     */
+    private double personalMaxCrossingWidth() {
+        return WaterNavigation.maxCrossingWidth(
+                "esploratore".equals(job) || "mercante".equals(job) || isCaravanTravelling(),
+                family.stage().isMinor(), family.stage() == LifeStage.ELDER,
+                this.getMaxHealth() <= 0 ? 1.0 : this.getHealth() / this.getMaxHealth(),
+                foodLevel, brain.memory().skillLevel("nuoto"),
+                brain.memory().preferenceFor("swim", "crossing"));
+    }
+
+    private static final Item[] BOAT_PLANKS = {Items.OAK_PLANKS, Items.BIRCH_PLANKS,
+            Items.SPRUCE_PLANKS, Items.JUNGLE_PLANKS, Items.ACACIA_PLANKS,
+            Items.DARK_OAK_PLANKS, Items.MANGROVE_PLANKS, Items.CHERRY_PLANKS};
+
+    private int countBoatPlanks() {
+        int total = 0;
+        for (Item plank : BOAT_PLANKS) total += countItem(plank);
+        return total;
+    }
+
+    /** Barca in inventario o 5 assi per craftarla (ricetta vanilla). */
+    private boolean hasBoatMaterials() {
+        return countItem(Items.OAK_BOAT) > 0 || countBoatPlanks() >= 5;
+    }
+
+    private void beginSwimDecision(ServerLevel level, long now, boolean urgent) {
+        Vec3 goal = swimGoalCandidate();
+        swimEntryPos = this.position();
+        swimSidestepCount = 0;
+        swimSidestepTarget = null;
+        if (goal == null) {
+            BlockPos shore = findNearestShore(level, 36);
+            Vec3 target = shore != null ? Vec3.atBottomCenterOf(shore)
+                    : Vec3.atBottomCenterOf(homeSpot(level));
+            startSwim(WaterNavigation.SwimAction.SWIM_TO_SHORE, target, null,
+                    horizDistTo(target.x, target.z), now);
+            return;
+        }
+        double goalDist = horizDistTo(goal.x, goal.z);
+        BlockPos farShore = goalDist > 3.0
+                ? findShoreToward(level, goal.x - this.getX(), goal.z - this.getZ(), 72)
+                : null;
+        double farDist = farShore == null ? -1.0
+                : horizDistTo(farShore.getX() + 0.5, farShore.getZ() + 0.5);
+        double maxWidth = personalMaxCrossingWidth();
+        // Fuga: niente craft, ma una barca vuota gia' pronta vicino si
+        // prende e si guida via; altrimenti nuoto con limite allungato.
+        if (urgent && !family.stage().isMinor() && tryBoardNearbyBoat(level, goal, now)) {
+            return;
+        }
+        int failuresHere = rememberedWaterFailuresHere();
+        WaterNavigation.SwimAction action = WaterNavigation.decideEntry(
+                new WaterNavigation.EntryFacts(farDist, -1.0, goalDist,
+                        maxWidth, failuresHere, urgent));
+        if (action == WaterNavigation.SwimAction.SWIM_TO_GOAL) {
+            clearDetour();
+            Vec3 target = farShore != null ? Vec3.atBottomCenterOf(farShore) : goal;
+            startSwim(action, target, goal,
+                    farDist > 0 ? farDist : goalDist, now);
+            return;
+        }
+        // Attraversamento rifiutato: acqua troppo larga/ignota o gia'
+        // fallita qui. Se la meta e' oltre, e' un fallimento da ricordare
+        // (punishment vero) e da aggirare via terra, non un ritorno a casa.
+        BlockPos shore = findNearestShore(level, 36);
+        Vec3 target = shore != null ? Vec3.atBottomCenterOf(shore)
+                : Vec3.atBottomCenterOf(homeSpot(level));
+        double width = farDist > 0 ? farDist : 72.0;
+        boolean homeward = home != null && !isCaravanTravelling() && !migrating
+                && goal.distanceToSqr(Vec3.atCenterOf(home)) < 64.0;
+        // Acqua larga verso meta/campo oltre l'acqua: uscito a riva
+        // prepara la barca vera invece della rotta di terra.
+        WaterNavigation.CrossingMode mode = WaterNavigation.decideCrossingMode(
+                farShore != null, farDist, maxWidth, hasBoatMaterials(),
+                urgent, family.stage().isMinor(), now < boatCooldownUntilTick);
+        if (mode == WaterNavigation.CrossingMode.BOAT && goalDist > 12.0) {
+            pendingBoatGoal = goal;
+            pendingBoatLanding = farShore != null
+                    ? Vec3.atBottomCenterOf(farShore) : null;
+        } else if (goalDist > 12.0 && !homeward) {
+            waterFailureCount++;
+            recordSwimOutcome(false, width);
+        }
+        startSwim(WaterNavigation.SwimAction.SWIM_TO_SHORE, target,
+                goal, horizDistTo(target.x, target.z), now);
+    }
+
+    private void startSwim(WaterNavigation.SwimAction action, Vec3 target,
+                           Vec3 finalGoal, double estimatedWidth, long now) {
+        swimAction = action;
+        swimTarget = target;
+        swimFinalGoal = finalGoal;
+        swimEstimatedWidth = Math.max(2.0, estimatedWidth);
+        swimStartTick = now;
+        swimLastProgressTick = now;
+        swimBestDist = horizDistTo(target.x, target.z);
+        stopNavigation(); // il path terrestre in acqua combatte con lo sterzo
+        navTargetPos = target; // watchdog/rotazioni sanno dove sta andando
+        navTargetSpeed = 0.9;
+    }
+
+    private void clearSwim() {
+        swimAction = WaterNavigation.SwimAction.NONE;
+        swimTarget = null;
+        swimFinalGoal = null;
+        swimSidestepTarget = null;
+        swimStartTick = -1;
+        this.setSwimming(false);
+    }
+
+    /** Esito vero in memoria: reward/punishment con segno (il wrapper
+     *  reward gia' firmato da WaterNavigation.crossingReward),
+     *  luogo WATER e, per i fallimenti grossi, episodio memorabile. */
+    private void recordSwimOutcome(boolean success, double width) {
+        double reward = WaterNavigation.crossingReward(success, width);
+        brain.memory().recordOutcome("swim", "crossing", "nuoto", success, reward,
+                ExperienceMemory.LearningMode.PRACTICE, family.intelligence,
+                false, false);
+        Vec3 from = swimEntryPos != null ? swimEntryPos : this.position();
+        Vec3 to = swimFinalGoal != null ? swimFinalGoal : this.position();
+        int detail = 1 + (int) Math.floorMod(
+                (long) Math.floor(Math.atan2(to.z - from.z, to.x - from.x)
+                        / (Math.PI / 2.0)), 4L);
+        BlockPos here = this.blockPosition();
+        brain.memory().rememberPlace(ExperienceMemory.PlaceKind.WATER,
+                here.getX(), here.getY(), here.getZ(), detail, success,
+                success ? 0.0 : 0.35, 0.0, "crossing");
+        if (!success && width >= 20.0) {
+            brain.memory().recordEpisode(ExperienceMemory.EpisodeKind.LOST,
+                    "water-crossing", here.getX(), here.getY(), here.getZ(),
+                    true, detail, -35.0, 58.0, ExperienceMemory.Source.LIVED);
+        }
+    }
+
+    /** Superficie dell'acqua sopra i piedi (scan limitato, chunk caricati). */
+    private double waterSurfaceY(ServerLevel level) {
+        BlockPos pos = this.blockPosition();
+        for (int i = 0; i < 10; i++) {
+            if (!isWaterAt(level, pos.above())) break;
+            pos = pos.above();
+        }
+        return pos.getY() + 0.9;
+    }
+
+    /**
+     * Sterzo di nuoto in superficie: spinta orizzontale credibile verso
+     * l'uscita impegnata, galleggiamento con testa fuori, risalita
+     * prioritaria per aria, salto per salire sulla riva. Applicato dopo
+     * il tick vanilla (come smoothRotations): la fisica dell'acqua del
+     * tick successivo applica drag/buoyancy a questa velocita'.
+     */
+    private void steerSwim(ServerLevel level, long now) {
+        Vec3 target = swimSidestepTarget != null && now < swimSidestepUntilTick
+                ? swimSidestepTarget : swimTarget;
+        if (target == null) return;
+        double dx = target.x - this.getX(), dz = target.z - this.getZ();
+        double dist = Math.sqrt(dx * dx + dz * dz);
+        // Rotazione graduale verso la direzione di nuoto.
+        if (dist > 0.05) {
+            float desired = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
+            float yaw = clampAngleStep(this.getYRot(), desired, 14.0f);
+            this.setYRot(yaw);
+            this.yBodyRot = yaw;
+            this.yHeadRot = yaw;
+            lookAtPoint(target.x, this.getY() + 1.4, target.z);
+        }
+        double airFraction = this.getMaxAirSupply() <= 0 ? 1.0
+                : (double) this.getAirSupply() / this.getMaxAirSupply();
+        long eyeTicks = eyeUnderwaterSinceTick < 0 ? 0 : now - eyeUnderwaterSinceTick;
+        boolean surface = WaterNavigation.mustSurface(
+                this.isUnderWater(), airFraction, eyeTicks);
+        double speed = (swimAction == WaterNavigation.SwimAction.SWIM_TO_GOAL
+                ? 0.135 : 0.125) * paceFactor;
+        if (family.stage().isMinor()) speed *= 0.8;
+        if (surface) speed *= 0.55; // prima l'aria, poi la direzione
+        double desiredFeetY = waterSurfaceY(level) - 1.25; // testa fuori
+        double vy = Mth.clamp((desiredFeetY - this.getY()) * 0.25, -0.06, 0.10);
+        if (surface || this.isUnderWater()) {
+            vy = Math.max(vy, 0.16);
+            this.getJumpControl().jump();
+        }
+        // Salita sulla riva: vicino all'uscita asciutta piu' alta dei piedi,
+        // salto + spinta come un player che esce dall'acqua su 1 blocco.
+        if (dist < 2.4 && target.y > this.getY() + 0.35) {
+            vy = Math.max(vy, 0.30);
+            speed *= 1.3;
+            this.getJumpControl().jump();
+        }
+        double vx = dist > 0.05 ? dx / dist * speed : 0.0;
+        double vz = dist > 0.05 ? dz / dist * speed : 0.0;
+        this.setDeltaMovement(vx, vy, vz);
+        this.setSwimming(true);
+    }
+
+    /** Uscito dall'acqua: successo, o riva raggiunta e rotta di terra. */
+    private void finishSwim(ServerLevel level, long now) {
+        boolean wasGoal = swimAction == WaterNavigation.SwimAction.SWIM_TO_GOAL;
+        Vec3 finalGoal = swimFinalGoal;
+        double width = swimEstimatedWidth;
+        clearSwim();
+        stopNavigation();
+        if (wasGoal) {
+            if (width >= 5.0) recordSwimOutcome(true, width);
+            setWaterMalus(false);
+            // Prosegui verso la meta finale (esplorazione/rientro); carovana
+            // e migrazione riprendono a tappe dal loro think.
+            if (finalGoal != null && !isCaravanTravelling() && !migrating
+                    && horizDistTo(finalGoal.x, finalGoal.z) > 3.0) {
+                navigateTo(finalGoal.x, finalGoal.y, finalGoal.z, 0.78, false);
+            }
+            return;
+        }
+        // Riva vicina raggiunta: barca vera se pianificata, altrimenti
+        // rotta di terra lungo la costa continuando viaggio/esplorazione.
+        if (pendingBoatGoal != null) {
+            Vec3 boatGoal = pendingBoatGoal;
+            Vec3 landing = pendingBoatLanding;
+            pendingBoatGoal = null;
+            pendingBoatLanding = null;
+            startBoatPrep(level, boatGoal, landing, now);
+        } else if (finalGoal != null && horizDistTo(finalGoal.x, finalGoal.z) > 12.0) {
+            startLandDetour(level, finalGoal, now);
+        } else {
+            setWaterMalus(false);
+        }
+    }
+
+    /** Waypoint costiero dopo un fallimento: offset crescente, lato
+     *  alternato, ancorato a terra asciutta se possibile; malus acqua
+     *  alto finche' dura, cosi' il pathfinding non rientra allo stesso punto. */
+    private void startLandDetour(ServerLevel level, Vec3 finalGoal, long now) {
+        Vec3 entry = swimEntryPos != null ? swimEntryPos : this.position();
+        double[] wp = WaterNavigation.detourWaypoint(entry.x, entry.z,
+                finalGoal.x, finalGoal.z, Math.max(1, waterFailureCount),
+                this.getUUID().hashCode());
+        double wx = wp[0], wz = wp[1];
+        // Waypoint in chunk non caricati: accorcia verso di se' (mai generare).
+        for (int i = 0; i < 3 && !chunkLoaded(level, (int) Math.floor(wx), (int) Math.floor(wz)); i++) {
+            wx = this.getX() + (wx - this.getX()) * 0.5;
+            wz = this.getZ() + (wz - this.getZ()) * 0.5;
+        }
+        BlockPos dry = findDryStandNear(level, wx, wz, this.getY(), 8, 8.0, 8.0);
+        detourWaypoint = dry != null ? Vec3.atBottomCenterOf(dry)
+                : new Vec3(wx, this.getY(), wz);
+        detourFinalGoal = finalGoal;
+        detourUntilTick = now + 3600; // 3 minuti vissuti, poi si rivaluta
+        setWaterMalus(true);
+        navigateTo(detourWaypoint.x, detourWaypoint.y, detourWaypoint.z, 0.8, false);
+    }
+
+    private void clearDetour() {
+        if (detourWaypoint == null) return;
+        detourWaypoint = null;
+        detourFinalGoal = null;
+        detourUntilTick = 0;
+        setWaterMalus(false);
+    }
+
+    private void tickDetour(ServerLevel level, long now) {
+        if (detourWaypoint == null) return;
+        boolean reached = horizDistTo(detourWaypoint.x, detourWaypoint.z) < 4.0;
+        if (!reached && now < detourUntilTick) return;
+        Vec3 finalGoal = detourFinalGoal;
+        clearDetour();
+        // Oltre il waypoint si riprova verso la meta: se c'e' ancora acqua
+        // larga, la decisione d'ingresso usera' memoria e nuovo lato.
+        if (finalGoal != null && !isCaravanTravelling() && !migrating
+                && horizDistTo(finalGoal.x, finalGoal.z) > 4.0) {
+            navigateTo(finalGoal.x, finalGoal.y, finalGoal.z, 0.78, false);
+        }
+    }
+
+    /** Ogni tick server: ingresso in acqua, impegno, progresso, aria, uscita. */
+    private void tickWater(ServerLevel level, long now) {
+        if (this.isPassenger() || boatPhase != BOAT_PHASE_NONE) return; // barca: tickBoat
+        if (this.isUnderWater()) {
+            if (eyeUnderwaterSinceTick < 0) eyeUnderwaterSinceTick = now;
+        } else {
+            eyeUnderwaterSinceTick = -1;
+        }
+        if (swimAction == WaterNavigation.SwimAction.NONE) {
+            if (inDeepWater(level)) beginSwimDecision(level, now, false);
+            else tickDetour(level, now);
+            return;
+        }
+        // Uscita: asciutto e con i piedi su qualcosa, o guado basso vicino
+        // all'uscita (il resto lo cammina il pathfinding).
+        if (!this.isInWater()) {
+            BlockPos below = this.blockPosition().below();
+            if (this.onGround() || (chunkLoaded(level, below)
+                    && level.getBlockState(below).isFaceSturdy(level, below, Direction.UP))) {
+                finishSwim(level, now);
+            }
+            return; // in aria sopra l'acqua: aspetta di ricadere/atterrare
+        }
+        if (this.onGround() && !inDeepWater(level) && swimTarget != null
+                && horizDistTo(swimTarget.x, swimTarget.z) < 3.0) {
+            finishSwim(level, now);
+            return;
+        }
+        // Progresso misurato sull'avvicinamento all'uscita, non sullo
+        // spostamento grezzo: girare in cerchio non e' progresso.
+        double dist = swimTarget == null ? 0.0
+                : horizDistTo(swimTarget.x, swimTarget.z);
+        if (swimSidestepTarget != null && now >= swimSidestepUntilTick) {
+            swimSidestepTarget = null;
+            swimBestDist = dist;
+            swimLastProgressTick = now;
+        }
+        if (dist < swimBestDist - 0.75) {
+            swimBestDist = dist;
+            swimLastProgressTick = now;
+        }
+        long noProgress = now - swimLastProgressTick;
+        double healthFraction = this.getMaxHealth() <= 0 ? 1.0
+                : this.getHealth() / this.getMaxHealth();
+        if (WaterNavigation.shouldAbandonSwim(now - swimStartTick,
+                swimEstimatedWidth, noProgress, healthFraction)) {
+            abandonSwim(level, now);
+            return;
+        }
+        // Ostacolo (canna, scafo, angolo): aggiramento laterale breve prima
+        // di dichiarare fallimento, lato alternato.
+        if (noProgress >= 60 && swimSidestepCount < 2 && dist > 4.0
+                && swimSidestepTarget == null && swimTarget != null) {
+            double dx = swimTarget.x - this.getX(), dz = swimTarget.z - this.getZ();
+            double len = Math.max(0.001, Math.sqrt(dx * dx + dz * dz));
+            int side = (swimSidestepCount & 1) == 0 ? 1 : -1;
+            swimSidestepTarget = new Vec3(
+                    this.getX() + (-dz / len * side) * 5.0 + dx / len * 2.0,
+                    this.getY(),
+                    this.getZ() + (dx / len * side) * 5.0 + dz / len * 2.0);
+            swimSidestepUntilTick = now + 60;
+            swimSidestepCount++;
+            swimLastProgressTick = now;
+        }
+        steerSwim(level, now);
+    }
+
+    /** Fallimento misurato: registra, poi riva vicina (o altra riva). */
+    private void abandonSwim(ServerLevel level, long now) {
+        if (swimAction == WaterNavigation.SwimAction.SWIM_TO_GOAL) {
+            waterFailureCount++;
+            recordSwimOutcome(false, swimEstimatedWidth);
+            BlockPos shore = findNearestShore(level, 36);
+            Vec3 target = shore != null ? Vec3.atBottomCenterOf(shore)
+                    : (swimEntryPos != null ? swimEntryPos
+                            : Vec3.atBottomCenterOf(homeSpot(level)));
+            Vec3 finalGoal = swimFinalGoal;
+            swimSidestepCount = 0;
+            swimSidestepTarget = null;
+            startSwim(WaterNavigation.SwimAction.SWIM_TO_SHORE, target,
+                    finalGoal, horizDistTo(target.x, target.z), now);
+            steerSwim(level, now);
+            return;
+        }
+        // Anche la riva scelta e' irraggiungibile: cerca un'altra uscita
+        // ruotando le direzioni, senza restare a mollo per sempre.
+        BlockPos alternate = null;
+        for (int i = 0; i < 8 && alternate == null; i++) {
+            double angle = i * Math.PI / 4.0 + Math.PI / 8.0;
+            BlockPos shore = findShoreToward(level, Math.cos(angle), Math.sin(angle), 48);
+            if (shore != null && (swimTarget == null
+                    || Vec3.atBottomCenterOf(shore).distanceToSqr(swimTarget) > 36.0)) {
+                alternate = shore;
+            }
+        }
+        Vec3 target = alternate != null ? Vec3.atBottomCenterOf(alternate)
+                : Vec3.atBottomCenterOf(homeSpot(level));
+        Vec3 finalGoal = swimFinalGoal;
+        swimSidestepCount = 0;
+        swimSidestepTarget = null;
+        startSwim(WaterNavigation.SwimAction.SWIM_TO_SHORE, target,
+                finalGoal, horizDistTo(target.x, target.z), now);
+        steerSwim(level, now);
+    }
+
+    // --- Barca vera: craft/posa/salita/guida/sbarco/recupero ---
+    // API 1.21.1 onesta: AbstractBoat.setInput/controlBoat sono lato
+    // client (il player manda paddle/move-vehicle al server), quindi un
+    // NPC server-side non guida con setInput. Qui si sterza l'entita'
+    // barca dal server come il nuoto: yaw graduale + velocita'
+    // orizzontale verso lo sbarco, verticale lasciata alla buoyancy
+    // vanilla (floatBoat), pagaie con setPaddleState. Solo chunk
+    // caricati: avanti terreno ignoto = barca ferma in attesa, mai
+    // generazione. Minecart rimandati (fuori ambito).
+
+    /** Punto d'acqua per varare: colonna fluida con spazio sopra, vicina
+     *  e preferibilmente nella direzione della meta. */
+    private Vec3 findLaunchSpot(ServerLevel level, Vec3 goal) {
+        Vec3 best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (int dx = -10; dx <= 10; dx++) {
+            for (int dz = -10; dz <= 10; dz++) {
+                int x = this.blockPosition().getX() + dx;
+                int z = this.blockPosition().getZ() + dz;
+                if (!chunkLoaded(level, x, z)) continue;
+                int topY = level.getHeight(
+                        net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+                // Superficie acqua: fluido appena sotto il top, aria sopra.
+                if (!isWaterAt(level, new BlockPos(x, topY - 1, z))) continue;
+                if (isFluidAt(level, x, topY, z)) continue;
+                double dist = horizDistTo(x + 0.5, z + 0.5);
+                if (dist < 1.2 || dist > 11.0) continue;
+                double towardGoal = goal == null ? 0.0
+                        : Math.sqrt((x + 0.5 - goal.x) * (x + 0.5 - goal.x)
+                                + (z + 0.5 - goal.z) * (z + 0.5 - goal.z));
+                double score = dist + towardGoal * 0.05;
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = new Vec3(x + 0.5, topY - 0.1, z + 0.5);
+                }
+            }
+        }
+        return best;
+    }
+
+    /** Avvia preparazione barca a riva: cammina al punto di varo, crafta
+     *  (5 assi veri o barca in inventario), posa, sale, invita compagno. */
+    private void startBoatPrep(ServerLevel level, Vec3 finalGoal, Vec3 landing, long now) {
+        if (boatPhase != BOAT_PHASE_NONE || finalGoal == null) return;
+        Vec3 launch = findLaunchSpot(level, finalGoal);
+        if (launch == null) {
+            // Nessun varo vicino: rotta di terra invece di restare fermo.
+            swimEntryPos = this.position();
+            startLandDetour(level, finalGoal, now);
+            return;
+        }
+        clearDetour();
+        boatPhase = BOAT_PHASE_PREP;
+        boatLaunchPos = launch;
+        boatLanding = landing;
+        boatFinalGoal = finalGoal;
+        boatPrepUntilTick = now + 70; // craft/posa prendono tempo vero
+        stopNavigation();
+        BlockPos stand = findDryStandNear(level, launch.x, launch.z,
+                this.getY(), 4, 3.0, 3.0);
+        if (stand != null && horizDistTo(stand.getX() + 0.5, stand.getZ() + 0.5) > 1.5) {
+            this.getNavigation().moveTo(stand.getX() + 0.5, stand.getY(),
+                    stand.getZ() + 0.5, 0.8);
+        }
+    }
+
+    private void tickBoatPrep(ServerLevel level, long now) {
+        if (boatLaunchPos != null) faceToward(boatLaunchPos.x, boatLaunchPos.z);
+        if (animAction == ANIM_NONE) setAnimAction(ANIM_WORK, 40);
+        if (now < boatPrepUntilTick) return;
+        // Craft vero: barca in inventario consumata, o 5 assi consumate.
+        boolean crafted = false;
+        if (countItem(Items.OAK_BOAT) > 0) {
+            crafted = consumeItem(Items.OAK_BOAT, 1);
+        } else if (countBoatPlanks() >= 5) {
+            int left = 5;
+            for (Item plank : BOAT_PLANKS) {
+                int take = Math.min(left, countItem(plank));
+                if (take > 0 && consumeItem(plank, take)) left -= take;
+                if (left == 0) break;
+            }
+            crafted = left == 0;
+        }
+        Vec3 launch = boatLaunchPos != null ? boatLaunchPos : this.position();
+        if (!crafted || !chunkLoaded(level, (int) Math.floor(launch.x),
+                (int) Math.floor(launch.z))) {
+            boatPhase = BOAT_PHASE_NONE;
+            Vec3 goal = boatFinalGoal;
+            boatFinalGoal = null;
+            if (goal != null) {
+                swimEntryPos = this.position();
+                startLandDetour(level, goal, now);
+            }
+            return;
+        }
+        Boat boat = new Boat(level, launch.x, launch.y, launch.z);
+        boat.setVariant(Boat.Type.OAK);
+        boat.setYRot(this.getYRot());
+        level.addFreshEntity(boat);
+        boatOwnedId = boat.getUUID();
+        boardAndDrive(level, boat, now);
+    }
+
+    /** Sale (voluto) e guida verso lo sbarco; invita un compagno sul
+     *  secondo posto (stesso gruppo carovana o familiare vicino). */
+    private void boardAndDrive(ServerLevel level, AbstractBoat boat, long now) {
+        clearSwim();
+        stopNavigation();
+        intentionalBoatRide = true;
+        boatDriverId = null;
+        boatPhase = BOAT_PHASE_DRIVING;
+        boatDriveStartTick = now;
+        boatLastProgressTick = now;
+        boatSidestepCount = 0;
+        if (boatLanding == null && boatFinalGoal != null) {
+            BlockPos farShore = findShoreToward(level,
+                    boatFinalGoal.x - this.getX(), boatFinalGoal.z - this.getZ(), 72);
+            boatLanding = farShore != null ? Vec3.atBottomCenterOf(farShore)
+                    : new Vec3(this.getX() + (boatFinalGoal.x - this.getX()) * 0.5,
+                            this.getY(), this.getZ() + (boatFinalGoal.z - this.getZ()) * 0.5);
+        }
+        boatBestDist = boatLanding == null ? Double.MAX_VALUE
+                : horizDistTo(boatLanding.x, boatLanding.z);
+        if (!this.startRiding(boat)) {
+            intentionalBoatRide = false;
+            boatPhase = BOAT_PHASE_NONE;
+            if (boatOwnedId != null && boatOwnedId.equals(boat.getUUID())) {
+                boat.discard(); // niente materiali persi se non sale
+                addOrDrop(new ItemStack(Items.OAK_BOAT));
+                boatOwnedId = null;
+            }
+            return;
+        }
+        inviteBoatCompanion(level, boat);
+    }
+
+    private void inviteBoatCompanion(ServerLevel level, AbstractBoat boat) {
+        if (boat.getPassengers().size() >= 2) return;
+        NpcEntity best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (NpcEntity other : level.getEntitiesOfClass(NpcEntity.class,
+                this.getBoundingBox().inflate(10.0))) {
+            if (other == this || !other.isAlive() || other.isPassenger()
+                    || other.boatPhase != BOAT_PHASE_NONE) continue;
+            boolean sameCaravan = caravanGroupId != null
+                    && caravanGroupId.equals(other.caravanGroupId);
+            boolean familyMate = family.partnerId != null
+                    && family.partnerId.equals(other.getUUID())
+                    || family.childIds.contains(other.getUUID())
+                    || other.family.childIds.contains(this.getUUID());
+            if (!sameCaravan && !familyMate) continue;
+            double dist = this.distanceToSqr(other);
+            if (dist < bestDist) { bestDist = dist; best = other; }
+        }
+        if (best == null) return;
+        best.clearSwim();
+        best.stopNavigation();
+        best.intentionalBoatRide = true;
+        best.boatDriverId = this.getUUID();
+        best.boatExitGoal = boatFinalGoal;
+        best.boatLanding = boatLanding;
+        if (!best.startRiding(boat)) {
+            best.intentionalBoatRide = false;
+            best.boatDriverId = null;
+        }
+    }
+
+    /** Fuga: barca vuota vicina gia' pronta, sale e guida via. */
+    private boolean tryBoardNearbyBoat(ServerLevel level, Vec3 goal, long now) {
+        AbstractBoat best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (AbstractBoat boat : level.getEntitiesOfClass(AbstractBoat.class,
+                this.getBoundingBox().inflate(4.0))) {
+            if (!boat.getPassengers().isEmpty()) continue;
+            double dist = this.distanceToSqr(boat);
+            if (dist < bestDist) { bestDist = dist; best = boat; }
+        }
+        if (best == null) return false;
+        boatFinalGoal = goal;
+        boatLanding = null;
+        boatLaunchPos = best.position();
+        boatOwnedId = null; // non sua: allo sbarco la lascia
+        boardAndDrive(level, best, now);
+        return boatPhase == BOAT_PHASE_DRIVING && this.isPassenger();
+    }
+
+    /** Guida server-side: yaw graduale, spinta orizzontale, buoyancy
+     *  vanilla sulla verticale, pagaie alternate, sbarco/progresso. */
+    private void tickBoatDriving(ServerLevel level, AbstractBoat boat, long now) {
+        if (boatLanding == null) boatLanding = boatFinalGoal;
+        if (boatLanding == null) { arriveBoat(level, boat, now, false); return; }
+        double distLanding = Math.sqrt(
+                (boat.getX() - boatLanding.x) * (boat.getX() - boatLanding.x)
+                + (boat.getZ() - boatLanding.z) * (boat.getZ() - boatLanding.z));
+        if (distLanding < boatBestDist - 1.0) {
+            boatBestDist = distLanding;
+            boatLastProgressTick = now;
+        }
+        double traveled = boatLaunchPos == null ? 99.0 : Math.sqrt(
+                (boat.getX() - boatLaunchPos.x) * (boat.getX() - boatLaunchPos.x)
+                + (boat.getZ() - boatLaunchPos.z) * (boat.getZ() - boatLaunchPos.z));
+        // Sbarco: riva asciutta vicina dopo aver viaggiato, o landing raggiunto.
+        if (traveled > 8.0 && now - boatDriveStartTick > 60) {
+            BlockPos shore = distLanding < 12.0
+                    ? findDryStandNear(level, boat.getX(), boat.getZ(),
+                            boat.getY(), 4, 1.6, 2.5)
+                    : null;
+            if (shore != null && distLanding < 9.0) {
+                arriveBoat(level, boat, now, true);
+                return;
+            }
+            if (distLanding < 4.0 && shore == null && boatFinalGoal != null) {
+                // Landing provvisorio raggiunto a meta' acqua: prosegui
+                // verso la meta, non sbarcare nel lago.
+                double gx = boatFinalGoal.x - boat.getX();
+                double gz = boatFinalGoal.z - boat.getZ();
+                double gl = Math.max(0.001, Math.sqrt(gx * gx + gz * gz));
+                boatLanding = new Vec3(boat.getX() + gx / gl * 32.0,
+                        boat.getY(), boat.getZ() + gz / gl * 32.0);
+                boatBestDist = 32.0;
+                boatLastProgressTick = now;
+                distLanding = 32.0;
+            }
+            // Sbarco ignoto (lago/oceano): ri-scansiona la riva verso meta.
+            if (now % 40 == 0 && boatFinalGoal != null) {
+                BlockPos farShore = findShoreToward(level,
+                        boatFinalGoal.x - boat.getX(), boatFinalGoal.z - boat.getZ(), 72);
+                if (farShore != null) {
+                    boatLanding = Vec3.atBottomCenterOf(farShore);
+                    boatBestDist = horizDistTo(boatLanding.x, boatLanding.z);
+                }
+            }
+        }
+        // Fallimento misurato: niente progresso a lungo o timeout duro.
+        long budget = 20L * 60 * 4;
+        if (now - boatLastProgressTick > 220 || now - boatDriveStartTick > budget) {
+            if (boatSidestepCount < 2 && now - boatDriveStartTick <= budget) {
+                boatSidestepCount++;
+                boatSidestepSide = -boatSidestepSide;
+                boatSidestepUntilTick = now + 70;
+                boatLastProgressTick = now;
+            } else {
+                arriveBoat(level, boat, now, false);
+                return;
+            }
+        }
+        double dx = boatLanding.x - boat.getX(), dz = boatLanding.z - boat.getZ();
+        double len = Math.max(0.001, Math.sqrt(dx * dx + dz * dz));
+        double steerX = dx / len, steerZ = dz / len;
+        if (now < boatSidestepUntilTick) {
+            double px = -steerZ * boatSidestepSide, pz = steerX * boatSidestepSide;
+            steerX = steerX * 0.6 + px * 0.8;
+            steerZ = steerZ * 0.6 + pz * 0.8;
+            double sl = Math.max(0.001, Math.sqrt(steerX * steerX + steerZ * steerZ));
+            steerX /= sl; steerZ /= sl;
+        }
+        // Avanti chunk non caricati: ferma in attesa (mai generare terreno).
+        int aheadX = (int) Math.floor(boat.getX() + steerX * 10.0);
+        int aheadZ = (int) Math.floor(boat.getZ() + steerZ * 10.0);
+        if (!chunkLoaded(level, aheadX, aheadZ)) {
+            boat.setDeltaMovement(0.0, boat.getDeltaMovement().y, 0.0);
+            boat.setPaddleState(false, false);
+            boatLastProgressTick = now; // attesa legittima, non fallimento
+            return;
+        }
+        float desiredYaw = (float) (Mth.atan2(steerZ, steerX) * (180.0 / Math.PI)) - 90.0f;
+        boat.setYRot(clampAngleStep(boat.getYRot(), desiredYaw, 3.0f));
+        double speed = distLanding < 6.0 ? 0.12 : 0.22; // rallenta in arrivo
+        boat.setDeltaMovement(steerX * speed, boat.getDeltaMovement().y, steerZ * speed);
+        boolean paddle = (now / 10) % 2 == 0;
+        boat.setPaddleState(paddle, !paddle);
+        lookAtPoint(boatLanding.x, boat.getY() + 1.0, boatLanding.z);
+    }
+
+    /** Sbarco: compagni giu' per primi, poi guida, recupero barca propria,
+     *  ripresa viaggio. Fallimento: cooldown barca + nuoto/rotta di terra. */
+    private void arriveBoat(ServerLevel level, AbstractBoat boat, long now, boolean success) {
+        Vec3 goal = boatFinalGoal;
+        BlockPos shore = findDryStandNear(level, boat.getX(), boat.getZ(),
+                boat.getY(), 5, 1.6, 2.5);
+        for (Entity passenger : new ArrayList<>(boat.getPassengers())) {
+            if (passenger instanceof NpcEntity companion && companion != this) {
+                companion.boatExitGoal = goal;
+                companion.disembarkBoat(level, boat, shore, now);
+            }
+        }
+        boolean owned = boatOwnedId != null && boatOwnedId.equals(boat.getUUID());
+        boatPhase = BOAT_PHASE_NONE;
+        boatExitGoal = goal;
+        disembarkBoat(level, boat, shore, now);
+        if (success) {
+            if (owned && boat.isAlive()
+                    && horizDistTo(boat.getX(), boat.getZ()) <= 6.0) {
+                boat.discard(); // recupero: torna barca-item in inventario
+                addOrDrop(new ItemStack(Items.OAK_BOAT));
+                setAnimAction(ANIM_WORK, 30);
+            }
+            brain.memory().recordOutcome("boat", "crossing", "nuoto",
+                    true, 0.7, ExperienceMemory.LearningMode.PRACTICE,
+                    family.intelligence, false, false);
+            setWaterMalus(false);
+        } else {
+            boatCooldownUntilTick = now + 12000;
+            waterFailureCount++;
+            brain.memory().recordOutcome("boat", "crossing", "nuoto",
+                    false, -0.7, ExperienceMemory.LearningMode.PRACTICE,
+                    family.intelligence, false, false);
+            // Se e' a terra senza meta raggiunta: rotta di terra. In acqua
+            // decide tickWater (nuoto a riva, poi detour: barca in cooldown).
+            if (goal != null && !this.isInWater()
+                    && horizDistTo(goal.x, goal.z) > 12.0) {
+                swimEntryPos = this.position();
+                startLandDetour(level, goal, now);
+            }
+        }
+        boatOwnedId = null;
+        boatFinalGoal = null;
+        boatLanding = null;
+        boatLaunchPos = null;
+    }
+
+    /** Anti-trappola barca: passeggero non voluto scende a riva appena
+     *  possibile, con timeout duro. La meta di viaggio viene conservata. */
+    private void tickBoat(ServerLevel level, long now) {
+        if (boatPhase == BOAT_PHASE_PREP) { tickBoatPrep(level, now); return; }
+        if (!(this.getVehicle() instanceof AbstractBoat boat)) {
+            boatPassengerSinceTick = -1;
+            boatTrapRecorded = false;
+            boatExitGoal = null;
+            if (boatPhase == BOAT_PHASE_DRIVING) boatPhase = BOAT_PHASE_NONE;
+            intentionalBoatRide = false;
+            boatDriverId = null;
+            return;
+        }
+        if (boatPhase == BOAT_PHASE_DRIVING && boatDriverId == null) {
+            tickBoatDriving(level, boat, now); // guida vera verso lo sbarco
+            return;
+        }
+        if (intentionalBoatRide && boatDriverId != null) {
+            // Compagno sul secondo posto: resta finche' la guida e' a
+            // bordo; se la guida scende/sparisce, scende anche lui.
+            boolean driverAboard = boat.getPassengers().stream()
+                    .anyMatch(passenger -> boatDriverId.equals(passenger.getUUID()));
+            if (!driverAboard) {
+                disembarkBoat(level, boat,
+                        findDryStandNear(level, boat.getX(), boat.getZ(),
+                                boat.getY(), 5, 1.6, 2.5), now);
+            }
+            return;
+        }
+        if (boatPassengerSinceTick < 0) {
+            boatPassengerSinceTick = now;
+            boatExitGoal = swimGoalCandidate();
+            if (!intentionalBoatRide && !boatTrapRecorded) {
+                boatTrapRecorded = true;
+                brain.memory().recordOutcome("boat", "passenger", "nuoto",
+                        false, -0.5, ExperienceMemory.LearningMode.PRACTICE,
+                        family.intelligence, false, false);
+            }
+        }
+        stopNavigation();
+        if (now >= nextBoatShoreScanTick) {
+            nextBoatShoreScanTick = now + 10;
+            boatSafeShore = findDryStandNear(level, boat.getX(), boat.getZ(),
+                    boat.getY(), 5, 1.6, 2.5);
+        }
+        Vec3 boatVel = boat.getDeltaMovement();
+        double boatSpeed = Math.sqrt(boatVel.x * boatVel.x + boatVel.z * boatVel.z);
+        boolean playerDriving = boat.getControllingPassenger() instanceof Player;
+        WaterNavigation.BoatAction action = WaterNavigation.decideBoat(
+                now - boatPassengerSinceTick, boatSpeed, playerDriving,
+                boatSafeShore != null, intentionalBoatRide, false);
+        if (action != WaterNavigation.BoatAction.STAY) {
+            disembarkBoat(level, boat, boatSafeShore, now);
+        }
+    }
+
+    /** Scende verso terra sicura vicina (passo a riva, non teleport
+     *  lontano); senza riva, in acqua accanto alla barca e poi nuota. */
+    private void disembarkBoat(ServerLevel level, AbstractBoat boat,
+                               BlockPos safeShore, long now) {
+        Vec3 goal = boatExitGoal != null ? boatExitGoal : swimGoalCandidate();
+        this.stopRiding();
+        boatPassengerSinceTick = -1;
+        boatTrapRecorded = false;
+        boatExitGoal = null;
+        intentionalBoatRide = false;
+        boatDriverId = null;
+        if (boatPhase == BOAT_PHASE_DRIVING) boatPhase = BOAT_PHASE_NONE;
+        if (safeShore != null && chunkLoaded(level, safeShore)
+                && horizDistTo(safeShore.getX() + 0.5, safeShore.getZ() + 0.5) <= 6.0) {
+            this.setPos(safeShore.getX() + 0.5, safeShore.getY(), safeShore.getZ() + 0.5);
+            this.setDeltaMovement(0.0, 0.0, 0.0);
+        } else {
+            double dx = goal != null ? goal.x - boat.getX() : 1.0;
+            double dz = goal != null ? goal.z - boat.getZ() : 0.0;
+            double len = Math.max(0.001, Math.sqrt(dx * dx + dz * dz));
+            this.setPos(boat.getX() + dx / len * 1.4, boat.getY() + 0.2,
+                    boat.getZ() + dz / len * 1.4);
+            this.setDeltaMovement(dx / len * 0.08, 0.05, dz / len * 0.08);
+        }
+        brain.memory().recordOutcome("boat", "disembark", "nuoto",
+                true, 0.3, ExperienceMemory.LearningMode.PRACTICE,
+                family.intelligence, false, false);
+        // Riprende il viaggio: in acqua decide il nuoto verso la meta,
+        // a terra il pathfinding normale. Mai fermo intrappolato.
+        if (goal != null) navTargetPos = goal;
+        if (inDeepWater(level)) {
+            beginSwimDecision(level, now, false);
+        } else if (goal != null && !isCaravanTravelling() && !migrating
+                && horizDistTo(goal.x, goal.z) > 3.0) {
+            navigateTo(goal.x, goal.y, goal.z, 0.78, false);
+        }
     }
 
     /** Punto personale intorno al falo': anello di sicurezza, mai dentro il fuoco.
@@ -1037,19 +2257,22 @@ public class NpcEntity extends PathfinderMob {
                 || feet.is(Blocks.MAGMA_BLOCK);
         if (this.isOnFire() || burningBlock) {
             this.clearFire();
+            if (this.isPassenger() && this.getVehicle() instanceof AbstractBoat boat) {
+                disembarkBoat(level, boat, null, now); // giu' dalla barca, poi fuga/nuoto
+                return;
+            }
+            if (sleepingInBed) wakeUp(level, now);
+            interruptRoutine(level, now, PriorityScale.HAZARD);
             brain.recordDanger(this.blockPosition(), 0.95);
             brain.recordOutcome("avoid", "fire", false, 0.9);
             BlockPos spot = homeSpot(level);
             navigateToForced(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, 1.2);
             return;
         }
-        // In acqua: esci verso casa/riva, non galleggiare fermo.
-        if (this.isInWater() && home != null && now % 20 == 0) {
-            BlockPos spot = homeSpot(level);
-            if (this.blockPosition().distSqr(spot) > 4) {
-                navigateTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, 1.0, true);
-            }
-        }
+        // In acqua NON si richiama a casa: era la causa dell'oscillazione
+        // (think verso meta di viaggio/esplorazione, hazard verso homeSpot
+        // alle spalle, ogni secondo). Comanda tickWater: attraversamento
+        // impegnato verso la meta, o uscita alla riva + rotta di terra.
     }
 
     private int countLogs() {
@@ -1107,6 +2330,8 @@ public class NpcEntity extends PathfinderMob {
         smoothRotations(yawBefore, bodyYawBefore, headYawBefore, pitchBefore);
         ServerLevel level = (ServerLevel) this.level();
         long now = level.getGameTime();
+        tickBoat(level, now);   // anti-trappola barca, prima di tutto il resto
+        tickWater(level, now);  // nuoto impegnato / ingresso in acqua / detour
         stuckWatchdog(now);
         tickHazardSafety(level, now);
         tickAnimAction(now); // scadenza posa/fine pasto anche tra un think e l'altro
@@ -1153,6 +2378,15 @@ public class NpcEntity extends PathfinderMob {
                 brainDayTime >= 13000 && brainDayTime < 23000,
                 brainDayTime >= 11000 && brainDayTime < 13000);
 
+        long dayTime = level.getDayTime() % 24000L;
+        boolean night = dayTime >= 13000 && dayTime < 23000;
+        boolean evening = dayTime >= 11000 && dayTime < 13000;
+
+        // Sveglia all'alba (o se viaggio/migrazione partono da fuori):
+        // il sonno vero finisce qui, poi la cascata normale riprende.
+        if (sleepingInBed && (!night || migrating || isCaravanTravelling())) {
+            wakeUp(level, now);
+        }
         if (migrating) {
             if (tickCombat(level, now)) return; // difesa prima del cibo
             if (tryEat(now)) return;
@@ -1167,37 +2401,45 @@ public class NpcEntity extends PathfinderMob {
         }
         maybeDecideMigration(level, now);
 
-        long dayTime = level.getDayTime() % 24000L;
-        boolean night = dayTime >= 13000 && dayTime < 23000;
-        boolean evening = dayTime >= 11000 && dayTime < 13000;
-
-        if (night || evening) {
-            if (tickCombat(level, now)) return; // mai indifeso di notte; minori/creeper = fuga
-            if (tryEat(now)) return;
-        }
+        // Scala priorita' (PRIORITA_NPC.md): 1 pericolo, 2 fuoco/acqua
+        // (tickHazardSafety ogni tick), 3 fame critica/salute, 4 notte,
+        // 5 famiglia, 6 progetto, 7 ruolo, 8 cassa/banco, 9 sociale,
+        // 10 riposo. Isteresi: le routine in corso si interrompono solo
+        // per priorita' superiore (interruptRoutine).
         if (night) {
-            // Notte: dentro la capanna/rifugio a nord del falo', non esposto.
-            BlockPos shelter = home.offset(Math.floorMod(this.getUUID().hashCode(), 3) - 1, 0, -5);
-            if (this.blockPosition().distSqr(shelter) > 4) {
-                if (chunkLoaded(level, shelter)) {
-                    navigateTo(shelter.getX() + 0.5, shelter.getY(), shelter.getZ() + 0.5, 0.85, false);
-                } else moveHome(level, 0.8);
-            } else {
-                stopNavigation();
-                // Riposo a casa: testa china (rinnovato a ogni think, anche
-                // lontano: durata sopra il think LOD far di default).
-                if (animAction == ANIM_NONE || animAction == ANIM_REST) {
-                    setAnimAction(ANIM_REST, 160);
-                }
-                if (now % 40 == 0) {
-                    VisualEffects.emit(level, ParticleTypes.HAPPY_VILLAGER,
-                            this.getX(), this.getY() + 2.1, this.getZ(), 1, 0.1, 0.0);
-                }
+            // 1) Pericolo: anche da addormentato si sveglia e si difende.
+            if (sleepingInBed && monsterNear(level, 9.0)) wakeUp(level, now);
+            if (tickCombat(level, now)) {
+                interruptRoutine(level, now, PriorityScale.DANGER);
+                return;
             }
+            // 3) Fame critica: mangia anche di notte, poi torna a letto.
+            if (foodLevel <= 6 && tryEat(now)) return;
+            // 4) Notte: interrompe progetto/lavoro (checkpoint salvato,
+            // ripresa la mattina) e va al proprio letto/giaciglio.
+            interruptRoutine(level, now, PriorityScale.NIGHT);
+            if (tickNightPatrol(level, now)) return; // guardia: prima pattuglia
+            tickSleep(level, now);
             return;
         }
         if (evening) {
-            // Sera: rientra verso l'accampamento, si accende il fuoco (se ha i materiali)
+            if (tickCombat(level, now)) {
+                interruptRoutine(level, now, PriorityScale.DANGER);
+                return;
+            }
+            if (tryEat(now)) return;
+            // Sera: prima finisce la routine in corso, poi deposito
+            // surplus in cassa (una volta al giorno, visibile), poi
+            // rientro al campo e fuoco acceso.
+            if (routinePhase != ROUTINE_NONE) { tickRoutine(level, now, far); return; }
+            long today = level.getDayTime() / 24000L;
+            if (!family.stage().isMinor() && today != lastEveningDepositDay
+                    && now >= chestCooldownTick && hasChestSurplus()
+                    && startChestRoutine(level, now)) {
+                lastEveningDepositDay = today;
+                tickRoutine(level, now, far);
+                return;
+            }
             moveHome(level, 0.72);
             maybePlaceCampfire(level, home);
             return;
@@ -1208,121 +2450,136 @@ public class NpcEntity extends PathfinderMob {
         // Pre-scoperta niente economia: imprese solo nei campi scoperti
         // (CampManager.tickEconomy li salta gia'), niente clienti a vuoto.
         if (!isPreDiscoverySlow()) tickEconomyCustomer(level, now);
+        // 5) Famiglia con bisogno vero: interrompe progetto/lavoro,
+        // che riprendono dal checkpoint appena il bisogno e' finito.
         if (brainGoal == GoalKind.FAMILY) {
-            // Decisione centrale: figlio affamato/famiglia critica interrompe
-            // lavoro/mining; il mining resta checkpoint e riprende dopo.
+            interruptRoutine(level, now, PriorityScale.FAMILY);
             feedMinorChildren(level);
             if (tryEat(now)) return;
             moveHome(level, 0.85);
             return;
         }
         if (brainGoal == GoalKind.SEEK_FOOD && foodLevel <= 8 && !far) {
-            // Cerca cibo vero raccogliendo/minando secondo mestiere sotto;
-            // niente cibo dal nulla, la cascata resta esecutore.
             collectNearbyDrops(level);
         }
-
-        // Bisogni player-like prima del lavoro: mangiare, difendersi, craftare.
-        if (!far) {
-            if (tickCombat(level, now)) return;
-            if (tryEat(now)) return;
-            maybeCraftAndEquip(level, now);
-            collectNearbyDrops(level);
-            // Se sta minando un blocco, continua finche' non lo rompe (azione vera).
-            if (mineTarget != null) { tickMining(level, now); return; }
-            // Appena minato: resta vicino finche' scade il pickup delay dei drop.
-            if (now < pendingCollectUntilTick) { return; } // collect gia' fatto sopra in questo think
-        }
-
-        // Giorno: vita vera, secondo il mestiere.
-        // Lontano dal player (LOD): niente vagabondaggio/pathfinding continuo,
-        // resta al campo e fa solo il lavoro graduale (costruisce/pianta piano).
-        if (far) {
-            if (this.blockPosition().distSqr(home) > 64) moveHome(level, 0.75);
-            // Raccolta lenta pre-scoperta: senza, un campo mai visto non
-            // accumulerebbe mai risorse (kit iniziale e basta) e le case
-            // sarebbero impossibili. Solo al ritmo lento, timer scalati,
-            // stessi guardrail mining (chunk caricati, anti-griefing).
-            // Un mining iniziato vicino al player puo' finire anche da lontano.
-            if (mineTarget != null) { tickMining(level, now); return; }
-            if (now < pendingCollectUntilTick) { collectNearbyDrops(level); return; }
-            if (isPreDiscoverySlow()) {
-                maybeCraftAndEquip(level, now); // tronchi raccolti -> assi/attrezzi
-                if (now >= nextActionTick && !job.equals("mercante")) {
-                    String kind = job.equals("esploratore") ? "stone" : "log";
-                    boolean needs = kind.equals("stone")
-                            ? countItem(Items.COBBLESTONE) < 16
-                            : countLogs() < 8 && countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST;
-                    if (needs && startMining(level, kind)) {
-                        // Timer scalato (scadenza in tempo di gioco: con la
-                        // rotazione vale circa una raccolta a turno, a gocce).
-                        nextActionTick = now + scaledInterval(2000, 2000);
-                        return;
-                    }
-                    nextActionTick = now + scaledInterval(600, 600); // niente da raccogliere: riprova piano
-                }
-            }
-            if (now >= nextBuildTick) {
-                if (job.equals("costruttore") && buildsDone < effectiveBuildCap(60)) {
-                    nextBuildTick = now + scaledInterval(600, 600);
-                    if (housesBuilt < effectiveHouseCap()
-                            && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
-                             ) buildHouse(level);
-                    else if (!savingForHouse()) buildSmallThing(level);
-                } else if (job.equals("raccoglitore") && buildsDone < effectiveBuildCap(80)) {
-                    nextBuildTick = now + scaledInterval(600, 600);
-                    plantSomething(level);
-                }
-            }
+        // 1) Pericolo e 3) fame/salute prima del lavoro, anche da
+        // lontano (LOD: stessa cascata, cadenza ridotta dal think).
+        if (tickCombat(level, now)) {
+            interruptRoutine(level, now, PriorityScale.DANGER);
             return;
         }
+        boolean criticalNeed = foodLevel <= 6 || this.getHealth() <= 8;
+        if (tryEat(now)) {
+            if (criticalNeed) interruptRoutine(level, now, PriorityScale.CRITICAL_NEED);
+            return;
+        }
+        // 6) progetto, 7) ruolo, 8) cassa/banco, 9/10) sociale/riposo.
+        tickDayWork(level, now, far);
+    }
+
+    /**
+     * Lavoro diurno (adulti), identico vicino e lontano dal player:
+     * LOD = stessa cascata a cadenza ridotta (think raro + timer
+     * scalati), mai campo scoperto congelato, mai catch-up.
+     * Ordine: routine in corso da finire (isteresi) -> mining in corso
+     * -> nuove routine per priorita' (ritiro necessario, progetto,
+     * banco, deposito) -> lavoro del mestiere con fallback immediato
+     * tra legno e pietra -> sociale/riposo.
+     */
+    private void tickDayWork(ServerLevel level, long now, boolean far) {
+        reviewRole(level, now);
+        if (routinePhase != ROUTINE_NONE) { tickRoutine(level, now, far); return; }
+        collectNearbyDrops(level);
+        if (mineTarget != null) { tickMining(level, now); return; }
+        if (now < pendingCollectUntilTick) return; // raccogli i drop appena caduti
+        maybeCraftAndEquip(level, now); // fusione/equipaggiamento; craft vero al banco
+        // Fame senza cibo pronto ma con crudo: cuoci subito (priorita' 3/8).
+        if (foodLevel <= 12 && countReadyFood() == 0 && countRawFood() > 0
+                && startCookRoutine(level, now)) { tickRoutine(level, now, far); return; }
+        if (maybeStartRoutine(level, now)) { tickRoutine(level, now, far); return; }
+        // Bisogno campo (7): sotto progetto, sopra sociale.
+        if (tickCampNeed(level, now, far)) return;
+        // Cibo: latte/veleno, caccia rispettosa se affamato, raccolta orto.
+        if (tickMilk(level, now)) return;
+        if (tickHunt(level, now, far)) return;
+        if (("raccoglitore".equals(job) || "mercante".equals(job))
+                && tickHarvest(level, now)) return;
+        // Routine del ruolo specializzato, poi lavoro del mestiere base.
+        if (tickRoleWork(level, now, far)) return;
+
         switch (job) {
             case "costruttore" -> {
-                int plankGoal = housesBuilt < effectiveHouseCap() ? HOUSE_PLANK_COST : 16;
-                if (countItem(Items.OAK_PLANKS) >= 16 && now >= nextBuildTick
-                        && buildsDone < effectiveBuildCap(60)) {
+                // Fornisce il proprio cantiere: assi prima di tutto.
+                int plankSupply = buildLot != null ? 32 : 24;
+                if (countItem(Items.OAK_PLANKS) < plankSupply && countLogs() < 4
+                        && tryMine(level, now, far, "log", "stone")) return;
+                if (countItem(Items.COBBLESTONE) < 8
+                        && tryMine(level, now, far, "stone", "log")) return;
+                if (now >= nextBuildTick && buildsDone < effectiveBuildCap(60)
+                        && !savingForHouse()) {
                     nextBuildTick = now + scaledInterval(600, 600);
-                    if (housesBuilt < effectiveHouseCap() && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST) buildHouse(level);
-                    else if (!savingForHouse()) buildSmallThing(level);
+                    buildSmallThing(level);
                     return;
                 }
-                if (now >= nextActionTick
-                        && countItem(Items.OAK_PLANKS) + countLogs() * 4 < plankGoal) {
-                    nextActionTick = now + 100;
-                    if (startMining(level, "log")) return;
-                }
-                if (now >= nextActionTick && countItem(Items.COBBLESTONE) < 8
-                        && startMining(level, "stone")) { nextActionTick = now + 200; return; }
                 wanderNear(home, 14, 0.62);
-                if (now >= nextBuildTick && buildsDone < effectiveBuildCap(60)) {
-                    nextBuildTick = now + scaledInterval(600, 600); // crescita graduale, visibile
-                    if (housesBuilt < effectiveHouseCap() && countItem(Items.OAK_PLANKS) >= HOUSE_PLANK_COST
-                             ) buildHouse(level);
-                    else if (!savingForHouse()) buildSmallThing(level);
-                }
             }
             case "raccoglitore" -> {
-                if (now >= nextActionTick && (countLogs() < 4 || foodLevel < 10)) {
-                    nextActionTick = now + 100;
-                    if (startMining(level, "log")) return;
-                }
-                if (now >= nextActionTick && countItem(Items.COBBLESTONE) < 8
-                        && startMining(level, "stone")) { nextActionTick = now + 200; return; }
-                wanderNear(home, 24, 0.68);
+                // Minatore di superficie + legna: pietra/carbone/ferro
+                // dall'affioramento, surplus in cassa per il campo.
+                if (countLogs() < 6 && tryMine(level, now, far, "log", "stone")) return;
+                if (countItem(Items.COBBLESTONE) < 12
+                        && tryMine(level, now, far, "stone", "log")) return;
                 if (now >= nextBuildTick && buildsDone < effectiveBuildCap(80)) {
                     nextBuildTick = now + scaledInterval(400, 400);
                     plantSomething(level);
+                    return;
                 }
+                wanderNear(home, 24, 0.68);
             }
-            case "mercante" -> wanderNear(home, 8, 0.55);
-            default -> { // esploratore: cerca pietra/minerali in superficie, poi gira
-                if (now >= nextActionTick && countItem(Items.COBBLESTONE) < 16) {
-                    nextActionTick = now + 200;
-                    if (startMining(level, "stone")) return;
+            case "mercante" -> {
+                // Contribuisce materiali e cibo al campo, non solo wander:
+                // legna e pietra di superficie, surplus in cassa.
+                if (countLogs() < 4 && countItem(Items.OAK_PLANKS) < 16
+                        && tryMine(level, now, far, "log", "stone")) return;
+                if (countItem(Items.COBBLESTONE) < 8
+                        && tryMine(level, now, far, "stone", "log")) return;
+                if (now >= nextBuildTick && buildsDone < effectiveBuildCap(40)) {
+                    nextBuildTick = now + scaledInterval(600, 600);
+                    plantSomething(level);
+                    return;
                 }
-                wanderNear(home, 32, 0.78); // raggio entro follow range: path che arrivano
+                wanderNear(home, 10, 0.58);
+            }
+            default -> { // esploratore: pietra/minerali in superficie, poi gira
+                if (countItem(Items.COBBLESTONE) < 16
+                        && tryMine(level, now, far, "stone", "log")) return;
+                if (countLogs() < 2 && tryMine(level, now, far, "log", "stone")) return;
+                wanderNear(home, 32, 0.78);
             }
         }
+    }
+
+    /**
+     * Mining con fallback nello stesso think e timer separati per ramo:
+     * se il legno non si trova, prova subito la pietra (e viceversa),
+     * senza che un timer condiviso blocchi l'altro ramo per minuti.
+     */
+    private boolean tryMine(ServerLevel level, long now, boolean far,
+                            String first, String second) {
+        if (tryMineKind(level, now, far, first)) return true;
+        return second != null && !second.equals(first)
+                && tryMineKind(level, now, far, second);
+    }
+
+    private boolean tryMineKind(ServerLevel level, long now, boolean far, String kind) {
+        long timer = kind.equals("log") ? nextLogMineTick : nextStoneMineTick;
+        if (now < timer) return false;
+        if (startMining(level, kind)) return true;
+        long retry = far || isPreDiscoverySlow()
+                ? scaledInterval(600, 600) : 200 + this.random.nextInt(200);
+        if (kind.equals("log")) nextLogMineTick = now + retry;
+        else nextStoneMineTick = now + retry;
+        return false;
     }
 
     /** A spawn/reload i timer ripartono sfalsati: niente pensieri/build sincronizzati. */
@@ -1332,6 +2589,12 @@ public class NpcEntity extends PathfinderMob {
         nextBuildTick = Math.max(nextBuildTick, now + this.random.nextInt(300));
         nextActionTick = now + this.random.nextInt(50);
         nextCraftTick = now + this.random.nextInt(200);
+        nextLogMineTick = now + this.random.nextInt(50);
+        nextStoneMineTick = now + this.random.nextInt(50);
+        chestCooldownTick = now + this.random.nextInt(400);
+        benchCooldownTick = now + this.random.nextInt(400);
+        nextCampNeedCheckTick = now + this.random.nextInt(600);
+        nextBuildSessionTick = Math.max(nextBuildSessionTick, now + this.random.nextInt(200));
         nextCombatScanTick = now + this.random.nextInt(10);
         nextEconomyTick = now + this.random.nextInt(600);
         nextPlayTick = now + this.random.nextInt(1000);
@@ -1344,11 +2607,10 @@ public class NpcEntity extends PathfinderMob {
                 : now + 3000 + this.random.nextInt(3000);
     }
 
-    /** Sta accumulando assi per una casa: non le spreca in piccole cose. */
+    /** Impegno cantiere o accumulo assi: non sprecarle in piccole cose. */
     private boolean savingForHouse() {
         if (housesBuilt >= effectiveHouseCap()) return false;
-        int planks = countItem(Items.OAK_PLANKS);
-        return planks >= 48 && planks < HOUSE_PLANK_COST;
+        return buildLot != null || countItem(Items.OAK_PLANKS) >= 16;
     }
 
     /**
@@ -1360,9 +2622,20 @@ public class NpcEntity extends PathfinderMob {
      * candidato e' ideale usa il primo valido, in collina non si blocca.
      */
     private void wanderNear(BlockPos center, int radius, double speed) {
-        if (!this.getNavigation().isDone()) return; // finisci dove stavi andando
         ServerLevel level = (ServerLevel) this.level();
         long now = level.getGameTime();
+        // In acqua o in rotta di terra alternativa: niente nuove mete
+        // casuali che invertono la direzione (esploratore a mollo).
+        if (swimAction != WaterNavigation.SwimAction.NONE || this.isInWater()
+                || boatPhase != BOAT_PHASE_NONE) return;
+        if (detourWaypoint != null) {
+            if (this.getNavigation().isDone()) {
+                navigateTo(detourWaypoint.x, detourWaypoint.y, detourWaypoint.z,
+                        Math.max(speed, 0.7), false);
+            }
+            return;
+        }
+        if (!this.getNavigation().isDone()) return; // finisci dove stavi andando
         if (now < nextWanderTick) return; // pausa naturale da fermo
         if (this.random.nextInt(100) < 30) {
             nextWanderTick = now + 40 + this.random.nextInt(80); // 2-6s fermo
@@ -1376,6 +2649,11 @@ public class NpcEntity extends PathfinderMob {
             if (!chunkLoaded(level, x, z)) continue; // mai generare terreno nuovo
             int y = level.getHeight(
                     net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+            // Mai meta in fluido (acqua/lava ai piedi o sotto): era cosi'
+            // che esploratore/mercante finivano a mollo senza un piano.
+            // Attraversare resta possibile quando la meta e' oltre l'acqua
+            // (carovana/migrazione), non come passeggiata casuale nel lago.
+            if (isFluidAt(level, x, y, z) || isFluidAt(level, x, y - 1, z)) continue;
             if (!haveFallback) {
                 fallbackX = x; fallbackY = y; fallbackZ = z; haveFallback = true;
             }
@@ -1524,59 +2802,1953 @@ public class NpcEntity extends PathfinderMob {
         return null;
     }
 
-    private void buildHouse(ServerLevel level) {
-        if (!canModifyWorld(level) || countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST) return;
-        BlockPos spot = findFreeSpotNearHome(level, 20);
-        if (spot == null) return;
-        int x0 = spot.getX() - 2, z0 = spot.getZ() - 2, y = spot.getY();
-        for (int dx = 0; dx < 5; dx++) for (int dz = 0; dz < 5; dz++) {
-            BlockPos floor = new BlockPos(x0 + dx, y - 1, z0 + dz);
-            if (!chunkLoaded(level, floor) || level.getBlockEntity(floor) != null) return;
-            BlockState ground = level.getBlockState(floor);
-            if (!ground.is(Blocks.GRASS_BLOCK) && !ground.is(Blocks.DIRT)
-                    && !ground.is(Blocks.PODZOL)) return; // niente pavimento su roccia/acqua/costruzioni
-            for (int dy = 0; dy < 4; dy++) {
-                BlockPos pos = new BlockPos(x0 + dx, y + dy, z0 + dz);
-                if (!chunkLoaded(level, pos) || level.getBlockEntity(pos) != null
-                        || !level.getBlockState(pos).isAir()) return;
-            }
+    // ================= Priorita', routine visibili, cassa, banco =================
+    // Scala e isteresi in PRIORITA_NPC.md / PriorityScale: un'attivita'
+    // in corso finisce, salvo priorita' strettamente superiore.
+
+    /** Priorita' dell'attivita' corrente secondo la scala Alex. */
+    private int currentPriority() {
+        if (sleepingInBed) return PriorityScale.NIGHT;
+        return switch (routinePhase) {
+            case ROUTINE_BUILD -> PriorityScale.PROJECT;
+            case ROUTINE_CHEST, ROUTINE_BENCH, ROUTINE_COOK -> PriorityScale.SUPPLY;
+            default -> mineTarget != null || !campNeedKind.isEmpty()
+                    ? PriorityScale.ROLE_WORK : PriorityScale.IDLE;
+        };
+    }
+
+    /**
+     * Interrompe la routine in corso solo se la scala lo permette
+     * (candidato piu' urgente). Il checkpoint resta: fase cantiere e
+     * letto sono persistiti, cassa/banco ripartono da soli.
+     */
+    private void interruptRoutine(ServerLevel level, long now, int candidatePriority) {
+        if (routinePhase == ROUTINE_NONE) return;
+        if (!PriorityScale.canInterrupt(currentPriority(), candidatePriority)) return;
+        if (routinePhase == ROUTINE_CHEST && routineWorkUntilTick > 0
+                && routineTarget != null && chunkLoaded(level, routineTarget)) {
+            level.blockEvent(routineTarget, Blocks.CHEST, 1, 0); // chiudi il coperchio
+            this.playSound(SoundEvents.CHEST_CLOSE, 0.7f, 1.0f);
         }
-        // Nessuna entita' dentro il volume (player, NPC, animali, drop): rimanda.
-        if (!level.getEntities((Entity) null,
-                new AABB(x0, y, z0, x0 + 5, y + 4, z0 + 5)).isEmpty()) return;
-        boolean glass = countItem(Items.GLASS_PANE) >= 4;
-        boolean hay = countItem(Items.HAY_BLOCK) >= 1;
-        boolean torch = countItem(Items.TORCH) >= 1
-                || (countItem(Items.COAL) >= 1 && countItem(Items.STICK) >= 1);
-        if (!consumeItem(Items.OAK_PLANKS, HOUSE_PLANK_COST)) return;
-        if (glass) consumeItem(Items.GLASS_PANE, 4);
-        if (hay) consumeItem(Items.HAY_BLOCK, 1);
-        if (torch && !consumeItem(Items.TORCH, 1)) {
-            consumeItem(Items.COAL, 1); consumeItem(Items.STICK, 1);
+        if (routinePhase == ROUTINE_BUILD) {
+            updateBuildMaterialsMissing();
+            nextBuildSessionTick = now + 60; // ripresa appena il bisogno finisce
         }
-        for (int dx = 0; dx < 5; dx++) for (int dz = 0; dz < 5; dz++) {
-            boolean wall = dx == 0 || dx == 4 || dz == 0 || dz == 4;
-            level.setBlock(new BlockPos(x0 + dx, y - 1, z0 + dz), Blocks.OAK_PLANKS.defaultBlockState(), 3);
-            if (wall) {
-                for (int dy = 0; dy < 3; dy++) {
-                    if (dz == 4 && dx == 2 && dy < 2) continue; // porta
-                    boolean window = dy == 1 && ((dx == 2 && dz == 0) || (dz == 2 && (dx == 0 || dx == 4)));
-                    if (window && !glass) continue; // finestra aperta senza vetro vero
-                    level.setBlock(new BlockPos(x0 + dx, y + dy, z0 + dz),
-                            window ? Blocks.GLASS_PANE.defaultBlockState()
-                                   : Blocks.OAK_PLANKS.defaultBlockState(), 3);
+        endRoutine();
+    }
+
+    private void endRoutine() {
+        routinePhase = ROUTINE_NONE;
+        routineTarget = null;
+        routineStandPos = null;
+        routineWorkUntilTick = 0;
+        routineQuota = 0;
+    }
+
+    private boolean startRoutine(ServerLevel level, int phase, BlockPos target,
+                                 long now, int timeoutTicks) {
+        if (target == null || !chunkLoaded(level, target)) return false;
+        routinePhase = phase;
+        routineTarget = target.immutable();
+        routineStandPos = findStandPos(level, target);
+        routineUntilTick = now + timeoutTicks;
+        routineWorkUntilTick = 0;
+        return true;
+    }
+
+    /** Cassa comune del campo: layout noto (0,-5) dentro la capanna,
+     *  altrimenti scansione vicina. Mai casse lontane/estranee. */
+    private BlockPos findCampChest(ServerLevel level) {
+        if (home == null) return null;
+        if (cachedChestPos != null && chunkLoaded(level, cachedChestPos)
+                && level.getBlockEntity(cachedChestPos)
+                        instanceof net.minecraft.world.level.block.entity.ChestBlockEntity) {
+            return cachedChestPos;
+        }
+        cachedChestPos = null;
+        long now = level.getGameTime();
+        if (now < nextChestScanTick) return null;
+        nextChestScanTick = now + 600;
+        BlockPos layout = home.offset(0, 0, -5);
+        if (chunkLoaded(level, layout) && level.getBlockEntity(layout)
+                instanceof net.minecraft.world.level.block.entity.ChestBlockEntity) {
+            cachedChestPos = layout.immutable();
+            return cachedChestPos;
+        }
+        BlockPos best = null;
+        double bestD = Double.MAX_VALUE;
+        for (int dx = -10; dx <= 10; dx++) for (int dz = -10; dz <= 10; dz++) {
+            for (int dy = -2; dy <= 3; dy++) {
+                BlockPos pos = home.offset(dx, dy, dz);
+                if (!chunkLoaded(level, pos)) continue;
+                if (level.getBlockEntity(pos)
+                        instanceof net.minecraft.world.level.block.entity.ChestBlockEntity) {
+                    double d = pos.distSqr(home);
+                    if (d < bestD) { bestD = d; best = pos; }
                 }
             }
-            level.setBlock(new BlockPos(x0 + dx, y + 3, z0 + dz), Blocks.OAK_SLAB.defaultBlockState(), 3);
         }
-        if (hay) level.setBlock(new BlockPos(x0 + 3, y, z0 + 3), Blocks.HAY_BLOCK.defaultBlockState(), 3);
-        if (torch) level.setBlock(new BlockPos(x0 + 2, y, z0 + 2), Blocks.TORCH.defaultBlockState(), 3);
-        level.setBlock(new BlockPos(x0 + 1, y, z0 + 1), Blocks.CRAFTING_TABLE.defaultBlockState(), 3);
-        housesBuilt++;
+        if (best != null) cachedChestPos = best.immutable();
+        return cachedChestPos;
+    }
+
+    /** Banco da lavoro del campo: layout noto (3,2), altrimenti scansione. */
+    private BlockPos findCampBench(ServerLevel level) {
+        if (home == null) return null;
+        if (cachedBenchPos != null && chunkLoaded(level, cachedBenchPos)
+                && level.getBlockState(cachedBenchPos).is(Blocks.CRAFTING_TABLE)) {
+            return cachedBenchPos;
+        }
+        cachedBenchPos = null;
+        long now = level.getGameTime();
+        if (now < nextBenchScanTick) return null;
+        nextBenchScanTick = now + 600;
+        BlockPos layout = home.offset(3, 0, 2);
+        if (chunkLoaded(level, layout)
+                && level.getBlockState(layout).is(Blocks.CRAFTING_TABLE)) {
+            cachedBenchPos = layout.immutable();
+            return cachedBenchPos;
+        }
+        BlockPos best = null;
+        double bestD = Double.MAX_VALUE;
+        for (int dx = -10; dx <= 10; dx++) for (int dz = -10; dz <= 10; dz++) {
+            for (int dy = -2; dy <= 3; dy++) {
+                BlockPos pos = home.offset(dx, dy, dz);
+                if (!chunkLoaded(level, pos)) continue;
+                if (level.getBlockState(pos).is(Blocks.CRAFTING_TABLE)) {
+                    double d = pos.distSqr(home);
+                    if (d < bestD) { bestD = d; best = pos; }
+                }
+            }
+        }
+        if (best != null) cachedBenchPos = best.immutable();
+        return cachedBenchPos;
+    }
+
+    private boolean startChestRoutine(ServerLevel level, long now) {
+        BlockPos chest = findCampChest(level);
+        return chest != null && startRoutine(level, ROUTINE_CHEST, chest, now, 2400);
+    }
+
+    private boolean startBenchRoutine(ServerLevel level, long now) {
+        BlockPos bench = findCampBench(level);
+        return bench != null && startRoutine(level, ROUTINE_BENCH, bench, now, 2400);
+    }
+
+    /**
+     * Nuove routine per priorita': ritiro necessario (materiali per
+     * progetto/lavoro) -> progetto cantiere (6) -> banco (8) ->
+     * deposito surplus (8). Da fermi soltanto: isteresi, mai
+     * interrompere mining o un'altra routine per queste.
+     */
+    private boolean maybeStartRoutine(ServerLevel level, long now) {
+        if (routinePhase != ROUTINE_NONE || mineTarget != null) return false;
+        if (family.stage().isMinor()) return false;
+        // Ritiro: il costruttore senza assi va in cassa prima di minare.
+        if (now >= chestCooldownTick && needsChestWithdraw(level)
+                && startChestRoutine(level, now)) return true;
+        // Progetto in corso da finire (impegno): sessione cantiere.
+        if ("costruttore".equals(job) && now >= nextBuildSessionTick
+                && housesBuilt < effectiveHouseCap()) {
+            if (buildLot != null && countItem(Items.OAK_PLANKS) >= 4) {
+                return startBuildRoutine(level, now);
+            }
+            if (buildLot == null && countItem(Items.OAK_PLANKS) >= 12
+                    && chooseBuildLot(level)) {
+                return startBuildRoutine(level, now);
+            }
+        }
+        // Banco: craft visibile quando ha materiali veri.
+        if (now >= benchCooldownTick && needsBenchCraft()
+                && startBenchRoutine(level, now)) return true;
+        // Deposito surplus: inventario pieno o scorte grosse.
+        if (now >= chestCooldownTick && hasChestSurplus() && surplusIsBig()
+                && startChestRoutine(level, now)) return true;
+        return false;
+    }
+
+    /** Esegue la routine in corso: viaggio vero, lavoro sul posto, fine. */
+    private void tickRoutine(ServerLevel level, long now, boolean far) {
+        if (routinePhase == ROUTINE_NONE) return;
+        if (now > routineUntilTick) { // incastro: libera, riprovera' dopo
+            if (routinePhase == ROUTINE_CHEST) chestCooldownTick = now + 600;
+            if (routinePhase == ROUTINE_BENCH) benchCooldownTick = now + 600;
+            if (routinePhase == ROUTINE_BUILD) nextBuildSessionTick = now + 300;
+            endRoutine();
+            return;
+        }
+        switch (routinePhase) {
+            case ROUTINE_CHEST -> tickChestRoutine(level, now, far);
+            case ROUTINE_BENCH -> tickBenchRoutine(level, now, far);
+            case ROUTINE_BUILD -> tickBuildRoutine(level, now, far);
+            case ROUTINE_COOK -> tickCookRoutine(level, now, far);
+            default -> endRoutine();
+        }
+    }
+
+    /** Vai alla cassa, apri il coperchio (blockEvent+suono vanilla),
+     *  deposita/ritira davvero, chiudi. Stand e cooldown anti ping-pong. */
+    private void tickChestRoutine(ServerLevel level, long now, boolean far) {
+        BlockPos chestPos = routineTarget;
+        if (chestPos == null || !chunkLoaded(level, chestPos)
+                || !(level.getBlockEntity(chestPos)
+                        instanceof net.minecraft.world.level.block.entity.ChestBlockEntity chest)) {
+            chestCooldownTick = now + 600;
+            endRoutine();
+            return;
+        }
+        double distSqr = this.distanceToSqr(chestPos.getX() + 0.5,
+                chestPos.getY() + 0.5, chestPos.getZ() + 0.5);
+        if (routineWorkUntilTick == 0 && distSqr > 2.8 * 2.8) {
+            BlockPos stand = routineStandPos != null ? routineStandPos : chestPos;
+            navigateTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5, 0.82, false);
+            return;
+        }
+        stopNavigation();
+        faceToward(chestPos.getX() + 0.5, chestPos.getZ() + 0.5);
+        lookAtPoint(chestPos.getX() + 0.5, chestPos.getY() + 0.5, chestPos.getZ() + 0.5);
+        if (routineWorkUntilTick == 0) {
+            level.blockEvent(chestPos, Blocks.CHEST, 1, 1); // coperchio aperto
+            this.playSound(SoundEvents.CHEST_OPEN, 0.8f, 1.0f);
+            this.swing(InteractionHand.MAIN_HAND);
+            setAnimAction(ANIM_WORK, 50);
+            routineWorkUntilTick = now + (far ? 15 : 45);
+            return;
+        }
+        if (now < routineWorkUntilTick) {
+            setAnimAction(ANIM_WORK, 30);
+            return;
+        }
+        doChestTransfers(level, chest);
+        level.blockEvent(chestPos, Blocks.CHEST, 1, 0); // coperchio chiuso
+        this.playSound(SoundEvents.CHEST_CLOSE, 0.8f, 1.0f);
+        chestCooldownTick = now + 900 + this.random.nextInt(600);
+        endRoutine();
+    }
+
+    /** Vai al banco, lavora visibile, prodotto in mano/equipaggiato. */
+    private void tickBenchRoutine(ServerLevel level, long now, boolean far) {
+        BlockPos benchPos = routineTarget;
+        if (benchPos == null || !chunkLoaded(level, benchPos)
+                || !level.getBlockState(benchPos).is(Blocks.CRAFTING_TABLE)) {
+            benchCooldownTick = now + 600;
+            endRoutine();
+            return;
+        }
+        double distSqr = this.distanceToSqr(benchPos.getX() + 0.5,
+                benchPos.getY() + 0.5, benchPos.getZ() + 0.5);
+        if (routineWorkUntilTick == 0 && distSqr > 2.8 * 2.8) {
+            BlockPos stand = routineStandPos != null ? routineStandPos : benchPos;
+            navigateTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5, 0.82, false);
+            return;
+        }
+        stopNavigation();
+        faceToward(benchPos.getX() + 0.5, benchPos.getZ() + 0.5);
+        lookAtPoint(benchPos.getX() + 0.5, benchPos.getY() + 0.8, benchPos.getZ() + 0.5);
+        if (routineWorkUntilTick == 0) {
+            routineWorkUntilTick = now + (far ? 20 : 70);
+        }
+        if (now < routineWorkUntilTick) {
+            this.swing(InteractionHand.MAIN_HAND);
+            setAnimAction(ANIM_WORK, 30);
+            if (now % 20 < 10) this.playSound(SoundEvents.WOOD_HIT, 0.5f, 1.1f);
+            return;
+        }
+        int crafted = doBenchCraft(level);
+        benchCooldownTick = now + (crafted > 0 ? 400 : 1200) + this.random.nextInt(400);
+        endRoutine();
+    }
+
+    // --- Cassa comune: regole di stock, deposito/ritiro veri ---
+
+    private record StockRule(Item item, int amount) {}
+
+    private int chestCount(net.minecraft.world.level.block.entity.ChestBlockEntity chest,
+                           Item item) {
+        int total = 0;
+        for (int i = 0; i < chest.getContainerSize(); i++) {
+            ItemStack stack = chest.getItem(i);
+            if (stack.is(item)) total += stack.getCount();
+        }
+        return total;
+    }
+
+    /** Cosa ritirerebbe adesso dalla cassa (bisogno vero, non accumulo). */
+    private List<StockRule> chestWithdrawWants(
+            net.minecraft.world.level.block.entity.ChestBlockEntity chest) {
+        List<StockRule> wants = new ArrayList<>();
+        int planks = countItem(Items.OAK_PLANKS);
+        int plankTarget = "costruttore".equals(job) ? 32 : 16;
+        if ((planks < 8 || (buildLot != null && planks < 16))
+                && chestCount(chest, Items.OAK_PLANKS) > 0) {
+            wants.add(new StockRule(Items.OAK_PLANKS, plankTarget - planks));
+        }
+        if (countItem(Items.BREAD) < 2 && foodLevel < 16
+                && chestCount(chest, Items.BREAD) > 0) {
+            wants.add(new StockRule(Items.BREAD, 4 - countItem(Items.BREAD)));
+        }
+        if (foodLevel < 12 && countReadyFood() == 0
+                && chestCount(chest, Items.COOKED_BEEF) > 0) {
+            wants.add(new StockRule(Items.COOKED_BEEF, 2));
+        }
+        if (countLogs() < 2 && planks < 16 && chestCount(chest, Items.OAK_LOG) > 0) {
+            wants.add(new StockRule(Items.OAK_LOG, 6));
+        }
+        if (countItem(Items.COBBLESTONE) < 3
+                && chestCount(chest, Items.COBBLESTONE) > 0) {
+            wants.add(new StockRule(Items.COBBLESTONE, 9));
+        }
+        if (countItem(Items.COAL) < 1 && countItem(Items.RAW_IRON) > 0
+                && chestCount(chest, Items.COAL) > 0) {
+            wants.add(new StockRule(Items.COAL, 4));
+        }
+        if (countItem(Items.IRON_INGOT) < 3
+                && chestCount(chest, Items.IRON_INGOT) > 0) {
+            wants.add(new StockRule(Items.IRON_INGOT, 3 - countItem(Items.IRON_INGOT)));
+        }
+        if (countItem(Items.STICK) < 2 && chestCount(chest, Items.STICK) > 0) {
+            wants.add(new StockRule(Items.STICK, 6));
+        }
+        if (bedPos == null && countItem(Items.WHITE_BED) == 0
+                && chestCount(chest, Items.WHITE_BED) > 0) {
+            wants.add(new StockRule(Items.WHITE_BED, 1));
+        } else if (bedPos == null && countItem(Items.WHITE_WOOL) < 3
+                && chestCount(chest, Items.WHITE_WOOL) > 0) {
+            wants.add(new StockRule(Items.WHITE_WOOL, 3 - countItem(Items.WHITE_WOOL)));
+        }
+        return wants;
+    }
+
+    private boolean needsChestWithdraw(ServerLevel level) {
+        if (home == null || this.blockPosition().distSqr(home) > 40 * 40) return false;
+        BlockPos chestPos = findCampChest(level);
+        if (chestPos == null) return false;
+        return level.getBlockEntity(chestPos)
+                instanceof net.minecraft.world.level.block.entity.ChestBlockEntity chest
+                && !chestWithdrawWants(chest).isEmpty();
+    }
+
+    /** Surplus da depositare oltre la scorta personale del mestiere. */
+    private List<StockRule> chestDepositSurplus() {
+        List<StockRule> surplus = new ArrayList<>();
+        int plankKeep = "costruttore".equals(job) ? (buildLot != null ? 24 : 16) : 12;
+        addSurplus(surplus, Items.OAK_PLANKS, plankKeep);
+        addSurplus(surplus, Items.COBBLESTONE, 16);
+        addSurplus(surplus, Items.COAL, 4);
+        addSurplus(surplus, Items.RAW_IRON, 4);
+        addSurplus(surplus, Items.IRON_INGOT, 4);
+        addSurplus(surplus, Items.STICK, 8);
+        addSurplus(surplus, Items.BREAD, 4);
+        addSurplus(surplus, Items.DIRT, 16);
+        addSurplus(surplus, Items.OAK_SAPLING, 4);
+        addSurplus(surplus, Items.SWEET_BERRIES, 4);
+        addSurplus(surplus, Items.GLASS_PANE, 4);
+        addSurplus(surplus, Items.HAY_BLOCK, 1);
+        addSurplus(surplus, Items.TORCH, 2);
+        addSurplus(surplus, Items.WHITE_WOOL, 3);
+        addSurplus(surplus, Items.COOKED_BEEF, 4);
+        addSurplus(surplus, Items.COOKED_PORKCHOP, 4);
+        addSurplus(surplus, Items.COOKED_CHICKEN, 4);
+        addSurplus(surplus, Items.COOKED_MUTTON, 4);
+        addSurplus(surplus, Items.BAKED_POTATO, 4);
+        addSurplus(surplus, Items.WHEAT, 6);
+        addSurplus(surplus, Items.CARROT, 4);
+        addSurplus(surplus, Items.POTATO, 4);
+        addSurplus(surplus, Items.EGG, 4);
+        addSurplus(surplus, Items.MILK_BUCKET, 0);
+        int logSurplus = countLogs() - 8;
+        if (logSurplus > 0) {
+            Item[] logs = {Items.OAK_LOG, Items.BIRCH_LOG, Items.SPRUCE_LOG,
+                    Items.JUNGLE_LOG, Items.ACACIA_LOG, Items.DARK_OAK_LOG};
+            for (Item log : logs) {
+                int take = Math.min(logSurplus, countItem(log));
+                if (take > 0) surplus.add(new StockRule(log, take));
+                logSurplus -= take;
+                if (logSurplus <= 0) break;
+            }
+        }
+        // Bisogno campo: chi ha raccolto deposita quasi tutto in cassa.
+        if (!campNeedKind.isEmpty()) {
+            Item needItem = campNeedDepositItem();
+            if (needItem != null) {
+                int carried = countItem(needItem);
+                int keep = needItem == Items.BREAD ? 2 : 0;
+                if (carried > keep) {
+                    surplus.removeIf(rule -> rule.item() == needItem);
+                    surplus.add(new StockRule(needItem, carried - keep));
+                }
+            }
+        }
+        return surplus;
+    }
+
+    private void addSurplus(List<StockRule> surplus, Item item, int keep) {
+        int excess = countItem(item) - keep;
+        if (excess > 0) surplus.add(new StockRule(item, excess));
+    }
+
+    private boolean hasChestSurplus() {
+        return !chestDepositSurplus().isEmpty();
+    }
+
+    private boolean surplusIsBig() {
+        return countItem(Items.OAK_PLANKS) > 48 || countLogs() > 16
+                || countItem(Items.COBBLESTONE) > 32 || countItem(Items.BREAD) > 8
+                || countItem(Items.COAL) > 12 || countItem(Items.RAW_IRON) > 8
+                || !campNeedKind.isEmpty() && campNeedCarryingEnough();
+    }
+
+    /** Trasferimento vero inventario->cassa, stack reali, niente perdite. */
+    private int depositToChest(net.minecraft.world.level.block.entity.ChestBlockEntity chest,
+                               Item item, int amount) {
+        int moved = 0;
+        for (int i = 0; i < inventory.getContainerSize() && moved < amount; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (!stack.is(item)) continue;
+            int take = Math.min(amount - moved, stack.getCount());
+            ItemStack part = stack.split(take);
+            ItemStack leftover = insertIntoContainer(chest, part);
+            moved += take - leftover.getCount();
+            if (!leftover.isEmpty()) {
+                inventory.addItem(leftover);
+                break;
+            }
+        }
+        if (moved > 0) chest.setChanged();
+        return moved;
+    }
+
+    /** Trasferimento vero cassa->inventario, resto resta in cassa. */
+    private int withdrawFromChest(net.minecraft.world.level.block.entity.ChestBlockEntity chest,
+                                  Item item, int amount) {
+        int moved = 0;
+        for (int i = 0; i < chest.getContainerSize() && moved < amount; i++) {
+            ItemStack stack = chest.getItem(i);
+            if (!stack.is(item)) continue;
+            int take = Math.min(amount - moved, stack.getCount());
+            ItemStack taken = chest.removeItem(i, take);
+            ItemStack leftover = inventory.addItem(taken);
+            moved += take - leftover.getCount();
+            if (!leftover.isEmpty()) {
+                insertIntoContainer(chest, leftover);
+                break;
+            }
+        }
+        if (moved > 0) chest.setChanged();
+        return moved;
+    }
+
+    private ItemStack insertIntoContainer(
+            net.minecraft.world.level.block.entity.ChestBlockEntity chest, ItemStack stack) {
+        ItemStack remaining = stack;
+        for (int i = 0; i < chest.getContainerSize() && !remaining.isEmpty(); i++) {
+            ItemStack slot = chest.getItem(i);
+            if (slot.isEmpty()) {
+                chest.setItem(i, remaining);
+                remaining = ItemStack.EMPTY;
+            } else if (ItemStack.isSameItemSameComponents(slot, remaining)
+                    && slot.getCount() < slot.getMaxStackSize()) {
+                int move = Math.min(remaining.getCount(),
+                        slot.getMaxStackSize() - slot.getCount());
+                slot.grow(move);
+                remaining.shrink(move);
+            }
+        }
+        return remaining;
+    }
+
+    /** Alla cassa aperta: prima ritira il necessario, poi deposita il surplus. */
+    private void doChestTransfers(ServerLevel level,
+                                  net.minecraft.world.level.block.entity.ChestBlockEntity chest) {
+        int moved = 0;
+        for (StockRule want : chestWithdrawWants(chest)) {
+            moved += withdrawFromChest(chest, want.item(), want.amount());
+        }
+        for (StockRule surplus : chestDepositSurplus()) {
+            moved += depositToChest(chest, surplus.item(), surplus.amount());
+        }
+        if (moved > 0) {
+            this.swing(InteractionHand.MAIN_HAND);
+            setAnimAction(ANIM_WORK, 36);
+            brain.recordOutcome("store", "chest", true, 0.4);
+        }
+    }
+
+    // --- Banco da lavoro: craft visibile, batch, upgrade equipaggiati ---
+
+    private int benchPlankGoal() {
+        return switch (job == null ? "" : job) {
+            case "costruttore" -> 48;
+            case "raccoglitore", "mercante" -> 24;
+            default -> 16;
+        };
+    }
+
+    private boolean toolUpgradeCraftable() {
+        int pickTier = ownedToolTier(Items.WOODEN_PICKAXE, Items.STONE_PICKAXE, Items.IRON_PICKAXE);
+        int axeTier = ownedToolTier(Items.WOODEN_AXE, Items.STONE_AXE, Items.IRON_AXE);
+        if (countItem(Items.STICK) < 2) return false;
+        if (countItem(Items.IRON_INGOT) >= 3 && (pickTier < 3 || axeTier < 3)) return true;
+        if (countItem(Items.COBBLESTONE) >= 3 && (pickTier < 2 || axeTier < 2)) return true;
+        return countItem(Items.OAK_PLANKS) >= 3 && (pickTier < 1 || axeTier < 1);
+    }
+
+    private boolean needsBenchCraft() {
+        if (countLogs() >= 1 && countItem(Items.OAK_PLANKS) < benchPlankGoal()) return true;
+        if (countItem(Items.STICK) < 2 && countItem(Items.OAK_PLANKS) >= 2) return true;
+        if (toolUpgradeCraftable()) return true;
+        if (bedPos == null && countItem(Items.WHITE_BED) == 0
+                && countItem(Items.WHITE_WOOL) >= 3 && countItem(Items.OAK_PLANKS) >= 3) return true;
+        if ("lana".equals(campNeedKind) && countItem(Items.SHEARS) == 0
+                && countItem(Items.IRON_INGOT) >= 2) return true;
+        if (countItem(Items.SHIELD) == 0
+                && !this.getItemBySlot(EquipmentSlot.OFFHAND).is(Items.SHIELD)
+                && countItem(Items.OAK_PLANKS) >= 6 && countItem(Items.IRON_INGOT) >= 1) return true;
+        if (countItem(Items.WHEAT) >= 3 && countItem(Items.BREAD) < 4) return true;
+        if (countItem(Items.BUCKET) == 0 && countItem(Items.MILK_BUCKET) == 0
+                && countItem(Items.IRON_INGOT) >= 3) return true;
+        return countItem(Items.TORCH) < 2 && countItem(Items.COAL) >= 1
+                && countItem(Items.STICK) >= 1;
+    }
+
+    /**
+     * Craft vero al banco: batch fino a 4 tronchi -> assi, bastoni,
+     * utensili con upgrade equipaggiato visibile, scudo, torce, letto,
+     * cesoie per la lana. Ritorna quante cose ha craftato.
+     */
+    private int doBenchCraft(ServerLevel level) {
+        int crafted = 0;
+        Item[] toolsBefore = {Items.IRON_PICKAXE, Items.IRON_AXE, Items.IRON_SWORD,
+                Items.STONE_PICKAXE, Items.STONE_AXE, Items.STONE_SWORD,
+                Items.WOODEN_PICKAXE, Items.WOODEN_AXE, Items.WOODEN_SWORD};
+        int[] ownedBefore = new int[toolsBefore.length];
+        for (int i = 0; i < toolsBefore.length; i++) {
+            ownedBefore[i] = countItem(toolsBefore[i])
+                    + (this.getMainHandItem().is(toolsBefore[i]) ? 1 : 0);
+        }
+        // Batch assi: fino a 4 tronchi in una sessione al banco.
+        int planks = countItem(Items.OAK_PLANKS);
+        if (planks < benchPlankGoal() && countLogs() > 0
+                && hasInventorySpaceFor(Items.OAK_PLANKS, 4)) {
+            int logsToConvert = Math.min(4, Math.min(countLogs(),
+                    (benchPlankGoal() - planks + 3) / 4));
+            if (logsToConvert > 0 && consumeAnyLog(logsToConvert)) {
+                addOrDrop(new ItemStack(Items.OAK_PLANKS, logsToConvert * 4));
+                crafted++;
+            }
+        }
+        if (countItem(Items.STICK) < 4 && hasInventorySpaceFor(Items.STICK, 4)
+                && consumeItem(Items.OAK_PLANKS, 2)) {
+            addOrDrop(new ItemStack(Items.STICK, 4));
+            crafted++;
+        }
+        craftToolIfMissing(Items.IRON_PICKAXE, Items.IRON_INGOT, 3);
+        craftToolIfMissing(Items.IRON_AXE, Items.IRON_INGOT, 3);
+        craftToolIfMissing(Items.IRON_SWORD, Items.IRON_INGOT, 2);
+        craftToolIfMissing(Items.STONE_PICKAXE, Items.COBBLESTONE, 3);
+        craftToolIfMissing(Items.STONE_AXE, Items.COBBLESTONE, 3);
+        craftToolIfMissing(Items.STONE_SWORD, Items.COBBLESTONE, 2);
+        craftToolIfMissing(Items.WOODEN_PICKAXE, Items.OAK_PLANKS, 3);
+        craftToolIfMissing(Items.WOODEN_AXE, Items.OAK_PLANKS, 3);
+        craftToolIfMissing(Items.WOODEN_SWORD, Items.OAK_PLANKS, 2);
+        craftToolIfMissing(Items.WOODEN_SHOVEL, Items.OAK_PLANKS, 1);
+        // Armatura craftata/indossata al banco (visibile).
+        equipArmor(EquipmentSlot.HEAD, Items.IRON_HELMET, Items.LEATHER_HELMET, Items.IRON_INGOT, 5, Items.LEATHER, 5);
+        equipArmor(EquipmentSlot.CHEST, Items.IRON_CHESTPLATE, Items.LEATHER_CHESTPLATE, Items.IRON_INGOT, 8, Items.LEATHER, 8);
+        equipArmor(EquipmentSlot.LEGS, Items.IRON_LEGGINGS, Items.LEATHER_LEGGINGS, Items.IRON_INGOT, 7, Items.LEATHER, 7);
+        equipArmor(EquipmentSlot.FEET, Items.IRON_BOOTS, Items.LEATHER_BOOTS, Items.IRON_INGOT, 4, Items.LEATHER, 4);
+        if (countItem(Items.SHIELD) == 0
+                && !this.getItemBySlot(EquipmentSlot.OFFHAND).is(Items.SHIELD)
+                && countItem(Items.OAK_PLANKS) >= 6 && countItem(Items.IRON_INGOT) >= 1
+                && hasInventorySpaceFor(Items.SHIELD, 1)
+                && consumeItem(Items.OAK_PLANKS, 6) && consumeItem(Items.IRON_INGOT, 1)) {
+            addOrDrop(new ItemStack(Items.SHIELD, 1));
+            equipFromInventory(EquipmentSlot.OFFHAND, Items.SHIELD);
+            crafted++;
+        }
+        if (countItem(Items.BOW) == 0 && countItem(Items.STRING) >= 3 && countItem(Items.STICK) >= 3
+                && hasInventorySpaceFor(Items.BOW, 1)
+                && consumeItem(Items.STRING, 3) && consumeItem(Items.STICK, 3)) {
+            addOrDrop(new ItemStack(Items.BOW, 1));
+            crafted++;
+        }
+        if (countItem(Items.TORCH) < 2 && countItem(Items.COAL) >= 1
+                && countItem(Items.STICK) >= 1 && hasInventorySpaceFor(Items.TORCH, 4)
+                && consumeItem(Items.COAL, 1) && consumeItem(Items.STICK, 1)) {
+            addOrDrop(new ItemStack(Items.TORCH, 4));
+            crafted++;
+        }
+        // Letto vero (ricetta vanilla: 3 lana + 3 assi) se gli manca.
+        if (bedPos == null && countItem(Items.WHITE_BED) == 0
+                && countItem(Items.WHITE_WOOL) >= 3 && countItem(Items.OAK_PLANKS) >= 3
+                && hasInventorySpaceFor(Items.WHITE_BED, 1)
+                && consumeItem(Items.WHITE_WOOL, 3) && consumeItem(Items.OAK_PLANKS, 3)) {
+            addOrDrop(new ItemStack(Items.WHITE_BED, 1));
+            crafted++;
+        }
+        // Cesoie per tosare pecore (bisogno campo lana): 2 lingotti.
+        if ("lana".equals(campNeedKind) && countItem(Items.SHEARS) == 0
+                && countItem(Items.IRON_INGOT) >= 2
+                && hasInventorySpaceFor(Items.SHEARS, 1)
+                && consumeItem(Items.IRON_INGOT, 2)) {
+            addOrDrop(new ItemStack(Items.SHEARS, 1));
+            crafted++;
+        }
+        // Pane da grano (3 grano -> 1 pane, ricetta vanilla).
+        if (countItem(Items.WHEAT) >= 3 && countItem(Items.BREAD) < 8
+                && hasInventorySpaceFor(Items.BREAD, 1)
+                && consumeItem(Items.WHEAT, 3)) {
+            addOrDrop(new ItemStack(Items.BREAD, 1));
+            crafted++;
+        }
+        // Secchio per mungitura (3 lingotti).
+        if (countItem(Items.BUCKET) == 0 && countItem(Items.MILK_BUCKET) == 0
+                && countItem(Items.IRON_INGOT) >= 3
+                && hasInventorySpaceFor(Items.BUCKET, 1)
+                && consumeItem(Items.IRON_INGOT, 3)) {
+            addOrDrop(new ItemStack(Items.BUCKET, 1));
+            crafted++;
+        }
+        // Prodotto in mano: utensile nuovo equipaggiato subito (upgrade
+        // visibile), altrimenti mostra assi/letto appena craftati.
+        boolean showedProduct = false;
+        for (int i = 0; i < toolsBefore.length; i++) {
+            int ownedNow = countItem(toolsBefore[i])
+                    + (this.getMainHandItem().is(toolsBefore[i]) ? 1 : 0);
+            if (ownedNow > ownedBefore[i]) {
+                crafted++;
+                equipFromInventory(EquipmentSlot.MAINHAND, toolsBefore[i]);
+                showedProduct = true;
+                break;
+            }
+        }
+        if (!showedProduct && crafted > 0) {
+            Item show = countItem(Items.WHITE_BED) > 0 && bedPos == null
+                    ? Items.WHITE_BED : Items.OAK_PLANKS;
+            ItemStack product = extractFromInventory(show);
+            if (!product.isEmpty()) setEquipmentPreserving(EquipmentSlot.MAINHAND, product);
+        }
+        if (crafted > 0) {
+            this.swing(InteractionHand.MAIN_HAND);
+            setAnimAction(ANIM_WORK, 36);
+            brain.recordOutcome("craft", "bench", true, 0.5);
+        }
+        return crafted;
+    }
+
+    // --- Cantiere graduale con impegno: piano, fasi, checkpoint ---
+
+    /** Un blocco del piano casa: costo vero, opzionale se manca il materiale. */
+    private record BuildStep(BlockPos pos, BlockState state, Item costItem,
+                             int cost, boolean optional, boolean floor) {}
+
+    /**
+     * Piano casa 5x5 in ordine di costruzione visibile: fondazione/
+     * pavimento, muri (porta a sud, finestre), tetto a lastre, banco,
+     * giaciglio e torcia se ha i materiali. Costo assi totale ~85,
+     * ma si comincia con 12: il progresso si vede dal primo giorno.
+     */
+    private List<BuildStep> housePlan() {
+        List<BuildStep> plan = new ArrayList<>(96);
+        if (buildLot == null) return plan;
+        int x0 = buildLot.getX(), y = buildLot.getY(), z0 = buildLot.getZ();
+        for (int dx = 0; dx < 5; dx++) for (int dz = 0; dz < 5; dz++) {
+            plan.add(new BuildStep(new BlockPos(x0 + dx, y - 1, z0 + dz),
+                    Blocks.OAK_PLANKS.defaultBlockState(), Items.OAK_PLANKS, 1, false, true));
+        }
+        for (int dy = 0; dy < 3; dy++) {
+            for (int dx = 0; dx < 5; dx++) for (int dz = 0; dz < 5; dz++) {
+                boolean wall = dx == 0 || dx == 4 || dz == 0 || dz == 4;
+                if (!wall) continue;
+                if (dz == 4 && dx == 2 && dy < 2) continue; // porta
+                boolean window = dy == 1 && ((dx == 2 && dz == 0)
+                        || (dz == 2 && (dx == 0 || dx == 4)));
+                if (window) {
+                    plan.add(new BuildStep(new BlockPos(x0 + dx, y + dy, z0 + dz),
+                            Blocks.GLASS_PANE.defaultBlockState(), Items.GLASS_PANE, 1, true, false));
+                } else {
+                    plan.add(new BuildStep(new BlockPos(x0 + dx, y + dy, z0 + dz),
+                            Blocks.OAK_PLANKS.defaultBlockState(), Items.OAK_PLANKS, 1, false, false));
+                }
+            }
+        }
+        int roofIndex = 0;
+        for (int dx = 0; dx < 5; dx++) for (int dz = 0; dz < 5; dz++) {
+            // Lastre: 3 assi -> 6 lastre in ricetta; qui 1 asse ogni 2.
+            int cost = roofIndex++ % 2 == 0 ? 1 : 0;
+            plan.add(new BuildStep(new BlockPos(x0 + dx, y + 3, z0 + dz),
+                    Blocks.OAK_SLAB.defaultBlockState(), Items.OAK_PLANKS, cost, false, false));
+        }
+        plan.add(new BuildStep(new BlockPos(x0 + 1, y, z0 + 1),
+                Blocks.CRAFTING_TABLE.defaultBlockState(), Items.OAK_PLANKS, 4, false, false));
+        plan.add(new BuildStep(new BlockPos(x0 + 3, y, z0 + 3),
+                Blocks.HAY_BLOCK.defaultBlockState(), Items.HAY_BLOCK, 1, true, false));
+        plan.add(new BuildStep(new BlockPos(x0 + 2, y, z0 + 2),
+                Blocks.TORCH.defaultBlockState(), Items.TORCH, 1, true, false));
+        return plan;
+    }
+
+    private void updateBuildMaterialsMissing() {
+        if (buildLot == null) { buildMaterialsMissing = 0; return; }
+        List<BuildStep> plan = housePlan();
+        int remaining = 0;
+        for (int i = Math.min(buildStage, plan.size()); i < plan.size(); i++) {
+            BuildStep step = plan.get(i);
+            if (!step.optional() && step.costItem() == Items.OAK_PLANKS) {
+                remaining += step.cost();
+            }
+        }
+        buildMaterialsMissing = Math.max(0, remaining - countItem(Items.OAK_PLANKS));
+    }
+
+    /**
+     * Scelta e riserva del lotto (piano salvato subito): fuori dal
+     * recinto del campo, terreno naturale, volume libero, chunk caricati.
+     */
+    private boolean chooseBuildLot(ServerLevel level) {
+        if (home == null || !canModifyWorld(level)) return false;
+        for (int attempt = 0; attempt < 16; attempt++) {
+            BlockPos spot = findFreeSpotNearHome(level, 20);
+            if (spot == null) continue;
+            int x0 = spot.getX() - 2, z0 = spot.getZ() - 2, y = spot.getY();
+            // Mai dentro il campo/recinto (home +-8) ne' sulla capanna.
+            if (Math.abs(x0 + 2 - home.getX()) <= 9
+                    && Math.abs(z0 + 2 - home.getZ()) <= 9) continue;
+            boolean ok = true;
+            for (int dx = 0; dx < 5 && ok; dx++) for (int dz = 0; dz < 5 && ok; dz++) {
+                BlockPos floor = new BlockPos(x0 + dx, y - 1, z0 + dz);
+                if (!chunkLoaded(level, floor) || level.getBlockEntity(floor) != null) {
+                    ok = false; break;
+                }
+                BlockState ground = level.getBlockState(floor);
+                if (!ground.is(Blocks.GRASS_BLOCK) && !ground.is(Blocks.DIRT)
+                        && !ground.is(Blocks.PODZOL) && !ground.is(Blocks.COARSE_DIRT)
+                        && !ground.is(Blocks.SAND) && !ground.is(Blocks.GRAVEL)) {
+                    ok = false; break;
+                }
+                for (int dy = 0; dy < 4; dy++) {
+                    BlockPos pos = new BlockPos(x0 + dx, y + dy, z0 + dz);
+                    if (!chunkLoaded(level, pos) || level.getBlockEntity(pos) != null
+                            || !level.getBlockState(pos).canBeReplaced()) {
+                        ok = false; break;
+                    }
+                }
+            }
+            if (!ok) continue;
+            if (!level.getEntities((Entity) null,
+                    new AABB(x0, y, z0, x0 + 5, y + 4, z0 + 5)).isEmpty()) continue;
+            buildLot = new BlockPos(x0, y, z0);
+            buildStage = 0;
+            updateBuildMaterialsMissing();
+            announceNearby(level, "<" + family.fullName()
+                    + "> Qui costruisco una casa nuova, un pezzo alla volta.", 32);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean startBuildRoutine(ServerLevel level, long now) {
+        if (buildLot == null) return false;
+        routinePhase = ROUTINE_BUILD;
+        routineTarget = buildLot;
+        routineStandPos = null;
+        routineUntilTick = now + 2400;
+        routineWorkUntilTick = 0;
+        routineQuota = 6 + this.random.nextInt(5); // sessione: 6-10 blocchi
+        updateBuildMaterialsMissing();
+        return true;
+    }
+
+    /**
+     * Sessione di cantiere: va al lotto, piazza 6-10 blocchi consumando
+     * assi vere, con animazione e suono. Materiali finiti = pausa del
+     * progetto (checkpoint salvato), poi cassa/raccolta e ripresa.
+     */
+    private void tickBuildRoutine(ServerLevel level, long now, boolean far) {
+        if (buildLot == null || !canModifyWorld(level)) { endRoutine(); return; }
+        List<BuildStep> plan = housePlan();
+        // Salta blocchi gia' presenti/opzionali senza materiale.
+        while (buildStage < plan.size()) {
+            BuildStep step = plan.get(buildStage);
+            if (!chunkLoaded(level, step.pos())) break;
+            BlockState current = level.getBlockState(step.pos());
+            if (current.getBlock() == step.state().getBlock()) { buildStage++; continue; }
+            if (step.optional() && countItem(step.costItem()) < step.cost()) {
+                buildStage++; continue;
+            }
+            break;
+        }
+        if (buildStage >= plan.size()) { finishHouse(level, now); return; }
+        BuildStep step = plan.get(buildStage);
+        if (!chunkLoaded(level, step.pos())) { endRoutine(); return; }
+        if (step.cost() > 0 && countItem(step.costItem()) < step.cost()) {
+            // Materiali finiti: impegno in pausa, va a prenderli e riprende.
+            updateBuildMaterialsMissing();
+            nextBuildSessionTick = now + 100;
+            chestCooldownTick = Math.min(chestCooldownTick, now);
+            endRoutine();
+            return;
+        }
+        double distSqr = this.distanceToSqr(step.pos().getX() + 0.5,
+                step.pos().getY() + 0.5, step.pos().getZ() + 0.5);
+        if (distSqr > 4.6 * 4.6) {
+            navigateTo(step.pos().getX() + 0.5, buildLot.getY(),
+                    step.pos().getZ() + 0.5, 0.85, false);
+            return;
+        }
+        stopNavigation();
+        faceToward(step.pos().getX() + 0.5, step.pos().getZ() + 0.5);
+        lookAtPoint(step.pos().getX() + 0.5, step.pos().getY() + 0.5,
+                step.pos().getZ() + 0.5);
+        BlockState current = level.getBlockState(step.pos());
+        boolean placeable = step.floor()
+                ? current.is(Blocks.GRASS_BLOCK) || current.is(Blocks.DIRT)
+                        || current.is(Blocks.PODZOL) || current.is(Blocks.COARSE_DIRT)
+                        || current.is(Blocks.SAND) || current.is(Blocks.GRAVEL)
+                        || current.canBeReplaced()
+                : current.canBeReplaced();
+        if (!placeable) { buildStage++; return; } // qualcuno ha gia' costruito li'
+        if (!level.getEntities((Entity) null, new AABB(step.pos())).isEmpty()
+                && !step.floor()) {
+            nextBuildSessionTick = now + 200; // qualcuno nel mezzo: aspetta
+            endRoutine();
+            return;
+        }
+        if (step.cost() > 0 && !consumeItem(step.costItem(), step.cost())) return;
+        if (!level.setBlock(step.pos(), step.state(), 3)) {
+            if (step.cost() > 0) addOrDrop(new ItemStack(step.costItem(), step.cost()));
+            buildStage++;
+            return;
+        }
+        buildStage++;
         buildsDone++;
-        workAt(spot, 44); // lavoro lungo verso la casa appena tirata su
-        VisualEffects.work(level, this, job, 5); // casa finita: piccolo segnale
-        foodLevel = Math.max(0, foodLevel - 2);
+        routineQuota--;
+        this.swing(InteractionHand.MAIN_HAND);
+        setAnimAction(ANIM_WORK, 30);
+        this.playSound(SoundEvents.WOOD_PLACE, 0.8f, 1.0f);
+        if (buildStage >= plan.size()) { finishHouse(level, now); return; }
+        if (routineQuota <= 0) {
+            updateBuildMaterialsMissing();
+            nextBuildSessionTick = now + scaledInterval(300, 300);
+            endRoutine();
+        }
+    }
+
+    private void finishHouse(ServerLevel level, long now) {
+        housesBuilt++;
+        buildLot = null;
+        buildStage = 0;
+        buildMaterialsMissing = 0;
+        nextBuildSessionTick = now + scaledInterval(1200, 1200);
+        endRoutine();
+        setAnimAction(ANIM_CELEBRATE, 80);
+        VisualEffects.work(level, this, job, 5);
+        brain.recordOutcome("build", "house", true, 0.9);
+        announceNearby(level, "<" + family.fullName() + "> Casa finita!", 40);
+        foodLevel = Math.max(0, foodLevel - 1);
+    }
+
+    // --- Sonno vero: letto proprio, Pose.SLEEPING, sveglia alba/pericolo ---
+
+    private boolean monsterNear(ServerLevel level, double radius) {
+        for (Monster monster : level.getEntitiesOfClass(Monster.class,
+                this.getBoundingBox().inflate(radius))) {
+            if (monster.isAlive() && !(monster instanceof Creeper)
+                    && this.hasLineOfSight(monster)) return true;
+            if (monster.isAlive() && this.distanceToSqr(monster) < 16) return true;
+        }
+        return false;
+    }
+
+    /** Testa del letto a questa posizione, o null se non e' un letto intero. */
+    private BlockPos bedHeadAt(ServerLevel level, BlockPos pos) {
+        if (pos == null || !chunkLoaded(level, pos)) return null;
+        BlockState state = level.getBlockState(pos);
+        if (!state.is(BlockTags.BEDS)) return null;
+        if (state.getValue(BedBlock.PART) == BedPart.HEAD) return pos.immutable();
+        BlockPos head = pos.relative(state.getValue(BedBlock.FACING));
+        return chunkLoaded(level, head)
+                && level.getBlockState(head).is(BlockTags.BEDS) ? head.immutable() : null;
+    }
+
+    private void setBedOccupied(ServerLevel level, BlockPos head, boolean occupied) {
+        if (head == null || !chunkLoaded(level, head)) return;
+        BlockState headState = level.getBlockState(head);
+        if (!headState.is(BlockTags.BEDS)) return;
+        if (headState.getValue(BedBlock.OCCUPIED) != occupied) {
+            level.setBlock(head, headState.setValue(BedBlock.OCCUPIED, occupied), 3);
+        }
+        BlockPos foot = head.relative(headState.getValue(BedBlock.FACING).getOpposite());
+        if (chunkLoaded(level, foot)) {
+            BlockState footState = level.getBlockState(foot);
+            if (footState.is(BlockTags.BEDS)
+                    && footState.getValue(BedBlock.OCCUPIED) != occupied) {
+                level.setBlock(foot, footState.setValue(BedBlock.OCCUPIED, occupied), 3);
+            }
+        }
+    }
+
+    /** Letto gia' rivendicato da un altro NPC (coppia/genitore esclusi: si condivide). */
+    private boolean bedClaimedByOther(ServerLevel level, BlockPos head) {
+        for (NpcEntity other : campNpcs(level, 40)) {
+            if (other == this || !other.isAlive()) continue;
+            if (head.equals(other.bedPos)) {
+                boolean share = other.getUUID().equals(family.partnerId)
+                        || other.getUUID().equals(family.parentIds[0])
+                        || other.getUUID().equals(family.parentIds[1]);
+                if (!share) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Assegna il letto: quello della coppia/genitore, poi i letti della
+     * capanna (layout +-1,-5), poi scansione vicina. Persistito in NBT.
+     * Se manca e ha letto/lana+assi, lo piazza davvero.
+     */
+    private void assignBed(ServerLevel level, long now) {
+        if (bedPos != null) {
+            BlockPos head = bedHeadAt(level, bedPos);
+            if (head != null && !bedClaimedByOther(level, head)) {
+                bedPos = head;
+                return;
+            }
+            bedPos = null;
+        }
+        if (now < nextBedSearchTick) return;
+        nextBedSearchTick = now + 200;
+        // Coppia o genitore: stesso letto assegnato.
+        UUID[] shareWith = {family.partnerId, family.parentIds[0], family.parentIds[1]};
+        for (UUID id : shareWith) {
+            NpcEntity other = findNpc(level, id);
+            if (other != null && other.bedPos != null) {
+                BlockPos head = bedHeadAt(level, other.bedPos);
+                if (head != null) { bedPos = head; return; }
+            }
+        }
+        if (home != null) {
+            for (int dx : new int[]{-1, 1}) {
+                BlockPos head = bedHeadAt(level, home.offset(dx, 0, -5));
+                if (head != null && !bedClaimedByOther(level, head)) {
+                    bedPos = head;
+                    return;
+                }
+            }
+            BlockPos best = null;
+            double bestD = Double.MAX_VALUE;
+            for (int dx = -12; dx <= 12; dx++) for (int dz = -12; dz <= 12; dz++) {
+                for (int dy = -2; dy <= 3; dy++) {
+                    BlockPos pos = home.offset(dx, dy, dz);
+                    if (!chunkLoaded(level, pos)) continue;
+                    BlockState state = level.getBlockState(pos);
+                    if (!state.is(BlockTags.BEDS)
+                            || state.getValue(BedBlock.PART) != BedPart.HEAD) continue;
+                    if (bedClaimedByOther(level, pos)) continue;
+                    double d = pos.distSqr(home);
+                    if (d < bestD) { bestD = d; best = pos; }
+                }
+            }
+            if (best != null) { bedPos = best.immutable(); return; }
+        }
+        placeBedIfPossible(level);
+    }
+
+    /** Craft/piazza un letto vero se ha letto in inventario o lana+assi. */
+    private boolean placeBedIfPossible(ServerLevel level) {
+        if (home == null || !canModifyWorld(level)) return false;
+        boolean hasBedItem = countItem(Items.WHITE_BED) > 0;
+        boolean canCraft = countItem(Items.WHITE_WOOL) >= 3
+                && countItem(Items.OAK_PLANKS) >= 3;
+        if (!hasBedItem && !canCraft) return false;
+        // Posti letto: capanna (piede +-1,-4 testa +-1,-5), poi anello campo.
+        int[][] spots = {{-1, -4}, {1, -4}, {-4, -2}, {4, -2}, {-4, 2}, {4, 2}};
+        for (int[] spot : spots) {
+            BlockPos foot = home.offset(spot[0], 0, spot[1]);
+            BlockPos head = foot.north();
+            if (!chunkLoaded(level, foot) || !chunkLoaded(level, head)) continue;
+            if (!level.getBlockState(foot).canBeReplaced()
+                    || !level.getBlockState(head).canBeReplaced()) continue;
+            if (level.getBlockState(foot.below()).getCollisionShape(level, foot.below()).isEmpty()
+                    || level.getBlockState(head.below()).getCollisionShape(level, head.below()).isEmpty()) {
+                continue;
+            }
+            if (hasBedItem) {
+                if (!consumeItem(Items.WHITE_BED, 1)) return false;
+            } else if (!consumeItem(Items.WHITE_WOOL, 3)
+                    || !consumeItem(Items.OAK_PLANKS, 3)) {
+                return false;
+            }
+            level.setBlock(foot, Blocks.WHITE_BED.defaultBlockState()
+                    .setValue(BedBlock.PART, BedPart.FOOT)
+                    .setValue(BedBlock.FACING, Direction.NORTH), 3);
+            level.setBlock(head, Blocks.WHITE_BED.defaultBlockState()
+                    .setValue(BedBlock.PART, BedPart.HEAD)
+                    .setValue(BedBlock.FACING, Direction.NORTH), 3);
+            bedPos = head.immutable();
+            workAt(head, 40);
+            announceNearby(level, "<" + family.fullName()
+                    + "> Mi sono fatto un letto vero.", 32);
+            return true;
+        }
+        return false;
+    }
+
+    /** Giaciglio se i letti non bastano: fieno vicino o posto a terra
+     *  personale dentro il campo (mai in piedi tutta la notte). */
+    private BlockPos findSleepSpot(ServerLevel level) {
+        if (sleepSpotPos != null && chunkLoaded(level, sleepSpotPos)) {
+            BlockState state = level.getBlockState(sleepSpotPos);
+            if (state.is(Blocks.HAY_BLOCK) || state.canBeReplaced()) return sleepSpotPos;
+        }
+        sleepSpotPos = null;
+        if (home == null) return null;
+        long now = level.getGameTime();
+        if (now < nextSleepSpotSearchTick) return null;
+        nextSleepSpotSearchTick = now + 200;
+        for (int dx = -10; dx <= 10; dx++) for (int dz = -10; dz <= 10; dz++) {
+            BlockPos pos = home.offset(dx, 0, dz);
+            if (!chunkLoaded(level, pos)) continue;
+            if (level.getBlockState(pos).is(Blocks.HAY_BLOCK)
+                    && !sleepSpotClaimed(level, pos)) {
+                sleepSpotPos = pos.immutable();
+                return sleepSpotPos;
+            }
+        }
+        int[][] spots = {{0, -2}, {1, -2}, {-1, -2}, {2, -2}, {-2, -2},
+                {0, 3}, {3, 0}, {-3, 0}, {2, 3}, {-2, 3}};
+        int start = Math.floorMod(this.getUUID().hashCode(), spots.length);
+        for (int i = 0; i < spots.length; i++) {
+            int[] spot = spots[(start + i) % spots.length];
+            BlockPos pos = home.offset(spot[0], 0, spot[1]);
+            if (!chunkLoaded(level, pos)) continue;
+            if (!level.getBlockState(pos).canBeReplaced()) continue;
+            if (level.getBlockState(pos.below()).getCollisionShape(level, pos.below()).isEmpty()) continue;
+            if (sleepSpotClaimed(level, pos)) continue;
+            sleepSpotPos = pos.immutable();
+            return sleepSpotPos;
+        }
+        return null;
+    }
+
+    private boolean sleepSpotClaimed(ServerLevel level, BlockPos pos) {
+        for (NpcEntity other : campNpcs(level, 40)) {
+            if (other != this && other.isAlive()
+                    && (pos.equals(other.sleepSpotPos) || pos.equals(other.bedPos))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void lieDown(ServerLevel level, long now, BlockPos pos, boolean onHay) {
+        double y = pos.getY() + (onHay ? 1.0 : bedPos != null && pos.equals(bedPos) ? 0.5625 : 0.0);
+        // Coppia sullo stesso letto: uno alla testa, uno ai piedi.
+        BlockPos liePos = pos;
+        if (bedPos != null && pos.equals(bedPos)) {
+            NpcEntity partner = findNpc(level, family.partnerId);
+            if (partner != null && partner.sleepingInBed && bedPos.equals(partner.bedPos)) {
+                BlockState state = level.getBlockState(bedPos);
+                if (state.is(BlockTags.BEDS)) {
+                    liePos = bedPos.relative(state.getValue(BedBlock.FACING).getOpposite());
+                    y = liePos.getY() + 0.5625;
+                }
+            }
+            setBedOccupied(level, bedPos, true);
+            BlockState state = level.getBlockState(bedPos);
+            if (state.is(BlockTags.BEDS)) {
+                float yaw = state.getValue(BedBlock.FACING).toYRot();
+                this.setYRot(yaw);
+                this.setYBodyRot(yaw);
+                this.setYHeadRot(yaw);
+            }
+        }
+        this.setPos(liePos.getX() + 0.5, y, liePos.getZ() + 0.5);
+        this.setDeltaMovement(0.0, 0.0, 0.0);
+        stopNavigation();
+        this.setPose(Pose.SLEEPING);
+        sleepingInBed = true;
+        sleepingOnHay = onHay;
+        sleepSinceTick = now;
+        lastSleepHealTick = now;
+        setAnimAction(ANIM_REST, 160);
+    }
+
+    private void wakeUp(ServerLevel level, long now) {
+        if (!sleepingInBed) return;
+        sleepingInBed = false;
+        sleepingOnHay = false;
+        sleepSinceTick = -1;
+        wakeCooldownTick = now + 200;
+        this.setPose(Pose.STANDING);
+        if (bedPos != null) setBedOccupied(level, bedPos, false);
+        setAnimAction(ANIM_NONE, 1);
+    }
+
+    /**
+     * Notte: va al proprio letto (o giaciglio), Pose.SLEEPING vera,
+     * resta sdraiato fino all'alba o al pericolo. Niente insonnia
+     * in piedi: se proprio non c'e' posto, riposa in capanna.
+     */
+    private void tickSleep(ServerLevel level, long now) {
+        if (sleepingInBed) {
+            boolean bedGone = bedPos != null && !sleepingOnHay
+                    && bedHeadAt(level, bedPos) == null
+                    && sleepSpotPos == null;
+            if (bedGone) { wakeUp(level, now); return; }
+            stopNavigation();
+            if (this.getPose() != Pose.SLEEPING) this.setPose(Pose.SLEEPING);
+            setAnimAction(ANIM_REST, 160);
+            // Riposo vero: recupero lento se nutrito.
+            if (foodLevel > 10 && now - lastSleepHealTick >= 600) {
+                lastSleepHealTick = now;
+                this.heal(1.0f);
+            }
+            return;
+        }
+        if (now < wakeCooldownTick && monsterNear(level, 12.0)) {
+            moveHome(level, 0.9); // appena svegliato per pericolo: resta vigile
+            return;
+        }
+        assignBed(level, now);
+        BlockPos target = bedPos != null ? bedPos : findSleepSpot(level);
+        if (target == null) {
+            // Ultimo ripiego: dentro la capanna, testa china (mai esposto).
+            if (home == null) { setAnimAction(ANIM_REST, 160); return; }
+            BlockPos shelter = home.offset(
+                    Math.floorMod(this.getUUID().hashCode(), 3) - 1, 0, -4);
+            if (this.blockPosition().distSqr(shelter) > 4) {
+                navigateTo(shelter.getX() + 0.5, shelter.getY(),
+                        shelter.getZ() + 0.5, 0.85, false);
+            } else {
+                stopNavigation();
+                setAnimAction(ANIM_REST, 160);
+            }
+            return;
+        }
+        boolean onHay = bedPos == null
+                && level.getBlockState(target).is(Blocks.HAY_BLOCK);
+        double distSqr = this.distanceToSqr(target.getX() + 0.5,
+                target.getY() + 0.5, target.getZ() + 0.5);
+        if (distSqr > 1.9 * 1.9) {
+            // Meta a lato del letto/giaciglio: path vero attraverso la porta.
+            BlockPos stand = findStandPos(level, target);
+            BlockPos goal = stand != null ? stand : target;
+            navigateTo(goal.getX() + 0.5, goal.getY(), goal.getZ() + 0.5, 0.85, false);
+            return;
+        }
+        lieDown(level, now, target, onHay);
+    }
+
+    // --- Cibo vero: caccia rispettosa, raccolta, cottura, latte ---
+    // Conoscenza base in BaseKnowledge (commestibile/cottura/ricette).
+    // Priorita': fame critica senza cibo pronto = 3; rifornimento cibo
+    // come bisogno campo = 7; surplus in cassa = 8.
+
+    private int countReadyFood() {
+        Item[] ready = {Items.BREAD, Items.APPLE, Items.COOKED_BEEF, Items.COOKED_PORKCHOP,
+                Items.COOKED_CHICKEN, Items.COOKED_MUTTON, Items.COOKED_RABBIT,
+                Items.BAKED_POTATO, Items.SWEET_BERRIES, Items.CARROT,
+                Items.MELON_SLICE, Items.COOKIE, Items.PUMPKIN_PIE};
+        int total = 0;
+        for (Item food : ready) total += countItem(food);
+        return total;
+    }
+
+    private int countRawFood() {
+        return countItem(Items.BEEF) + countItem(Items.PORKCHOP)
+                + countItem(Items.CHICKEN) + countItem(Items.MUTTON)
+                + countItem(Items.RABBIT) + countItem(Items.POTATO)
+                + countItem(Items.COD) + countItem(Items.SALMON);
+    }
+
+    /** Posto cottura: fornace/fumicatore vicino, altrimenti falo' del campo. */
+    private BlockPos findCookSpot(ServerLevel level) {
+        if (home == null) return null;
+        if (cachedCookPos != null && chunkLoaded(level, cachedCookPos)) {
+            BlockState cached = level.getBlockState(cachedCookPos);
+            if (cached.is(Blocks.FURNACE) || cached.is(Blocks.SMOKER)
+                    || cached.is(BlockTags.CAMPFIRES)) return cachedCookPos;
+            cachedCookPos = null;
+        }
+        long now = level.getGameTime();
+        if (now < nextCookScanTick) return null;
+        nextCookScanTick = now + 600;
+        for (int dx = -10; dx <= 10; dx++) for (int dz = -10; dz <= 10; dz++) {
+            for (int dy = -2; dy <= 3; dy++) {
+                BlockPos pos = home.offset(dx, dy, dz);
+                if (!chunkLoaded(level, pos)) continue;
+                BlockState state = level.getBlockState(pos);
+                if (state.is(Blocks.FURNACE) || state.is(Blocks.SMOKER)) {
+                    cachedCookPos = pos.immutable();
+                    return cachedCookPos;
+                }
+            }
+        }
+        BlockPos fire = findCampfireNearHome(level);
+        if (fire != null) { cachedCookPos = fire.immutable(); return cachedCookPos; }
+        if (chunkLoaded(level, home)
+                && level.getBlockState(home).is(BlockTags.CAMPFIRES)) {
+            cachedCookPos = home.immutable();
+            return cachedCookPos;
+        }
+        return null;
+    }
+
+    private boolean startCookRoutine(ServerLevel level, long now) {
+        BlockPos spot = findCookSpot(level);
+        return spot != null && startRoutine(level, ROUTINE_COOK, spot, now, 2400);
+    }
+
+    /** Vai al fuoco, cuoci visibile (prodotto in mano), combustibile vero in fornace. */
+    private void tickCookRoutine(ServerLevel level, long now, boolean far) {
+        BlockPos spot = routineTarget;
+        if (spot == null || !chunkLoaded(level, spot)) { endRoutine(); return; }
+        BlockState state = level.getBlockState(spot);
+        boolean furnace = state.is(Blocks.FURNACE) || state.is(Blocks.SMOKER);
+        if (!furnace && !state.is(BlockTags.CAMPFIRES)) { endRoutine(); return; }
+        double distSqr = this.distanceToSqr(spot.getX() + 0.5,
+                spot.getY() + 0.5, spot.getZ() + 0.5);
+        if (routineWorkUntilTick == 0 && distSqr > 2.8 * 2.8) {
+            BlockPos stand = routineStandPos != null ? routineStandPos : spot;
+            navigateTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5, 0.82, false);
+            return;
+        }
+        stopNavigation();
+        faceToward(spot.getX() + 0.5, spot.getZ() + 0.5);
+        lookAtPoint(spot.getX() + 0.5, spot.getY() + 0.5, spot.getZ() + 0.5);
+        if (routineWorkUntilTick == 0) {
+            routineWorkUntilTick = now + (far ? 20 : 80);
+            ItemStack raw = extractFromInventory(firstRawFoodItem());
+            if (!raw.isEmpty()) setEquipmentPreserving(EquipmentSlot.MAINHAND, raw);
+        }
+        if (now < routineWorkUntilTick) {
+            setAnimAction(ANIM_WORK, 30);
+            if (now % 20 < 10) this.playSound(SoundEvents.CAMPFIRE_CRACKLE, 0.6f, 1.0f);
+            return;
+        }
+        int cooked = doCook(level, furnace);
+        if (cooked > 0) {
+            brain.recordOutcome("cook", "food", true, 0.6);
+            chestCooldownTick = Math.min(chestCooldownTick, now); // surplus in cassa dopo
+        }
+        endRoutine();
+    }
+
+    private Item firstRawFoodItem() {
+        Item[] raw = {Items.BEEF, Items.PORKCHOP, Items.CHICKEN, Items.MUTTON,
+                Items.RABBIT, Items.POTATO, Items.COD, Items.SALMON};
+        for (Item item : raw) if (countItem(item) > 0) return item;
+        return Items.BEEF;
+    }
+
+    /** Cuoce fino a 4 pezzi; fornace consuma combustibile, falo' no (vanilla). */
+    private int doCook(ServerLevel level, boolean furnace) {
+        Item[][] recipes = {
+                {Items.BEEF, Items.COOKED_BEEF}, {Items.PORKCHOP, Items.COOKED_PORKCHOP},
+                {Items.CHICKEN, Items.COOKED_CHICKEN}, {Items.MUTTON, Items.COOKED_MUTTON},
+                {Items.RABBIT, Items.COOKED_RABBIT}, {Items.POTATO, Items.BAKED_POTATO},
+                {Items.COD, Items.COOKED_COD}, {Items.SALMON, Items.COOKED_SALMON}};
+        int toCook = 0;
+        for (Item[] recipe : recipes) toCook += countItem(recipe[0]);
+        toCook = Math.min(4, toCook);
+        if (toCook <= 0) return 0;
+        if (furnace) {
+            boolean fuel = consumeItem(Items.COAL, 1) || consumeAnyLog(1)
+                    || consumeItem(Items.OAK_PLANKS, 2);
+            if (!fuel) return 0; // senza combustibile la fornace non cuoce
+        }
+        int cooked = 0;
+        Item lastCooked = null;
+        for (Item[] recipe : recipes) {
+            while (cooked < toCook && countItem(recipe[0]) > 0
+                    && hasInventorySpaceFor(recipe[1], 1)
+                    && consumeItem(recipe[0], 1)) {
+                addOrDrop(new ItemStack(recipe[1], 1));
+                lastCooked = recipe[1];
+                cooked++;
+            }
+            if (cooked >= toCook) break;
+        }
+        // Se teneva in mano il crudo, ora mostra il cotto.
+        if (lastCooked != null) {
+            ItemStack product = extractFromInventory(lastCooked);
+            if (!product.isEmpty()) setEquipmentPreserving(EquipmentSlot.MAINHAND, product);
+            this.swing(InteractionHand.MAIN_HAND);
+            setAnimAction(ANIM_WORK, 36);
+        }
+        return cooked;
+    }
+
+    /**
+     * Caccia rispettosa: solo adulti, solo se la popolazione della specie
+     * resta sopra soglia (riproduttori lasciati vivi), una preda poi pausa
+     * lunga. Mai sterminio, mai cuccioli.
+     */
+    private boolean tickHunt(ServerLevel level, long now, boolean far) {
+        if (family.stage().isMinor() || routinePhase != ROUTINE_NONE) return false;
+        boolean hungry = foodLevel <= 12 && countReadyFood() == 0;
+        if (!hungry && !"cibo".equals(campNeedKind)) return false;
+        if (huntTargetId == null && now < nextHuntTick) return false;
+        net.minecraft.world.entity.animal.Animal prey = null;
+        if (huntTargetId != null) {
+            Entity entity = level.getEntity(huntTargetId);
+            if (entity instanceof net.minecraft.world.entity.animal.Animal animal
+                    && animal.isAlive() && now <= huntUntilTick) {
+                prey = animal;
+            } else {
+                huntTargetId = null;
+                nextHuntTick = now + 600;
+                return false;
+            }
+        } else {
+            double bestD = Double.MAX_VALUE;
+            for (net.minecraft.world.entity.animal.Animal candidate
+                    : level.getEntitiesOfClass(net.minecraft.world.entity.animal.Animal.class,
+                            this.getBoundingBox().inflate(28))) {
+                if (!candidate.isAlive() || candidate.isBaby()) continue;
+                String species = candidate.getClass().getSimpleName();
+                if (!species.equals("Cow") && !species.equals("Pig")
+                        && !species.equals("Chicken") && !species.equals("Sheep")) continue;
+                // Soglia popolazione: lascia i riproduttori (pecore: piu' prudenza).
+                int population = 0;
+                for (net.minecraft.world.entity.animal.Animal other
+                        : level.getEntitiesOfClass(net.minecraft.world.entity.animal.Animal.class,
+                                candidate.getBoundingBox().inflate(40))) {
+                    if (other.isAlive() && other.getClass() == candidate.getClass()
+                            && !other.isBaby()) population++;
+                }
+                int threshold = species.equals("Sheep") ? 8 : 6;
+                if (population < threshold) continue;
+                double d = this.distanceToSqr(candidate);
+                if (d < bestD) { bestD = d; prey = candidate; }
+            }
+            if (prey == null) {
+                nextHuntTick = now + 1200;
+                return false;
+            }
+            huntTargetId = prey.getUUID();
+            huntUntilTick = now + 1200;
+            announceNearby(level, "<" + family.fullName()
+                    + "> Vado a procurare cibo, senza esagerare.", 24);
+        }
+        equipBestWeapon();
+        lookAtEntity(prey);
+        double distSqr = this.distanceToSqr(prey);
+        if (distSqr > 2.4 * 2.4) {
+            navigateToEntity(prey, 1.02, true);
+            return true;
+        }
+        if (now >= nextMeleeTick && this.hasLineOfSight(prey)) {
+            nextMeleeTick = now + 14;
+            faceToward(prey.getX(), prey.getZ());
+            this.swing(InteractionHand.MAIN_HAND);
+            setAnimAction(ANIM_ATTACK, 16);
+            this.doHurtTarget(prey);
+            damageToolInHand();
+            if (prey.isDeadOrDying()) {
+                huntTargetId = null;
+                nextHuntTick = now + 6000; // una preda, poi basta per un po'
+                pendingCollectUntilTick = now + 15;
+                brain.recordOutcome("hunt", "food", true, 0.7);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Raccolta orto/bacche: colture mature vicino a casa (grano, carote,
+     * patate, barbabietole), bacche mature, ripianta semi veri. Uova e
+     * mele cadute le raccoglie collectNearbyDrops.
+     */
+    private boolean tickHarvest(ServerLevel level, long now) {
+        if (home == null || now < nextHarvestTick) return false;
+        nextHarvestTick = now + 400 + this.random.nextInt(400);
+        for (int dx = -10; dx <= 10; dx++) for (int dz = -10; dz <= 10; dz++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                BlockPos pos = home.offset(dx, dy, dz);
+                if (!chunkLoaded(level, pos)) continue;
+                BlockState state = level.getBlockState(pos);
+                if (state.getBlock() instanceof net.minecraft.world.level.block.CropBlock crop
+                        && crop.isMaxAge(state)) {
+                    if (!canModifyWorld(level)) return false;
+                    navigateTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.8, false);
+                    if (this.distanceToSqr(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5) > 9) {
+                        return true; // ci sta andando
+                    }
+                    level.destroyBlock(pos, true, this);
+                    workAt(pos, 36);
+                    pendingCollectUntilTick = now + 15;
+                    // Ripianta subito se ha il seme giusto.
+                    Item seed = state.is(Blocks.WHEAT) ? Items.WHEAT_SEEDS
+                            : state.is(Blocks.CARROTS) ? Items.CARROT
+                            : state.is(Blocks.POTATOES) ? Items.POTATO
+                            : state.is(Blocks.BEETROOTS) ? Items.BEETROOT_SEEDS : null;
+                    BlockState replant = state.is(Blocks.WHEAT) ? Blocks.WHEAT.defaultBlockState()
+                            : state.is(Blocks.CARROTS) ? Blocks.CARROTS.defaultBlockState()
+                            : state.is(Blocks.POTATOES) ? Blocks.POTATOES.defaultBlockState()
+                            : state.is(Blocks.BEETROOTS) ? Blocks.BEETROOTS.defaultBlockState() : null;
+                    if (seed != null && replant != null && countItem(seed) > 0
+                            && level.getBlockState(pos.below()).is(Blocks.FARMLAND)
+                            && consumeItem(seed, 1)) {
+                        level.setBlock(pos, replant, 3);
+                    }
+                    brain.recordOutcome("harvest", "food", true, 0.6);
+                    return true;
+                }
+                if (state.is(Blocks.SWEET_BERRY_BUSH)
+                        && state.getValue(net.minecraft.world.level.block.SweetBerryBushBlock.AGE) >= 2) {
+                    navigateTo(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, 0.8, false);
+                    if (this.distanceToSqr(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5) > 9) {
+                        return true;
+                    }
+                    int berries = 2 + this.random.nextInt(2);
+                    addOrDrop(new ItemStack(Items.SWEET_BERRIES, berries));
+                    level.setBlock(pos, state.setValue(
+                            net.minecraft.world.level.block.SweetBerryBushBlock.AGE, 1), 3);
+                    workAt(pos, 36);
+                    brain.recordOutcome("harvest", "berries", true, 0.5);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Mungitura con secchio vero; latte contro veleno/effetti. */
+    private boolean tickMilk(ServerLevel level, long now) {
+        boolean poisoned = this.hasEffect(net.minecraft.world.effect.MobEffects.POISON);
+        if (poisoned && countItem(Items.MILK_BUCKET) > 0 && consumeItem(Items.MILK_BUCKET, 1)) {
+            addOrDrop(new ItemStack(Items.BUCKET, 1));
+            this.removeAllEffects();
+            setAnimAction(ANIM_EAT, 34);
+            brain.recordOutcome("milk", "poison", true, 0.8);
+            return true;
+        }
+        if (countItem(Items.BUCKET) == 0 || countItem(Items.MILK_BUCKET) > 0) return false;
+        if (!poisoned && !"cibo".equals(campNeedKind) && foodLevel > 10) return false;
+        net.minecraft.world.entity.animal.Cow cow = null;
+        double bestD = Double.MAX_VALUE;
+        for (net.minecraft.world.entity.animal.Cow candidate
+                : level.getEntitiesOfClass(net.minecraft.world.entity.animal.Cow.class,
+                        this.getBoundingBox().inflate(20))) {
+            if (!candidate.isAlive() || candidate.isBaby()) continue;
+            double d = this.distanceToSqr(candidate);
+            if (d < bestD) { bestD = d; cow = candidate; }
+        }
+        if (cow == null) return false;
+        if (bestD > 2.4 * 2.4) {
+            navigateToEntity(cow, 0.85, false);
+            return true;
+        }
+        stopNavigation();
+        faceToward(cow.getX(), cow.getZ());
+        equipFromInventory(EquipmentSlot.MAINHAND, Items.BUCKET);
+        this.swing(InteractionHand.MAIN_HAND);
+        setAnimAction(ANIM_WORK, 36);
+        if (consumeItem(Items.BUCKET, 1)) {
+            addOrDrop(new ItemStack(Items.MILK_BUCKET, 1));
+            this.playSound(SoundEvents.COW_MILK, 0.8f, 1.0f);
+            brain.recordOutcome("milk", "cow", true, 0.5);
+        }
+        return true;
+    }
+
+    // --- Ruoli specializzati sopra il mestiere base ---
+    // CampManager assegna 4 mestieri base (costruttore/raccoglitore/
+    // mercante/esploratore) e non viene toccato: la specializzazione
+    // vive qui (role, persistita), scelta tra i ruoli mancanti al campo
+    // senza duplicati inutili. Fondatori 4-6: essenziali prima.
+    // Nuovi arrivi e bambini cresciuti scelgono il ruolo mancante o
+    // quello che serve al bisogno campo attivo. Ogni ruolo ha routine
+    // vera visibile (attrezzo, lavoro, deposito), niente etichette vuote.
+    // Nameplate: solo nome come i giocatori; ruolo detto in dialogo.
+
+    private String effectiveRole() {
+        return role == null || role.isEmpty() ? (job == null ? "" : job) : role;
+    }
+
+    private static String roleLabelIt(String roleName) {
+        return switch (roleName) {
+            case "taglialegna" -> "taglialegna";
+            case "minatore" -> "minatore";
+            case "raccoglitore" -> "raccoglitore";
+            case "cacciatore" -> "cacciatore";
+            case "contadino" -> "contadino";
+            case "cuoco" -> "cuoco/fornaio";
+            case "fabbro" -> "fabbro";
+            case "mercante" -> "mercante";
+            case "esploratore" -> "esploratore";
+            case "guardia" -> "guardia notturna";
+            case "curatore" -> "curatore/erborista";
+            case "custode" -> "custode del magazzino";
+            case "costruttore" -> "costruttore";
+            default -> roleName;
+        };
+    }
+
+    /** Specializzazioni compatibili col mestiere base, in ordine essenziale. */
+    private List<String> compatibleRoles() {
+        return switch (job == null ? "" : job) {
+            case "costruttore" -> List.of("costruttore", "taglialegna", "fabbro", "custode");
+            case "raccoglitore" -> List.of("taglialegna", "contadino", "minatore",
+                    "cacciatore", "curatore", "cuoco");
+            case "mercante" -> List.of("mercante", "custode", "cuoco", "guardia", "curatore");
+            case "esploratore" -> List.of("minatore", "esploratore", "cacciatore",
+                    "guardia", "fabbro");
+            default -> List.of();
+        };
+    }
+
+    /**
+     * Assegna la specializzazione se manca: primo ruolo essenziale
+     * compatibile non gia' coperto al campo (niente duplicati finche'
+     * manca qualcosa), preferendo chi copre il bisogno campo attivo.
+     * Controllo periodico leggero, anche per nuovi arrivi/cresciuti.
+     */
+    private void reviewRole(ServerLevel level, long now) {
+        if (family.stage().isMinor() || job == null || job.equals("nessuno")) return;
+        if (role != null && !role.isEmpty()) return;
+        if (now < nextRoleReviewTick) return;
+        nextRoleReviewTick = now + 1200 + this.random.nextInt(600);
+        java.util.Set<String> covered = new java.util.HashSet<>();
+        int campSize = 0;
+        for (NpcEntity other : campNpcs(level, 48)) {
+            if (other == this || !other.isAlive() || other.family.stage().isMinor()) continue;
+            if (other.home == null || home == null || other.home.distSqr(home) > 16) continue;
+            covered.add(other.effectiveRole());
+            campSize++;
+        }
+        String chosen = null;
+        // Bisogno campo attivo senza incaricato: ruolo che lo copre.
+        for (String candidate : compatibleRoles()) {
+            if (!covered.contains(candidate) && roleCoversCampNeed(candidate)) {
+                chosen = candidate;
+                break;
+            }
+        }
+        if (chosen == null) {
+            for (String candidate : compatibleRoles()) {
+                if (!covered.contains(candidate)) { chosen = candidate; break; }
+            }
+        }
+        if (chosen == null && campSize >= 9) {
+            // Campo grande, essenziali coperti: duplicato utile ammesso.
+            chosen = compatibleRoles().isEmpty() ? job : compatibleRoles().get(0);
+        }
+        if (chosen == null) return; // aspetta che si liberi un ruolo essenziale
+        role = chosen;
+        refreshNameplate();
+        announceNearby(level, "<" + family.fullName() + "> Al campo faro' il "
+                + roleLabelIt(role) + ".", 32);
+        brain.recordOutcome("role", role, true, 0.5);
+    }
+
+    private boolean roleCoversCampNeed(String candidate) {
+        for (String kind : campNeeds().keySet()) {
+            boolean fits = switch (kind) {
+                case "legno" -> candidate.equals("taglialegna") || candidate.equals("costruttore");
+                case "pietra", "ferro" -> candidate.equals("minatore") || candidate.equals("fabbro");
+                case "cibo" -> candidate.equals("contadino") || candidate.equals("cacciatore")
+                        || candidate.equals("cuoco");
+                case "lana" -> candidate.equals("curatore") || candidate.equals("contadino");
+                default -> false;
+            };
+            if (fits) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Routine vera del ruolo (priorita' lavoro 7, sotto progetto 6):
+     * attrezzo giusto in mano, lavoro visibile, surplus in cassa via
+     * regole stock. Ritorna true se occupa questo think.
+     */
+    private boolean tickRoleWork(ServerLevel level, long now, boolean far) {
+        switch (effectiveRole()) {
+            case "taglialegna" -> {
+                equipToolFor("log");
+                if (countLogs() < 8 && tryMine(level, now, far, "log", "stone")) return true;
+            }
+            case "minatore" -> {
+                equipToolFor("stone");
+                if (countItem(Items.COBBLESTONE) < 24
+                        && tryMine(level, now, far, "stone", "log")) return true;
+            }
+            case "contadino" -> {
+                if (tickHarvest(level, now)) return true;
+                if (now >= nextBuildTick && buildsDone < effectiveBuildCap(80)) {
+                    nextBuildTick = now + scaledInterval(400, 400);
+                    plantSomething(level);
+                    return true;
+                }
+            }
+            case "cacciatore" -> {
+                if (tickHunt(level, now, far)) return true;
+                if (tickHarvest(level, now)) return true;
+            }
+            case "cuoco" -> {
+                if (countRawFood() > 0 && startCookRoutine(level, now)) {
+                    tickRoutine(level, now, far);
+                    return true;
+                }
+                if (countItem(Items.WHEAT) >= 3 && now >= benchCooldownTick
+                        && startBenchRoutine(level, now)) {
+                    tickRoutine(level, now, far);
+                    return true;
+                }
+            }
+            case "fabbro" -> {
+                if (needsBenchCraft() && now >= benchCooldownTick
+                        && startBenchRoutine(level, now)) {
+                    tickRoutine(level, now, far);
+                    return true;
+                }
+                if (countItem(Items.COBBLESTONE) < 12
+                        && tryMine(level, now, far, "stone", "log")) return true;
+            }
+            case "custode" -> {
+                // Magazzino in ordine: cassa appena c'e' surplus o bisogno.
+                if (now >= chestCooldownTick
+                        && (hasChestSurplus() || needsChestWithdraw(level))
+                        && startChestRoutine(level, now)) {
+                    tickRoutine(level, now, far);
+                    return true;
+                }
+            }
+            case "curatore" -> {
+                if (tickHealCompanion(level, now)) return true;
+                if (tickHarvest(level, now)) return true;
+            }
+            case "guardia" -> {
+                equipBestWeapon();
+                // Di giorno presidia il cancello/recinto, di notte pattuglia.
+                if (home != null && this.blockPosition().distSqr(home) > 49) {
+                    moveHome(level, 0.75);
+                    return true;
+                }
+            }
+            default -> { return false; }
+        }
+        return false;
+    }
+
+    /** Curatore: va dal compagno ferito/affamato, cibo o erbe vere, cuori. */
+    private boolean tickHealCompanion(ServerLevel level, long now) {
+        NpcEntity patient = null;
+        double bestD = Double.MAX_VALUE;
+        for (NpcEntity other : campNpcs(level, 32)) {
+            if (other == this || !other.isAlive()) continue;
+            if (other.getHealth() >= 14 && other.foodLevel >= 10) continue;
+            double d = this.distanceToSqr(other);
+            if (d < bestD) { bestD = d; patient = other; }
+        }
+        if (patient == null) return false;
+        lookAtEntity(patient);
+        if (bestD > 2.4 * 2.4) {
+            navigateToEntity(patient, 0.9, false);
+            return true;
+        }
+        stopNavigation();
+        faceToward(patient.getX(), patient.getZ());
+        setAnimAction(ANIM_WORK, 40);
+        boolean helped = false;
+        if (countItem(it.alex.npclife.items.NpcLifeItems.MEDICINAL_HERB) > 0
+                && consumeItem(it.alex.npclife.items.NpcLifeItems.MEDICINAL_HERB, 1)) {
+            patient.heal(4.0f);
+            helped = true;
+        } else if (shareFoodWith(patient)) {
+            helped = true;
+        } else if (countReadyFood() > 1) {
+            patient.heal(1.0f);
+            helped = true;
+        }
+        if (helped) {
+            hearts(level, patient);
+            brain.recordHelp(patient.getUUID(), false, 40);
+            announceNearby(level, "<" + family.fullName() + "> Ti curo io, "
+                    + patient.family.firstName + ".", 24);
+        }
+        return true;
+    }
+
+    /** Guardia notturna: pattuglia il recinto prima di dormire. */
+    private boolean tickNightPatrol(ServerLevel level, long now) {
+        if (!"guardia".equals(effectiveRole()) || home == null) return false;
+        long dayTime = level.getDayTime() % 24000L;
+        if (dayTime >= 18000) return false; // seconda meta' notte: dorme anche lui
+        equipBestWeapon();
+        int[][] posts = {{0, 7}, {7, 0}, {0, -7}, {-7, 0}};
+        int post = (int) ((now / 1200 + Math.floorMod(this.getUUID().hashCode(), 4)) % 4);
+        BlockPos target = home.offset(posts[post][0], 0, posts[post][1]);
+        if (!chunkLoaded(level, target)) return false;
+        if (this.blockPosition().distSqr(target) > 4) {
+            navigateTo(target.getX() + 0.5, target.getY(), target.getZ() + 0.5, 0.8, false);
+        } else {
+            stopNavigation();
+            faceToward(home.getX() + 0.5, home.getZ() + 0.5);
+        }
+        return true;
+    }
+
+    // --- Bisogni campo: registro leggero, un incaricato per bisogno ---
+    // Se manca legno/pietra/cibo/ferro/lana, si controllano compagni e
+    // cassa comune; se nessuno ne ha abbastanza nasce il bisogno campo
+    // "prendere X", assegnato a chi e' libero e del ruolo adatto.
+    // Priorita': sotto il progetto in corso (6), sopra sociale (9):
+    // livello lavoro di ruolo (7). Chi raccoglie deposita in cassa;
+    // il bisogno si chiude quando lo stock del campo e' raggiunto.
+
+    private static final class CampNeed {
+        UUID assignee;
+        long sinceTick;
+        CampNeed(UUID assignee, long sinceTick) {
+            this.assignee = assignee;
+            this.sinceTick = sinceTick;
+        }
+    }
+
+    /** Registro in memoria per campo (chiave: dimensione+centro). L'incarico
+     *  del singolo NPC e' anche in NBT, cosi' sopravvive al reload. */
+    private static final Map<String, Map<String, CampNeed>> CAMP_NEEDS = new HashMap<>();
+
+    private String campNeedKey() {
+        return home == null ? "" : this.level().dimension().location()
+                + "@" + home.getX() + "," + home.getY() + "," + home.getZ();
+    }
+
+    private Map<String, CampNeed> campNeeds() {
+        return CAMP_NEEDS.computeIfAbsent(campNeedKey(), k -> new HashMap<>());
+    }
+
+    private static int campNeedTarget(String kind) {
+        return switch (kind) {
+            case "legno" -> 48;
+            case "pietra" -> 24;
+            case "cibo" -> 12;
+            case "ferro" -> 6;
+            case "lana" -> 6;
+            default -> 0;
+        };
+    }
+
+    private static String campNeedLabel(String kind) {
+        return switch (kind) {
+            case "legno" -> "legno";
+            case "pietra" -> "pietra";
+            case "cibo" -> "cibo";
+            case "ferro" -> "ferro";
+            case "lana" -> "lana per i letti";
+            default -> kind;
+        };
+    }
+
+    /** Stock vero del campo: cassa comune + inventari dei compagni. */
+    private int campStock(ServerLevel level, String kind) {
+        int total = 0;
+        BlockPos chestPos = findCampChest(level);
+        if (chestPos != null && level.getBlockEntity(chestPos)
+                instanceof net.minecraft.world.level.block.entity.ChestBlockEntity chest) {
+            total += switch (kind) {
+                case "legno" -> chestCount(chest, Items.OAK_PLANKS)
+                        + chestCount(chest, Items.OAK_LOG) * 4;
+                case "pietra" -> chestCount(chest, Items.COBBLESTONE);
+                case "cibo" -> chestCount(chest, Items.BREAD)
+                        + chestCount(chest, Items.SWEET_BERRIES)
+                        + chestCount(chest, Items.APPLE);
+                case "ferro" -> chestCount(chest, Items.IRON_INGOT)
+                        + chestCount(chest, Items.RAW_IRON);
+                case "lana" -> chestCount(chest, Items.WHITE_WOOL)
+                        + chestCount(chest, Items.WHITE_BED) * 3;
+                default -> 0;
+            };
+        }
+        for (NpcEntity other : campNpcs(level, 40)) {
+            if (!other.isAlive() || other.home == null
+                    || other.home.distSqr(home) > 16) continue;
+            total += switch (kind) {
+                case "legno" -> other.countItem(Items.OAK_PLANKS) + other.countLogs() * 4;
+                case "pietra" -> other.countItem(Items.COBBLESTONE);
+                case "cibo" -> other.countFood();
+                case "ferro" -> other.countItem(Items.IRON_INGOT)
+                        + other.countItem(Items.RAW_IRON);
+                case "lana" -> other.countItem(Items.WHITE_WOOL)
+                        + other.countItem(Items.WHITE_BED) * 3;
+                default -> 0;
+            };
+        }
+        return total;
+    }
+
+    private boolean campNeedRoleFits(String kind) {
+        String r = effectiveRole();
+        return switch (kind) {
+            case "legno" -> r.equals("taglialegna") || r.equals("costruttore")
+                    || r.equals("raccoglitore") || r.equals("mercante");
+            case "pietra", "ferro" -> r.equals("minatore") || r.equals("fabbro")
+                    || r.equals("raccoglitore") || r.equals("esploratore");
+            case "cibo" -> r.equals("contadino") || r.equals("cacciatore")
+                    || r.equals("cuoco") || r.equals("raccoglitore") || r.equals("mercante");
+            case "lana" -> r.equals("curatore") || r.equals("contadino")
+                    || r.equals("raccoglitore") || r.equals("mercante");
+            default -> false;
+        };
+    }
+
+    private Item campNeedDepositItem() {
+        return switch (campNeedKind) {
+            case "legno" -> Items.OAK_LOG;
+            case "pietra" -> Items.COBBLESTONE;
+            case "cibo" -> Items.BREAD;
+            case "ferro" -> Items.RAW_IRON;
+            case "lana" -> Items.WHITE_WOOL;
+            default -> null;
+        };
+    }
+
+    private boolean campNeedCarryingEnough() {
+        return switch (campNeedKind) {
+            case "legno" -> countLogs() >= 4;
+            case "pietra" -> countItem(Items.COBBLESTONE) >= 12;
+            case "cibo" -> countItem(Items.BREAD) + countItem(Items.SWEET_BERRIES) >= 4;
+            case "ferro" -> countItem(Items.RAW_IRON) + countItem(Items.IRON_INGOT) >= 2;
+            case "lana" -> countItem(Items.WHITE_WOOL) >= 3;
+            default -> false;
+        };
+    }
+
+    /**
+     * Controllo bisogni campo (ogni ~30s sfalsato) + esecuzione incarico.
+     * Ritorna true se l'incarico occupa questo think.
+     */
+    private boolean tickCampNeed(ServerLevel level, long now, boolean far) {
+        if (home == null || family.stage().isMinor()) return false;
+        if (now >= nextCampNeedCheckTick) {
+            nextCampNeedCheckTick = now + 600 + this.random.nextInt(300);
+            reviewCampNeeds(level, now);
+        }
+        if (campNeedKind.isEmpty()) return false;
+        // Incarico non piu' mio (riassegnato/chiuso): lascia perdere.
+        CampNeed mine = campNeeds().get(campNeedKind);
+        if (mine == null || !this.getUUID().equals(mine.assignee)) {
+            campNeedKind = "";
+            return false;
+        }
+        // Raccolto abbastanza: deposita in cassa (routine visibile).
+        if (campNeedCarryingEnough() && now >= chestCooldownTick
+                && startChestRoutine(level, now)) {
+            tickRoutine(level, now, far);
+            return true;
+        }
+        // Raccolta vera secondo il bisogno.
+        switch (campNeedKind) {
+            case "legno" -> {
+                if (tryMine(level, now, far, "log", "stone")) return true;
+            }
+            case "pietra", "ferro" -> {
+                if (tryMine(level, now, far, "stone", "log")) return true;
+            }
+            case "cibo" -> {
+                if (countRawFood() > 0 && startCookRoutine(level, now)) {
+                    tickRoutine(level, now, far);
+                    return true;
+                }
+                if (tickHunt(level, now, far)) return true;
+                if (tickHarvest(level, now)) return true;
+                collectNearbyDrops(level);
+                if (now >= nextBuildTick && buildsDone < effectiveBuildCap(80)) {
+                    nextBuildTick = now + scaledInterval(400, 400);
+                    plantSomething(level);
+                    return true;
+                }
+                wanderNear(home, 20, 0.68);
+                return true;
+            }
+            case "lana" -> {
+                if (tickShearSheep(level, now)) return true;
+            }
+            default -> { campNeedKind = ""; return false; }
+        }
+        return false;
+    }
+
+    /** Apre/chiude bisogni e si assegna se libero e adatto (uno per bisogno). */
+    private void reviewCampNeeds(ServerLevel level, long now) {
+        Map<String, CampNeed> needs = campNeeds();
+        String[] kinds = {"legno", "pietra", "cibo", "ferro", "lana"};
+        for (String kind : kinds) {
+            int stock = campStock(level, kind);
+            int target = campNeedTarget(kind);
+            CampNeed need = needs.get(kind);
+            if (stock >= target) {
+                if (need != null) {
+                    needs.remove(kind);
+                    if (kind.equals(campNeedKind)) {
+                        campNeedKind = "";
+                        announceNearby(level, "<" + family.fullName() + "> "
+                                + campNeedLabel(kind) + " a posto per il campo.", 32);
+                    }
+                }
+                continue;
+            }
+            if (stock >= target / 2 && need == null) continue; // nasce solo se manca davvero
+            if (need != null) {
+                NpcEntity assignee = findNpc(level, need.assignee);
+                boolean stale = assignee == null || !assignee.isAlive()
+                        || now - need.sinceTick > 48000
+                        || !kind.equals(assignee.campNeedKind);
+                if (!stale) continue; // gia' un incaricato: niente duplicazioni
+                needs.remove(kind);
+                need = null;
+            }
+            // Libero e ruolo adatto: prendo io l'incarico (sotto il
+            // progetto in corso: se sto costruendo, non mi assegno).
+            if (campNeedKind.isEmpty() && routinePhase == ROUTINE_NONE
+                    && mineTarget == null && buildLot == null
+                    && campNeedRoleFits(kind)) {
+                needs.put(kind, new CampNeed(this.getUUID(), now));
+                campNeedKind = kind;
+                announceNearby(level, "<" + family.fullName() + "> Ci serve "
+                        + campNeedLabel(kind) + " al campo: vado io.", 32);
+                setAnimAction(ANIM_WAVE, 36);
+            } else if (kind.equals(campNeedKind)) {
+                // Incarico mio da NBT dopo reload: riregistra senza duplicare.
+                needs.put(kind, new CampNeed(this.getUUID(), now));
+            }
+        }
+    }
+
+    /** Tosatura vera: cesoie in mano, pecora pronta vicina, lana a terra. */
+    private boolean tickShearSheep(ServerLevel level, long now) {
+        if (countItem(Items.SHEARS) == 0
+                && !this.getMainHandItem().is(Items.SHEARS)) {
+            return false; // prima le cesoie al banco (needsBenchCraft)
+        }
+        net.minecraft.world.entity.animal.Sheep sheep = null;
+        double bestD = Double.MAX_VALUE;
+        for (net.minecraft.world.entity.animal.Sheep candidate
+                : level.getEntitiesOfClass(net.minecraft.world.entity.animal.Sheep.class,
+                        this.getBoundingBox().inflate(24))) {
+            if (!candidate.isAlive() || !candidate.readyForShearing()) continue;
+            double d = this.distanceToSqr(candidate);
+            if (d < bestD) { bestD = d; sheep = candidate; }
+        }
+        if (sheep == null) {
+            wanderNear(home, 24, 0.65);
+            return true;
+        }
+        if (bestD > 2.2 * 2.2) {
+            navigateToEntity(sheep, 0.85, false);
+            return true;
+        }
+        stopNavigation();
+        faceToward(sheep.getX(), sheep.getZ());
+        equipFromInventory(EquipmentSlot.MAINHAND, Items.SHEARS);
+        this.swing(InteractionHand.MAIN_HAND);
+        setAnimAction(ANIM_WORK, 36);
+        sheep.shear(net.minecraft.sounds.SoundSource.PLAYERS);
+        pendingCollectUntilTick = now + 15;
+        return true;
     }
 
     /**
@@ -1630,6 +4802,8 @@ public class NpcEntity extends PathfinderMob {
             this.discard(); // lontano e non a vista: il viaggio continua fuori scena
             return;
         }
+        if (swimAction != WaterNavigation.SwimAction.NONE || this.isInWater()
+                || boatPhase != BOAT_PHASE_NONE) return;
         if (!this.getNavigation().isDone()) return;
         if (distSqr > 256) { // mantieni la rotta in allontanamento da casa
             migrateAngle = Math.atan2(this.getZ() - home.getZ(), this.getX() - home.getX());
@@ -1821,6 +4995,9 @@ public class NpcEntity extends PathfinderMob {
     @Override
     public boolean hurt(DamageSource source, float amount) {
         boolean ok = super.hurt(source, amount);
+        if (ok && !this.level().isClientSide() && sleepingInBed) {
+            wakeUp((ServerLevel) this.level(), this.level().getGameTime());
+        }
         if (ok && !this.level().isClientSide() && source.getEntity() == null) {
             // Danno ambientale (fuoco/lava/caduta): punishment, impara il luogo.
             brain.recordDanger(this.blockPosition(), 0.9);
@@ -2243,7 +5420,11 @@ public class NpcEntity extends PathfinderMob {
                 level.destroyBlock(target, true, this);
                 brain.recordResource(target, kind, true);
                 damageToolInHand();
-                foodLevel = Math.max(0, foodLevel - 1);
+                // Fame da lavoro: -1 ogni 4 blocchi minati, non a ogni blocco.
+                if (++minedSinceMeal >= 4) {
+                    minedSinceMeal = 0;
+                    foodLevel = Math.max(0, foodLevel - 1);
+                }
                 pendingCollectUntilTick = now + 15;
                 // Catena di taglio: prossimo log sopra, se raggiungibile dallo stesso stand.
                 if (kind.equals("log")) {
@@ -2312,67 +5493,35 @@ public class NpcEntity extends PathfinderMob {
      * tronchi->assi->bastoni->attrezzi legno->pietra->ferro; armatura cuoio->ferro;
      * fusione ferro grezzo+carbone al campo. Indossa il meglio che ha.
      */
+    /**
+     * Manutenzione leggera periodica: fusione ferro al campo e
+     * equipaggiamento di cio' che gia' possiede. Il craft vero
+     * (assi/utensili/pane/letto) avviene al banco, visibile
+     * (routine ROUTINE_BENCH); solo senza banco vicino resta il
+     * fallback di sopravvivenza immediato.
+     */
     private void maybeCraftAndEquip(ServerLevel level, long now) {
         if (now < nextCraftTick) return;
         nextCraftTick = now + 200 + this.random.nextInt(200);
-        int inventoryBefore = 0; // per la posa: lavoro solo se cambia qualcosa
-        for (int i = 0; i < inventory.getContainerSize(); i++) {
-            inventoryBefore += inventory.getItem(i).getCount();
-        }
-        // Assi e bastoni (il costruttore accumula fino al costo di una casa).
-        // Spazio verificato prima di consumare: a inventario pieno non perde nulla.
-        int plankStockGoal = "costruttore".equals(job) && housesBuilt < effectiveHouseCap() ? 96 : 16;
-        if (countItem(Items.OAK_PLANKS) < plankStockGoal
-                && hasInventorySpaceFor(Items.OAK_PLANKS, 4) && consumeAnyLog(1)) {
-            addOrDrop(new ItemStack(Items.OAK_PLANKS, 4));
-        }
-        if (countItem(Items.STICK) < 4 && hasInventorySpaceFor(Items.STICK, 4)
-                && consumeItem(Items.OAK_PLANKS, 2)) {
-            addOrDrop(new ItemStack(Items.STICK, 4));
-        }
-        // Fusione: ferro grezzo + carbone -> lingotto (fornace/falo' del campo, semplificato)
+        // Fusione: ferro grezzo + carbone -> lingotto (falo'/fornace del campo)
         if (countItem(Items.RAW_IRON) > 0 && countItem(Items.COAL) > 0
                 && hasInventorySpaceFor(Items.IRON_INGOT, 1)
                 && consumeItem(Items.RAW_IRON, 1) && consumeItem(Items.COAL, 1)) {
             addOrDrop(new ItemStack(Items.IRON_INGOT, 1));
+            setAnimAction(ANIM_WORK, 24);
         }
-        // Attrezzi/armi: ferro > pietra > legno, solo se manca o e' rotto
-        craftToolIfMissing(Items.IRON_PICKAXE, Items.IRON_INGOT, 3);
-        craftToolIfMissing(Items.IRON_AXE, Items.IRON_INGOT, 3);
-        craftToolIfMissing(Items.IRON_SWORD, Items.IRON_INGOT, 2);
-        craftToolIfMissing(Items.STONE_PICKAXE, Items.COBBLESTONE, 3);
-        craftToolIfMissing(Items.STONE_AXE, Items.COBBLESTONE, 3);
-        craftToolIfMissing(Items.STONE_SWORD, Items.COBBLESTONE, 2);
-        craftToolIfMissing(Items.WOODEN_PICKAXE, Items.OAK_PLANKS, 3);
-        craftToolIfMissing(Items.WOODEN_AXE, Items.OAK_PLANKS, 3);
-        craftToolIfMissing(Items.WOODEN_SWORD, Items.OAK_PLANKS, 2);
-        craftToolIfMissing(Items.WOODEN_SHOVEL, Items.OAK_PLANKS, 1);
-        // Armatura: ferro se puo', altrimenti cuoio; indossa visibilmente
-        equipArmor(EquipmentSlot.HEAD, Items.IRON_HELMET, Items.LEATHER_HELMET, Items.IRON_INGOT, 5, Items.LEATHER, 5);
-        equipArmor(EquipmentSlot.CHEST, Items.IRON_CHESTPLATE, Items.LEATHER_CHESTPLATE, Items.IRON_INGOT, 8, Items.LEATHER, 8);
-        equipArmor(EquipmentSlot.LEGS, Items.IRON_LEGGINGS, Items.LEATHER_LEGGINGS, Items.IRON_INGOT, 7, Items.LEATHER, 7);
-        equipArmor(EquipmentSlot.FEET, Items.IRON_BOOTS, Items.LEATHER_BOOTS, Items.IRON_INGOT, 4, Items.LEATHER, 4);
-        // Scudo (6 assi + 1 lingotto, ricetta vanilla): difesa anti-freccia.
-        if (countItem(Items.SHIELD) == 0
-                && !this.getItemBySlot(EquipmentSlot.OFFHAND).is(Items.SHIELD)
-                && countItem(Items.OAK_PLANKS) >= 6 && countItem(Items.IRON_INGOT) >= 1
-                && hasInventorySpaceFor(Items.SHIELD, 1)
-                && consumeItem(Items.OAK_PLANKS, 6) && consumeItem(Items.IRON_INGOT, 1)) {
-            addOrDrop(new ItemStack(Items.SHIELD, 1));
+        // Indossa il meglio che gia' possiede (craft armatura al banco).
+        equipFromInventory(EquipmentSlot.HEAD, Items.IRON_HELMET);
+        equipFromInventory(EquipmentSlot.CHEST, Items.IRON_CHESTPLATE);
+        equipFromInventory(EquipmentSlot.LEGS, Items.IRON_LEGGINGS);
+        equipFromInventory(EquipmentSlot.FEET, Items.IRON_BOOTS);
+        if (!this.getItemBySlot(EquipmentSlot.OFFHAND).is(Items.SHIELD)) {
             equipFromInventory(EquipmentSlot.OFFHAND, Items.SHIELD);
         }
-        // Arco se ha filo (da ragni/drop): tappa base, uso in combattimento v2
-        if (countItem(Items.BOW) == 0 && countItem(Items.STRING) >= 3 && countItem(Items.STICK) >= 3
-                && hasInventorySpaceFor(Items.BOW, 1)
-                && consumeItem(Items.STRING, 3) && consumeItem(Items.STICK, 3)) {
-            addOrDrop(new ItemStack(Items.BOW, 1));
-        }
-        int inventoryAfter = 0;
-        for (int i = 0; i < inventory.getContainerSize(); i++) {
-            inventoryAfter += inventory.getItem(i).getCount();
-        }
-        if (inventoryAfter != inventoryBefore) {
-            setAnimAction(ANIM_WORK, 24); // ha craftato/equipaggiato davvero
+        // Senza banco raggiungibile (spawn da comando, campo distrutto):
+        // craft di sopravvivenza sul posto, altrimenti aspetta il banco.
+        if (findCampBench(level) == null && needsBenchCraft()) {
+            doBenchCraft(level);
         }
     }
 
@@ -3011,7 +6160,7 @@ public class NpcEntity extends PathfinderMob {
     private void refreshNameplate() {
         if (family.firstName.isEmpty()) return;
         String name = family.fullName();
-        String label = family.stage().isChild() ? "" : jobLabel();
+        String label = ""; // nameplate solo nome, come i giocatori (ruolo in dialogo)
         if (label == null || label.isBlank() || label.equals("nessuno")) label = "";
         // Cache sugli input: niente costruzione stringhe a ogni think.
         if (name.equals(lastPlateName) && label.equals(lastPlateLabel)
@@ -3093,7 +6242,8 @@ public class NpcEntity extends PathfinderMob {
     private String jobLabel() {
         CreativeGenius.NewProfession profession = family.profession();
         if (profession != null) return CreativeGenius.labelIt(profession);
-        return family.stage().isChild() ? family.stage().labelIt() : job;
+        return family.stage().isChild() ? family.stage().labelIt()
+                : roleLabelIt(effectiveRole());
     }
 
     private void hearts(ServerLevel level, NpcEntity npc) {
@@ -3204,7 +6354,7 @@ public class NpcEntity extends PathfinderMob {
         // Commercio interno al campo: bisogni veri contro surplus vero,
         // smeraldi veri, transazione atomica, niente duplicazione.
         tryInternalTrade(level, cfg);
-        tryCampChest(level);
+        // Cassa comune: routine visibile vai-alla-cassa (tickChestRoutine).
         tryCollectGifts(level);
         if (foodLevel >= 10 || countItem(Items.BREAD) > 0) return;
         BusinessData shop = EconomyService.nearestOpenSelling(
@@ -3243,43 +6393,6 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
-    /** Cassa comune del campo: deposita surplus, ritira cibo se affamato.
-     *  Solo la cassa del proprio campo (posizione nota), mai casse player. */
-    private void tryCampChest(ServerLevel level) {
-        if (home == null) return;
-        BlockPos chestPos = home.offset(2, 0, -4);
-        if (this.blockPosition().distSqr(chestPos) > 64 || !chunkLoaded(level, chestPos)) return;
-        if (!(level.getBlockEntity(chestPos) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity chest)) return;
-        // Ritiro cibo se affamato e senza pane.
-        if (foodLevel < 10 && countItem(Items.BREAD) == 0) {
-            for (int i = 0; i < chest.getContainerSize(); i++) {
-                ItemStack stack = chest.getItem(i);
-                if (stack.is(Items.BREAD) && stack.getCount() > 0) {
-                    ItemStack taken = chest.removeItem(i, Math.min(4, stack.getCount()));
-                    addToInventory(taken);
-                    chest.setChanged();
-                    return;
-                }
-            }
-        }
-        // Deposito surplus: tronchi/assi oltre scorta personale.
-        Item surplusItem = countLogs() > 24 ? Items.OAK_LOG
-                : countItem(Items.OAK_PLANKS) > 48 ? Items.OAK_PLANKS : null;
-        if (surplusItem == null) return;
-        int amount = 16;
-        for (int i = 0; i < chest.getContainerSize(); i++) {
-            ItemStack stack = chest.getItem(i);
-            if (stack.isEmpty() || (stack.is(surplusItem) && stack.getCount() + amount <= 64)) {
-                if (!consumeItem(surplusItem, amount)) return;
-                if (stack.isEmpty()) chest.setItem(i, new ItemStack(surplusItem, amount));
-                else stack.grow(amount);
-                chest.setChanged();
-                brain.recordOutcome("store", "chest", true, 0.4);
-                return;
-            }
-        }
-    }
-
     /** Doni del giocatore vicino al falo'/cassa: raccolti, depositati/usati,
      *  grazie breve. Mai oggetti lontani dal campo, mai casse giocatore. */
     private void tryCollectGifts(ServerLevel level) {
@@ -3313,14 +6426,23 @@ public class NpcEntity extends PathfinderMob {
         // Saluti brevi e chiari: niente frasi poetiche oscure in chat.
         String line = family.stage().isMinor()
                 ? ChildhoodInterests.childPhrase(family.dominantInterest())
-                : switch (job) {
-            case "costruttore" -> "Sto sistemando il campo.";
-            case "raccoglitore" -> "Sto raccogliendo qui intorno.";
-            case "mercante" -> "Se ti serve qualcosa, chiedi.";
-            default -> "Sono appena tornato da un giro.";
+                : switch (effectiveRole()) {
+            case "costruttore" -> "Faccio il costruttore: sto sistemando il campo.";
+            case "taglialegna" -> "Faccio il taglialegna: legna per tutti.";
+            case "minatore" -> "Faccio il minatore: pietra e ferro dall'affioramento.";
+            case "contadino" -> "Faccio il contadino: orto e raccolto.";
+            case "cacciatore" -> "Faccio il cacciatore, con rispetto per gli animali.";
+            case "cuoco" -> "Faccio il cuoco: pane e carne cotta per il campo.";
+            case "fabbro" -> "Faccio il fabbro: attrezzi e armature al banco.";
+            case "custode" -> "Custodisco cassa e magazzino del campo.";
+            case "guardia" -> "Faccio la guardia: di notte pattuglio il recinto.";
+            case "curatore" -> "Faccio il curatore: erbe e aiuto a chi sta male.";
+            case "mercante" -> "Faccio il mercante: se ti serve qualcosa, chiedi.";
+            case "esploratore" -> "Faccio l'esploratore: sono appena tornato da un giro.";
+            default -> "Sto raccogliendo qui intorno.";
         };
         player.sendSystemMessage(Component.literal(
-                "<" + family.fullName() + " " + jobLabel() + "> " + hello + ", "
+                "<" + family.fullName() + "> " + hello + ", "
                         + player.getDisplayName().getString() + "! " + line));
         this.playSound(SoundEvents.VILLAGER_AMBIENT, 1.0f, 1.0f);
         // Saluto visibile: guarda il player e alza la mano, se non sta
@@ -3435,9 +6557,10 @@ public class NpcEntity extends PathfinderMob {
             String[] openings = {"Ciao. ", "Ehi, ciao. ", "Buongiorno a te. ", "Ah, sei tu. "};
             String opening = openings[Math.floorMod((int) (serverLevel.getGameTime() / 6000)
                     + this.getUUID().hashCode(), openings.length)];
-            String need = foodLevel < 10 ? "A dire il vero ho una fame che non ci vedo. "
+            String need = "Faccio il " + jobLabel() + " qui al campo. "
+                    + (foodLevel < 10 ? "A dire il vero ho una fame che non ci vedo. "
                     : countLogs() < 4 ? "Mi servirebbe legno, qui intorno scarseggia. "
-                    : "Qui ce la caviamo, un giorno alla volta. ";
+                    : "Qui ce la caviamo, un giorno alla volta. ");
             player.sendSystemMessage(Component.literal(
                     "<" + family.fullName() + "> " + opening + need
                             + familyLine() + CultureService.dialogueLine(serverLevel, this)
@@ -3500,6 +6623,28 @@ public class NpcEntity extends PathfinderMob {
             long remaining = Math.max(1, Math.min(34,
                     eatRestoreTick - this.level().getGameTime()));
             tag.putLong("NpcEatRemaining", remaining);
+        }
+        // Checkpoint progresso visibile/impegno: letto, giaciglio, cantiere, bisogno.
+        tag.putInt("NpcMinedSinceMeal", minedSinceMeal);
+        tag.putString("NpcCampNeed", campNeedKind == null ? "" : campNeedKind);
+        tag.putString("NpcRole", role == null ? "" : role);
+        tag.putLong("NpcLastEveningDepositDay", lastEveningDepositDay);
+        if (bedPos != null) {
+            tag.putInt("NpcBedX", bedPos.getX());
+            tag.putInt("NpcBedY", bedPos.getY());
+            tag.putInt("NpcBedZ", bedPos.getZ());
+        }
+        if (sleepSpotPos != null) {
+            tag.putInt("NpcSleepSpotX", sleepSpotPos.getX());
+            tag.putInt("NpcSleepSpotY", sleepSpotPos.getY());
+            tag.putInt("NpcSleepSpotZ", sleepSpotPos.getZ());
+        }
+        if (buildLot != null) {
+            tag.putInt("NpcBuildLotX", buildLot.getX());
+            tag.putInt("NpcBuildLotY", buildLot.getY());
+            tag.putInt("NpcBuildLotZ", buildLot.getZ());
+            tag.putInt("NpcBuildStage", buildStage);
+            tag.putInt("NpcBuildMissing", buildMaterialsMissing);
         }
         family.save(tag);    // compound NpcFamily (eta', partner, figli, tratti, interessi)
         affinity.save(tag);  // lista NpcAffinity (max 24 voci)
@@ -3576,6 +6721,31 @@ public class NpcEntity extends PathfinderMob {
                         .ifPresent(stack -> inventory.addItem(stack));
             }
         }
+        minedSinceMeal = Math.max(0, Math.min(3, tag.getInt("NpcMinedSinceMeal")));
+        campNeedKind = tag.getString("NpcCampNeed");
+        role = tag.getString("NpcRole");
+        if (!campNeedKind.equals("legno") && !campNeedKind.equals("pietra")
+                && !campNeedKind.equals("cibo") && !campNeedKind.equals("ferro")
+                && !campNeedKind.equals("lana")) campNeedKind = "";
+        lastEveningDepositDay = tag.contains("NpcLastEveningDepositDay")
+                ? tag.getLong("NpcLastEveningDepositDay") : -1;
+        bedPos = tag.contains("NpcBedX")
+                ? new BlockPos(tag.getInt("NpcBedX"), tag.getInt("NpcBedY"),
+                        tag.getInt("NpcBedZ")) : null;
+        sleepSpotPos = tag.contains("NpcSleepSpotX")
+                ? new BlockPos(tag.getInt("NpcSleepSpotX"), tag.getInt("NpcSleepSpotY"),
+                        tag.getInt("NpcSleepSpotZ")) : null;
+        buildLot = tag.contains("NpcBuildLotX")
+                ? new BlockPos(tag.getInt("NpcBuildLotX"), tag.getInt("NpcBuildLotY"),
+                        tag.getInt("NpcBuildLotZ")) : null;
+        buildStage = buildLot == null ? 0
+                : Math.max(0, Math.min(200, tag.getInt("NpcBuildStage")));
+        buildMaterialsMissing = Math.max(0, tag.getInt("NpcBuildMissing"));
+        routinePhase = ROUTINE_NONE;
+        sleepingInBed = false;
+        sleepingOnHay = false;
+        huntTargetId = null;
+        if (!this.level().isClientSide()) this.setPose(Pose.STANDING);
         family.load(tag);    // chiave assente (mondo v1) = adulto single da inizializzare
         affinity.load(tag);
         appliedStage = null; // scala riapplicata al primo think
@@ -3610,6 +6780,9 @@ public class NpcEntity extends PathfinderMob {
         if (level != null) {
             finishEating(); // cibo consumato, attrezzo rimesso: drop coerenti sotto
             setAnimAction(ANIM_NONE, 1); // niente posa sul corpo che cade
+            if (sleepingInBed) wakeUp(level, level.getGameTime());
+            if (bedPos != null) setBedOccupied(level, bedPos, false);
+            endRoutine();
         }
         if (level != null) {
             CampRegistry.get(level).recordDeadNpc(this.getUUID(), level.getDayTime() / 24000L);

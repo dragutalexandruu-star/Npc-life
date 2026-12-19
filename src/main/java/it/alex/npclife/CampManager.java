@@ -17,6 +17,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.List;
@@ -28,6 +29,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -42,8 +44,13 @@ import net.minecraft.world.entity.npc.AbstractVillager;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BedBlock;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BedPart;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
@@ -328,7 +335,12 @@ public final class CampManager {
                 continue;
             }
             if (bestSpot != null && bestScore > score) spot = bestSpot;
-            buildSmallCamp(level, spot);
+            if (!buildSmallCamp(level, spot)) {
+                // Sito non costruibile in sicurezza (footprint bloccato):
+                // niente campo fantasma registrato, si cerca un altro sito.
+                if (spot == bestSpot) { bestSpot = null; bestScore = -1; }
+                continue;
+            }
             CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
             if (founded == null) return false; // tetto (race impossibile, difesa)
             spawnCampNpcs(level, spot, false);
@@ -339,7 +351,7 @@ public final class CampManager {
         // Nessun sito ricco: fonda comunque nel migliore trovato,
         // la semina in buildSmallCamp garantisce le risorse mancanti.
         if (bestSpot != null) {
-            buildSmallCamp(level, bestSpot);
+            if (!buildSmallCamp(level, bestSpot)) return false;
             CampRegistry.Camp founded = registry.addCamp(bestSpot, level.getGameTime());
             if (founded == null) return false;
             spawnCampNpcs(level, bestSpot, false);
@@ -1271,7 +1283,11 @@ public final class CampManager {
             abortPregenCandidate(level, "registro campi pieno");
             return;
         }
-        buildSmallCamp(level, spot);
+        if (!buildSmallCamp(level, spot)) {
+            abortPregenCandidate(level,
+                    "sito non costruibile in sicurezza (footprint bloccato/pendenza)");
+            return;
+        }
         CampRegistry.Camp camp = registry.addCamp(spot, level.getGameTime(), true);
         if (camp == null) {
             abortPregenCandidate(level, "registro campi pieno");
@@ -1440,118 +1456,513 @@ public final class CampManager {
         return level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
     }
 
-    private static void placeAtGround(ServerLevel level, BlockPos center, int dx, int dz,
-                                      net.minecraft.world.level.block.state.BlockState state) {
-        int y = groundY(level, center.getX() + dx, center.getZ() + dz);
-        if (y < 0 || Math.abs(y - center.getY()) > 3) return;
-        placeIfAir(level, new BlockPos(center.getX() + dx, y, center.getZ() + dz), state);
+    // ================= Costruzione campo: validata, tutto-o-niente =================
+    // Playtest (foto): restava solo lana/lastre galleggianti. Cause nel
+    // vecchio codice: (1) placeIfAir accettava solo aria, ma groundY
+    // (MOTION_BLOCKING_NO_LEAVES) punta alla cella occupata da erba
+    // alta/fiori: muri, letti e recinto venivano saltati in silenzio,
+    // mentre lana a y+1 e lastre a y+2 trovavano aria e restavano sospese;
+    // (2) groundY veniva ricalcolato DOPO aver piazzato le assi, quindi
+    // lana e tetto perimetrale salivano di livello a ogni passaggio
+    // (tetto fino a y0+5) anche su terreno pulito; (3) il controllo
+    // pendenza |y-centro|<=3 valeva solo per placeAtGround, non per
+    // lana/tetto/letti/porta/lanterne, sospesi sulle pendenze. In piu' la
+    // testa dei letti cadeva dentro il muro nord e il FACING era invertito
+    // rispetto alla testa: letti a meta' destinati a sparire.
+    // Ora: si fotografa la quota base di ogni colonna PRIMA di piazzare
+    // qualsiasi blocco, si valida l'intero footprint senza toccare il
+    // mondo (solo piante sostituibili naturali rimovibili, mai blocchi
+    // artificiali, block entity, fluidi, tronchi o foglie), si livella con
+    // fondamenta/rimozione di solo terreno naturale morbido, e si costruisce
+    // con il tetto per ultimo. Se il sito non e' costruibile in sicurezza
+    // non si piazza niente e il chiamante cerca un altro sito (fallback
+    // pulito: niente campo registrato, niente NPC, niente tetti sospesi).
+    // Se un piazzamento o la verifica finale falliscono, rollback completo
+    // agli stati originali. Costo: ~120 colonne una tantum alla fondazione,
+    // zero costo per tick, nessun catch-up.
+
+    /** Un blocco pianificato: posizione e quota fotografate prima di piazzare. */
+    private record CampPlacement(BlockPos pos, BlockState state) {}
+
+    /** Piano completo del campo, costruito senza modificare il mondo. */
+    private static final class CampPlan {
+        /** Stato originale di ogni cella toccata, per il rollback. */
+        final Map<BlockPos, BlockState> originals = new LinkedHashMap<>();
+        /** Celle di vegetazione sostituibile da rimuovere prima di costruire. */
+        final Set<BlockPos> clearCells = new LinkedHashSet<>();
+        /** Livellamento: fondamenta, pavimento capanna, rimozione rilievi. */
+        final List<CampPlacement> groundWork = new ArrayList<>();
+        /** Struttura in ordine di piazzamento: il tetto e' sempre in coda. */
+        final List<CampPlacement> structure = new ArrayList<>();
+        /** Celle struttura gia' pianificate: doppioni = errore di progetto. */
+        final Set<BlockPos> plannedCells = new HashSet<>();
+        /** Erba da convertire in sentiero solo a campo verificato completo. */
+        final Set<BlockPos> pathGround = new LinkedHashSet<>();
+        String failure = null;
+
+        boolean fail(String reason) {
+            if (failure == null) failure = reason;
+            return false;
+        }
+
+        void touch(ServerLevel level, BlockPos pos) {
+            originals.putIfAbsent(pos.immutable(), level.getBlockState(pos));
+        }
     }
 
     /**
-     * Accampamento appena cominciato ma vero (playtest: prima era arredo):
-     * falo' centrale con anello di sedili a distanza di sicurezza, rifugio
-     * chiuso a nord con tetto, letti, cassa e luce; recinto completo con
-     * cancello a sud; tavolo, calderone d'acqua contenuta, sentiero.
-     * Solo aria libera su terreno naturale: niente distruzione, niente
-     * costruzioni del giocatore toccate. Resta un campo, non un villaggio.
+     * Accampamento appena cominciato ma vero e completo: falo' centrale con
+     * sedili a distanza di sicurezza, capanna chiusa a nord (muri assi/lana,
+     * porta vera a sud, due letti interi, cassa, tetto a lastre), recinto
+     * completo con cancello a sud che segue il terreno, tavolo, calderone,
+     * lanterne su pali, sentiero. Ritorna false senza toccare il mondo se il
+     * footprint non e' costruibile in sicurezza: il chiamante non deve
+     * registrare il campo ne' spawnare NPC, deve cercare un altro sito.
      */
-    private static void buildSmallCamp(ServerLevel level, BlockPos center) {
-        placeIfAir(level, center, Blocks.CAMPFIRE.defaultBlockState());
-        // Sedili-tronco a 2 blocchi dal fuoco: anello di sicurezza visibile.
-        placeAtGround(level, center, 2, 0, Blocks.OAK_LOG.defaultBlockState());
-        placeAtGround(level, center, -2, 0, Blocks.OAK_LOG.defaultBlockState());
-        placeAtGround(level, center, 0, 2, Blocks.OAK_LOG.defaultBlockState());
-        placeAtGround(level, center, 0, -2, Blocks.OAK_LOG.defaultBlockState());
-        // Rifugio chiuso a nord (z=-6..-4): muri assi/lana, tetto, porta aperta a sud.
+    private static boolean buildSmallCamp(ServerLevel level, BlockPos center) {
+        int baseY = center.getY();
+        CampPlan plan = new CampPlan();
+        if (!planHut(level, plan, center, baseY)
+                || !planCampCore(level, plan, center, baseY)
+                || !planFence(level, plan, center, baseY)
+                || !planHutRoof(level, plan, center, baseY)) {
+            NpcLifeMod.LOGGER.debug(
+                    "NPC Life: sito campo {} rifiutato prima di costruire ({})",
+                    center.toShortString(), plan.failure);
+            return false;
+        }
+        planCampPath(level, plan, center, baseY); // cosmetico: mai bloccante
+        if (!executeCampPlan(level, plan, center)) return false;
+        CampResources.ensureEssentialResources(level, center);
+        for (BlockPos ground : plan.pathGround) {
+            if (level.hasChunkAt(ground)
+                    && level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
+                level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
+            }
+        }
+        NpcLifeMod.LOGGER.debug(
+                "NPC Life: campo costruito completo a {} ({} blocchi struttura, {} piante rimosse)",
+                center.toShortString(), plan.structure.size(), plan.clearCells.size());
+        return true;
+    }
+
+    /** Capanna 5x4 a nord (dx -2..2, dz -6..-3): pavimento, muri, porta, letti, cassa. */
+    private static boolean planHut(ServerLevel level, CampPlan plan, BlockPos center, int baseY) {
         for (int dx = -2; dx <= 2; dx++) {
-            for (int dz = -6; dz <= -4; dz++) {
-                boolean wall = dx == -2 || dx == 2 || dz == -6;
-                boolean door = dz == -4 && dx == 0;
-                if (wall && !door) {
-                    placeAtGround(level, center, dx, dz, Blocks.OAK_PLANKS.defaultBlockState());
-                    int y = groundY(level, center.getX() + dx, center.getZ() + dz);
-                    if (y >= 0) placeIfAir(level,
-                            new BlockPos(center.getX() + dx, y + 1, center.getZ() + dz),
-                            Blocks.WHITE_WOOL.defaultBlockState());
-                }
-                int y = groundY(level, center.getX() + dx, center.getZ() + dz);
-                if (y >= 0) placeIfAir(level,
-                        new BlockPos(center.getX() + dx, y + 2, center.getZ() + dz),
-                        Blocks.OAK_SLAB.defaultBlockState());
+            for (int dz = -6; dz <= -3; dz++) {
+                if (!planFlatColumn(level, plan, center.getX() + dx, center.getZ() + dz,
+                        baseY, true, baseY + 3)) return false;
+            }
+        }
+        // Muri bassi in assi su tutto il perimetro, porta a sud (0,-3).
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -6; dz <= -3; dz++) {
+                if (!isHutWall(dx, dz)) continue;
+                if (!planStructure(level, plan,
+                        new BlockPos(center.getX() + dx, baseY, center.getZ() + dz),
+                        Blocks.OAK_PLANKS.defaultBlockState())) return false;
             }
         }
         // Porta vera apribile dagli NPC (pathfinding porte gia' attivo).
-        int doorY = groundY(level, center.getX(), center.getZ() - 4);
-        if (doorY >= 0) {
-            placeIfAir(level, new BlockPos(center.getX(), doorY, center.getZ() - 4),
-                    Blocks.OAK_DOOR.defaultBlockState()
-                            .setValue(net.minecraft.world.level.block.DoorBlock.HALF,
-                                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER));
-            placeIfAir(level, new BlockPos(center.getX(), doorY + 1, center.getZ() - 4),
-                    Blocks.OAK_DOOR.defaultBlockState()
-                            .setValue(net.minecraft.world.level.block.DoorBlock.HALF,
-                                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER));
-        }
-        // Letti veri (piede+testa) per i fondatori, giaciglio extra, cassa.
-        placeBed(level, center, -1, -5);
-        placeBed(level, center, 1, -5);
-        placeAtGround(level, center, -1, -4, Blocks.HAY_BLOCK.defaultBlockState());
-        placeAtGround(level, center, 2, -4, Blocks.CHEST.defaultBlockState());
-        placeAtGround(level, center, 3, 2, Blocks.CRAFTING_TABLE.defaultBlockState());
-        placeAtGround(level, center, 3, -2, Blocks.CAULDRON.defaultBlockState());
-        placeAtGround(level, center, -3, 2, Blocks.OAK_FENCE.defaultBlockState());
-        int ly = groundY(level, center.getX() - 3, center.getZ() + 2);
-        if (ly >= 0) placeIfAir(level, new BlockPos(center.getX() - 3, ly + 1, center.getZ() + 2),
-                Blocks.LANTERN.defaultBlockState());
-        placeAtGround(level, center, 3, -3, Blocks.OAK_FENCE.defaultBlockState());
-        int ly2 = groundY(level, center.getX() + 3, center.getZ() - 3);
-        if (ly2 >= 0) placeIfAir(level, new BlockPos(center.getX() + 3, ly2 + 1, center.getZ() - 3),
-                Blocks.LANTERN.defaultBlockState());
-        // Recinto completo raggio 7 con cancello a sud: difendibile, leggibile.
-        for (int d = -7; d <= 7; d++) {
-            placeAtGround(level, center, d, -7, Blocks.OAK_FENCE.defaultBlockState());
-            if (d != 0) placeAtGround(level, center, d, 7, Blocks.OAK_FENCE.defaultBlockState());
-            else placeAtGround(level, center, d, 7, Blocks.OAK_FENCE_GATE.defaultBlockState());
-            placeAtGround(level, center, -7, d, Blocks.OAK_FENCE.defaultBlockState());
-            placeAtGround(level, center, 7, d, Blocks.OAK_FENCE.defaultBlockState());
-        }
-        CampResources.ensureEssentialResources(level, center);
-        // Sentiero calpestato: anello intorno al falo' e via verso il cancello.
+        BlockPos door = new BlockPos(center.getX(), baseY, center.getZ() - 3);
+        if (!planStructure(level, plan, door, Blocks.OAK_DOOR.defaultBlockState()
+                .setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER))) return false;
+        if (!planStructure(level, plan, door.above(), Blocks.OAK_DOOR.defaultBlockState()
+                .setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER))) return false;
+        // Due letti interi lungo le pareti laterali, corridoio centrale libero.
+        if (!planBed(level, plan, center, baseY, -1)) return false;
+        if (!planBed(level, plan, center, baseY, 1)) return false;
+        if (!planStructure(level, plan,
+                new BlockPos(center.getX(), baseY, center.getZ() - 5),
+                Blocks.CHEST.defaultBlockState())) return false;
+        // Muri alti in lana bianca: stessa quota fotografata, mai ricalcolata.
         for (int dx = -2; dx <= 2; dx++) {
-            for (int dz = -2; dz <= 2; dz++) {
-                if (dx == 0 && dz == 0) continue;
-                BlockPos ground = center.offset(dx, -1, dz);
-                if (level.hasChunkAt(ground) && level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
-                    level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
-                }
+            for (int dz = -6; dz <= -3; dz++) {
+                if (!isHutWall(dx, dz)) continue;
+                if (!planStructure(level, plan,
+                        new BlockPos(center.getX() + dx, baseY + 1, center.getZ() + dz),
+                        Blocks.WHITE_WOOL.defaultBlockState())) return false;
             }
         }
-        for (int dz = 3; dz <= 7; dz++) {
-            int y = groundY(level, center.getX(), center.getZ() + dz);
-            if (y < 0) continue;
-            BlockPos ground = new BlockPos(center.getX(), y - 1, center.getZ() + dz);
-            if (level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
-                level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
+        return true;
+    }
+
+    private static boolean isHutWall(int dx, int dz) {
+        boolean perimeter = dx == -2 || dx == 2 || dz == -6 || dz == -3;
+        boolean door = dx == 0 && dz == -3;
+        return perimeter && !door;
+    }
+
+    /** Tetto a lastre pianificato per ultimo: mai senza muri sotto. */
+    private static boolean planHutRoof(ServerLevel level, CampPlan plan, BlockPos center, int baseY) {
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -6; dz <= -3; dz++) {
+                if (!planStructure(level, plan,
+                        new BlockPos(center.getX() + dx, baseY + 2, center.getZ() + dz),
+                        Blocks.OAK_SLAB.defaultBlockState())) return false;
+            }
+        }
+        return true;
+    }
+
+    /** Letto intero: piede a dz=-4, testa a dz=-5, FACING verso la testa (nord). */
+    private static boolean planBed(ServerLevel level, CampPlan plan, BlockPos center,
+                                   int baseY, int dx) {
+        BlockState foot = Blocks.WHITE_BED.defaultBlockState()
+                .setValue(BedBlock.PART, BedPart.FOOT)
+                .setValue(BedBlock.FACING, Direction.NORTH);
+        BlockState head = Blocks.WHITE_BED.defaultBlockState()
+                .setValue(BedBlock.PART, BedPart.HEAD)
+                .setValue(BedBlock.FACING, Direction.NORTH);
+        return planStructure(level, plan,
+                        new BlockPos(center.getX() + dx, baseY, center.getZ() - 4), foot)
+                && planStructure(level, plan,
+                        new BlockPos(center.getX() + dx, baseY, center.getZ() - 5), head);
+    }
+
+    /** Falo', sedili, stazioni di lavoro e pali lanterna: quota piatta baseY. */
+    private static boolean planCampCore(ServerLevel level, CampPlan plan, BlockPos center, int baseY) {
+        int[][] columns = {{0, 0}, {2, 0}, {-2, 0}, {0, 2},
+                {3, 2}, {3, -2}, {-3, -4}, {-3, 2}, {3, -3}};
+        for (int[] c : columns) {
+            if (!planFlatColumn(level, plan, center.getX() + c[0], center.getZ() + c[1],
+                    baseY, false, baseY + 3)) return false;
+        }
+        if (!planAt(level, plan, center, 0, 0, baseY,
+                Blocks.CAMPFIRE.defaultBlockState())) return false;
+        // Sedili-tronco a 2 blocchi dal fuoco; a nord la porta resta libera.
+        if (!planAt(level, plan, center, 2, 0, baseY,
+                Blocks.OAK_LOG.defaultBlockState())) return false;
+        if (!planAt(level, plan, center, -2, 0, baseY,
+                Blocks.OAK_LOG.defaultBlockState())) return false;
+        if (!planAt(level, plan, center, 0, 2, baseY,
+                Blocks.OAK_LOG.defaultBlockState())) return false;
+        if (!planAt(level, plan, center, 3, 2, baseY,
+                Blocks.CRAFTING_TABLE.defaultBlockState())) return false;
+        if (!planAt(level, plan, center, 3, -2, baseY,
+                Blocks.CAULDRON.defaultBlockState())) return false;
+        if (!planAt(level, plan, center, -3, -4, baseY,
+                Blocks.HAY_BLOCK.defaultBlockState())) return false;
+        // Pali in tronco (supporto pieno per la lanterna, non steccato).
+        if (!planAt(level, plan, center, -3, 2, baseY,
+                Blocks.OAK_LOG.defaultBlockState())) return false;
+        if (!planAt(level, plan, center, -3, 2, baseY + 1,
+                Blocks.LANTERN.defaultBlockState())) return false;
+        if (!planAt(level, plan, center, 3, -3, baseY,
+                Blocks.OAK_LOG.defaultBlockState())) return false;
+        if (!planAt(level, plan, center, 3, -3, baseY + 1,
+                Blocks.LANTERN.defaultBlockState())) return false;
+        return true;
+    }
+
+    private static boolean planAt(ServerLevel level, CampPlan plan, BlockPos center,
+                                  int dx, int dz, int y, BlockState state) {
+        return planStructure(level, plan,
+                new BlockPos(center.getX() + dx, y, center.getZ() + dz), state);
+    }
+
+    /**
+     * Recinto completo raggio 7 con cancello a sud. Ogni colonna usa la
+     * propria quota terreno fotografata prima di costruire (segue la
+     * pendenza come i villaggi vanilla), ma con gli stessi controlli per
+     * ogni cella: supporto naturale, cella libera o pianta sostituibile,
+     * quota entro 3 dal centro e salto massimo di 1 tra colonne adiacenti
+     * (oltre, resterebbe un varco: sito rifiutato, niente recinto bucato).
+     */
+    private static boolean planFence(ServerLevel level, CampPlan plan, BlockPos center, int baseY) {
+        List<int[]> perimeter = new ArrayList<>(56);
+        for (int d = -7; d <= 7; d++) perimeter.add(new int[]{d, -7});
+        for (int d = -6; d <= 7; d++) perimeter.add(new int[]{7, d});
+        for (int d = 6; d >= -7; d--) perimeter.add(new int[]{d, 7});
+        for (int d = 6; d >= -6; d--) perimeter.add(new int[]{-7, d});
+        int firstY = Integer.MIN_VALUE;
+        int prevY = Integer.MIN_VALUE;
+        for (int[] c : perimeter) {
+            boolean gate = c[0] == 0 && c[1] == 7;
+            int y = planFenceColumn(level, plan, center.getX() + c[0], center.getZ() + c[1],
+                    baseY, gate ? Blocks.OAK_FENCE_GATE.defaultBlockState()
+                            : Blocks.OAK_FENCE.defaultBlockState());
+            if (y == Integer.MIN_VALUE) return false;
+            if (prevY != Integer.MIN_VALUE && Math.abs(y - prevY) > 1) {
+                return plan.fail("salto recinto >1 a " + (center.getX() + c[0])
+                        + "," + (center.getZ() + c[1]));
+            }
+            if (firstY == Integer.MIN_VALUE) firstY = y;
+            prevY = y;
+        }
+        if (Math.abs(prevY - firstY) > 1) {
+            return plan.fail("salto recinto >1 alla chiusura del perimetro");
+        }
+        return true;
+    }
+
+    /** Ritorna la quota terreno fotografata, o Integer.MIN_VALUE se rifiutata. */
+    private static int planFenceColumn(ServerLevel level, CampPlan plan, int x, int z,
+                                       int centerY, BlockState state) {
+        int surfaceY = groundY(level, x, z);
+        if (surfaceY < 0) {
+            plan.fail("chunk recinto non caricato a " + x + "," + z);
+            return Integer.MIN_VALUE;
+        }
+        if (Math.abs(surfaceY - centerY) > 3) {
+            plan.fail("recinto troppo in pendenza a " + x + "," + z);
+            return Integer.MIN_VALUE;
+        }
+        if (!isNaturalSupport(level.getBlockState(new BlockPos(x, surfaceY - 1, z)))) {
+            plan.fail("supporto recinto non naturale a " + x + "," + z);
+            return Integer.MIN_VALUE;
+        }
+        if (!planStructure(level, plan, new BlockPos(x, surfaceY, z), state)) {
+            return Integer.MIN_VALUE;
+        }
+        // Metà alta di erba/fiori alti sopra lo steccato: via con la pulizia.
+        clearVegetation(level, plan, x, z, surfaceY + 1, surfaceY + 1);
+        return surfaceY;
+    }
+
+    /**
+     * Prepara una colonna a quota piatta baseY senza toccare il mondo:
+     * fotografa la superficie, rifiuta pendenze oltre 2, supporti non
+     * naturali/artificiali e rilievi non livellabili; pianifica fondamenta
+     * in terra nelle buche, rimozione di solo terreno naturale morbido sui
+     * rilievi, pavimento in assi per la capanna e pulizia delle piante
+     * sostituibili nel volume di costruzione.
+     */
+    private static boolean planFlatColumn(ServerLevel level, CampPlan plan, int x, int z,
+                                          int baseY, boolean plankFloor, int clearTopY) {
+        int surfaceY = groundY(level, x, z);
+        if (surfaceY < 0) return plan.fail("chunk non caricato a " + x + "," + z);
+        if (Math.abs(surfaceY - baseY) > 2) {
+            return plan.fail("pendenza eccessiva a " + x + "," + z
+                    + " (superficie " + surfaceY + ", base " + baseY + ")");
+        }
+        if (surfaceY <= baseY) {
+            BlockPos support = new BlockPos(x, surfaceY - 1, z);
+            if (!isNaturalSupport(level.getBlockState(support))) {
+                return plan.fail("supporto non naturale a " + x + "," + z);
+            }
+            for (int y = surfaceY; y < baseY; y++) {
+                BlockPos cell = new BlockPos(x, y, z);
+                BlockState current = level.getBlockState(cell);
+                if (!current.isAir() && !isClearablePlant(current)) {
+                    return plan.fail("fondamenta bloccata da " + current.getBlock()
+                            + " a " + cell.toShortString());
+                }
+                plan.touch(level, cell);
+                if (isClearablePlant(current)) plan.clearCells.add(cell.immutable());
+                BlockState fill = plankFloor && y == baseY - 1
+                        ? Blocks.OAK_PLANKS.defaultBlockState()
+                        : Blocks.DIRT.defaultBlockState();
+                plan.groundWork.add(new CampPlacement(cell.immutable(), fill));
+            }
+            if (surfaceY == baseY && plankFloor) {
+                plan.touch(level, support);
+                plan.groundWork.add(new CampPlacement(support.immutable(),
+                        Blocks.OAK_PLANKS.defaultBlockState()));
+            }
+        } else {
+            // Rilievo: si rimuove dall'alto solo terreno naturale morbido.
+            for (int y = surfaceY - 1; y >= baseY; y--) {
+                BlockPos cell = new BlockPos(x, y, z);
+                BlockState current = level.getBlockState(cell);
+                if (!isNaturalSoftGround(current)) {
+                    return plan.fail("rilievo non livellabile (" + current.getBlock()
+                            + ") a " + cell.toShortString());
+                }
+                plan.touch(level, cell);
+                plan.groundWork.add(new CampPlacement(cell.immutable(),
+                        Blocks.AIR.defaultBlockState()));
+            }
+            BlockPos support = new BlockPos(x, baseY - 1, z);
+            if (!isNaturalSupport(level.getBlockState(support))) {
+                return plan.fail("supporto non naturale a " + x + "," + z);
+            }
+            if (plankFloor) {
+                plan.touch(level, support);
+                plan.groundWork.add(new CampPlacement(support.immutable(),
+                        Blocks.OAK_PLANKS.defaultBlockState()));
+            }
+        }
+        clearVegetation(level, plan, x, z, baseY, clearTopY);
+        return true;
+    }
+
+    /** Pianifica un blocco struttura: cella aria o pianta sostituibile, mai altro. */
+    private static boolean planStructure(ServerLevel level, CampPlan plan,
+                                         BlockPos pos, BlockState state) {
+        if (!level.hasChunkAt(pos)) {
+            return plan.fail("chunk struttura non caricato a " + pos.toShortString());
+        }
+        if (!plan.plannedCells.add(pos.immutable())) {
+            return plan.fail("cella pianificata due volte a " + pos.toShortString());
+        }
+        BlockState current = level.getBlockState(pos);
+        if (!current.isAir() && !isClearablePlant(current)) {
+            return plan.fail("cella occupata da " + current.getBlock()
+                    + " a " + pos.toShortString());
+        }
+        plan.touch(level, pos);
+        if (isClearablePlant(current)) plan.clearCells.add(pos.immutable());
+        plan.structure.add(new CampPlacement(pos.immutable(), state));
+        return true;
+    }
+
+    /** Segna per la rimozione le piante sostituibili in una colonna (volume campo). */
+    private static void clearVegetation(ServerLevel level, CampPlan plan,
+                                        int x, int z, int fromY, int toY) {
+        for (int y = fromY; y <= toY; y++) {
+            BlockPos cell = new BlockPos(x, y, z);
+            if (level.hasChunkAt(cell) && isClearablePlant(level.getBlockState(cell))) {
+                plan.touch(level, cell);
+                plan.clearCells.add(cell.immutable());
             }
         }
     }
 
-    private static void placeBed(ServerLevel level, BlockPos center, int dx, int dz) {
-        int y = groundY(level, center.getX() + dx, center.getZ() + dz);
-        if (y < 0) return;
-        // Testa a nord, piede a sud: letto vanilla completo.
-        placeIfAir(level, new BlockPos(center.getX() + dx, y, center.getZ() + dz - 1),
-                Blocks.WHITE_BED.defaultBlockState()
-                        .setValue(net.minecraft.world.level.block.BedBlock.PART,
-                                net.minecraft.world.level.block.state.properties.BedPart.HEAD)
-                        .setValue(net.minecraft.world.level.block.BedBlock.FACING,
-                                net.minecraft.core.Direction.SOUTH));
-        placeIfAir(level, new BlockPos(center.getX() + dx, y, center.getZ() + dz),
-                Blocks.WHITE_BED.defaultBlockState()
-                        .setValue(net.minecraft.world.level.block.BedBlock.PART,
-                                net.minecraft.world.level.block.state.properties.BedPart.FOOT)
-                        .setValue(net.minecraft.world.level.block.BedBlock.FACING,
-                                net.minecraft.core.Direction.SOUTH));
+    /**
+     * Sentiero calpestato (anello intorno al falo' + via al cancello sud):
+     * solo conversione erba->sentiero a campo verificato e pulizia delle
+     * piante sul tracciato. Cosmetico: colonne strane vengono saltate,
+     * mai rifiutano il sito e mai toccano blocchi non-erba.
+     */
+    private static void planCampPath(ServerLevel level, CampPlan plan, BlockPos center, int baseY) {
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                planPathColumn(level, plan, center.getX() + dx, center.getZ() + dz, baseY, true);
+            }
+        }
+        for (int dz = 3; dz <= 7; dz++) {
+            planPathColumn(level, plan, center.getX(), center.getZ() + dz, baseY, false);
+        }
+    }
+
+    private static void planPathColumn(ServerLevel level, CampPlan plan, int x, int z,
+                                       int baseY, boolean flatOnly) {
+        int surfaceY = groundY(level, x, z);
+        if (surfaceY < 0 || Math.abs(surfaceY - baseY) > 3) return;
+        if (flatOnly && surfaceY != baseY) return;
+        BlockPos ground = new BlockPos(x, surfaceY - 1, z);
+        if (!level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) return;
+        plan.pathGround.add(ground.immutable());
+        clearVegetation(level, plan, x, z, surfaceY, surfaceY + 1);
+    }
+
+    /**
+     * Esegue il piano validato: pulizia vegetazione dall'alto (niente drop
+     * dalle metà alte), livellamento, struttura con tetto in coda, verifica
+     * blocco per blocco. Qualsiasi fallimento = rollback completo.
+     */
+    private static boolean executeCampPlan(ServerLevel level, CampPlan plan, BlockPos center) {
+        List<BlockPos> clear = new ArrayList<>(plan.clearCells);
+        clear.sort(Comparator.comparingInt(BlockPos::getY).reversed());
+        for (BlockPos pos : clear) {
+            if (!level.getBlockState(pos).isAir()
+                    && !level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3)) {
+                return rollbackCampPlan(level, plan, center, "pulizia vegetazione fallita");
+            }
+        }
+        for (CampPlacement work : plan.groundWork) {
+            if (!level.setBlock(work.pos(), work.state(), 3)) {
+                return rollbackCampPlan(level, plan, center, "livellamento fallito");
+            }
+        }
+        for (CampPlacement placement : plan.structure) {
+            if (!level.setBlock(placement.pos(), placement.state(), 3)) {
+                return rollbackCampPlan(level, plan, center, "piazzamento fallito");
+            }
+        }
+        for (CampPlacement placement : plan.structure) {
+            if (level.getBlockState(placement.pos()).getBlock() != placement.state().getBlock()) {
+                return rollbackCampPlan(level, plan, center,
+                        "verifica completezza fallita a " + placement.pos().toShortString());
+            }
+        }
+        return true;
+    }
+
+    /** Ripristina ogni cella toccata allo stato originale: fallback pulito. */
+    private static boolean rollbackCampPlan(ServerLevel level, CampPlan plan,
+                                            BlockPos center, String why) {
+        NpcLifeMod.LOGGER.warn(
+                "NPC Life: costruzione campo a {} annullata e ripristinata ({})",
+                center.toShortString(), why);
+        List<BlockPos> touched = new ArrayList<>(plan.originals.keySet());
+        touched.sort(Comparator.comparingInt(BlockPos::getY).reversed());
+        for (BlockPos pos : touched) {
+            if (level.hasChunkAt(pos)) level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
+        }
+        touched.sort(Comparator.comparingInt(BlockPos::getY));
+        for (BlockPos pos : touched) {
+            BlockState original = plan.originals.get(pos);
+            if (!original.isAir() && level.hasChunkAt(pos)) {
+                level.setBlock(pos, original, 3);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Piante naturali sostituibili rimovibili nel footprint: erba, fiori,
+     * felci, arbusti naturali, neve sottile e simili. Mai coltivazioni,
+     * mai blocchi artificiali, block entity o fluidi: tutto il resto
+     * blocca la cella e fa rifiutare il sito invece di essere distrutto.
+     */
+    static boolean isClearablePlant(BlockState state) {
+        if (state.isAir() || state.hasBlockEntity()
+                || !state.getFluidState().isEmpty() || isArtificial(state)) {
+            return false;
+        }
+        if (state.is(BlockTags.FLOWERS) && !state.is(BlockTags.LEAVES)) return true;
+        if (state.is(BlockTags.SAPLINGS)) return true;
+        Block block = state.getBlock();
+        return block == Blocks.SHORT_GRASS || block == Blocks.TALL_GRASS
+                || block == Blocks.FERN || block == Blocks.LARGE_FERN
+                || block == Blocks.DEAD_BUSH || block == Blocks.SWEET_BERRY_BUSH
+                || block == Blocks.AZALEA || block == Blocks.FLOWERING_AZALEA
+                || block == Blocks.SNOW || block == Blocks.VINE
+                || block == Blocks.GLOW_LICHEN || block == Blocks.MOSS_CARPET
+                || block == Blocks.PINK_PETALS || block == Blocks.BROWN_MUSHROOM
+                || block == Blocks.RED_MUSHROOM || block == Blocks.MANGROVE_PROPAGULE
+                || block == Blocks.BAMBOO_SAPLING || block == Blocks.NETHER_SPROUTS
+                || block == Blocks.WARPED_ROOTS || block == Blocks.CRIMSON_ROOTS
+                || block == Blocks.HANGING_ROOTS || block == Blocks.SMALL_DRIPLEAF
+                || block == Blocks.SPORE_BLOSSOM;
+    }
+
+    /** Terreno naturale morbido livellabile (mai sentieri/campi coltivati). */
+    private static boolean isNaturalSoftGround(BlockState state) {
+        Block block = state.getBlock();
+        return block == Blocks.GRASS_BLOCK || block == Blocks.DIRT
+                || block == Blocks.COARSE_DIRT || block == Blocks.PODZOL
+                || block == Blocks.MYCELIUM || block == Blocks.ROOTED_DIRT
+                || block == Blocks.SAND || block == Blocks.RED_SAND
+                || block == Blocks.GRAVEL || block == Blocks.MOSS_BLOCK
+                || block == Blocks.MUD || block == Blocks.CLAY
+                || block == Blocks.SNOW_BLOCK;
+    }
+
+    /**
+     * Supporto naturale pieno sotto una struttura: allowlist esplicita, così
+     * costruzioni del giocatore (assi, cemento, pietra lavorata, sentieri,
+     * tronchi/foglie di alberi) fanno rifiutare il sito invece di essere
+     * usate o distrutte.
+     */
+    static boolean isNaturalSupport(BlockState state) {
+        if (state.hasBlockEntity() || !state.getFluidState().isEmpty()
+                || isArtificial(state)) {
+            return false;
+        }
+        if (isNaturalSoftGround(state)) return true;
+        Block block = state.getBlock();
+        return block == Blocks.STONE || block == Blocks.ANDESITE
+                || block == Blocks.DIORITE || block == Blocks.GRANITE
+                || block == Blocks.TUFF || block == Blocks.DEEPSLATE
+                || block == Blocks.CALCITE || block == Blocks.DRIPSTONE_BLOCK
+                || block == Blocks.SANDSTONE || block == Blocks.RED_SANDSTONE
+                || block == Blocks.TERRACOTTA || block == Blocks.ICE
+                || block == Blocks.PACKED_ICE || block == Blocks.BLUE_ICE
+                || block == Blocks.BASALT;
     }
 
     private static void spawnCampNpcs(ServerLevel level, BlockPos center, boolean pregenerated) {
