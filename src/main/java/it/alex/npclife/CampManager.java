@@ -399,7 +399,8 @@ public final class CampManager {
                 CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
                 if (founded == null) return new CampSpawnResult(false, "Registro campi pieno.");
                 int spawned = spawnCampNpcs(level, spot, false);
-                CultureService.onCampFounded(level, founded);
+                registerGate(level, registry, founded, spot);
+            CultureService.onCampFounded(level, founded);
                 NpcLifeMod.LOGGER.info(
                         "NPC Life: campo a coordinate {} {} {} con {} fondatori",
                         spot.getX(), spot.getY(), spot.getZ(), spawned);
@@ -412,6 +413,20 @@ public final class CampManager {
                 + "," + targetZ + ": siti provati " + tried
                 + (firstFailure != null ? ", primo motivo: " + firstFailure : "")
                 + " (chunk caricati? costruzioni/acqua profonda/pendenza estrema?)");
+    }
+
+
+    /** Registra ingresso noto: cancello sud (0,+7), y dal terreno. */
+    private static void registerGate(ServerLevel level, CampRegistry registry,
+                                     CampRegistry.Camp camp, BlockPos center) {
+        for (int dy = -4; dy <= 4; dy++) {
+            BlockPos pos = center.offset(0, dy, 7);
+            if (level.hasChunkAt(pos) && level.getBlockState(pos)
+                    .is(net.minecraft.tags.BlockTags.FENCE_GATES)) {
+                registry.setGate(camp, pos);
+                return;
+            }
+        }
     }
 
     private static CampSpawnResult trySpawnCamp(ServerLevel level, ServerPlayer player,
@@ -504,6 +519,7 @@ public final class CampManager {
                 return new CampSpawnResult(false, "Registro campi pieno.");
             }
             int spawned = spawnCampNpcs(level, spot, false);
+            registerGate(level, registry, founded, spot);
             CultureService.onCampFounded(level, founded);
             NpcLifeMod.LOGGER.info(
                     "NPC Life: nuovo accampamento a {} {} {} con {} fondatori (manuale={})",
@@ -1457,6 +1473,7 @@ public final class CampManager {
             return;
         }
         spawnCampNpcs(level, spot, true);
+        registerGate(level, registry, camp, spot);
         CultureService.onCampFounded(level, camp); // cultura anche pre-scoperta
         releasePregenTickets(level, candidate);
         pregenCandidate = null;
