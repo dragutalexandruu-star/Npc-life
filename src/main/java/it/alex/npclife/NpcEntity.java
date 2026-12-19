@@ -57,6 +57,7 @@ import it.alex.npclife.family.FamilyData;
 import it.alex.npclife.family.FamilyRules;
 import it.alex.npclife.family.Genealogy;
 import it.alex.npclife.family.LifeStage;
+import it.alex.npclife.brain.BaseKnowledge;
 import it.alex.npclife.brain.CombatPolicy;
 import it.alex.npclife.brain.GoalKind;
 import it.alex.npclife.trade.TradeService;
@@ -1290,6 +1291,8 @@ public class NpcEntity extends PathfinderMob {
                     nextActionTick = now + 100;
                     if (startMining(level, "log")) return;
                 }
+                if (now >= nextActionTick && countItem(Items.COBBLESTONE) < 8
+                        && startMining(level, "stone")) { nextActionTick = now + 200; return; }
                 wanderNear(home, 14, 0.62);
                 if (now >= nextBuildTick && buildsDone < effectiveBuildCap(60)) {
                     nextBuildTick = now + scaledInterval(600, 600); // crescita graduale, visibile
@@ -1303,6 +1306,8 @@ public class NpcEntity extends PathfinderMob {
                     nextActionTick = now + 100;
                     if (startMining(level, "log")) return;
                 }
+                if (now >= nextActionTick && countItem(Items.COBBLESTONE) < 8
+                        && startMining(level, "stone")) { nextActionTick = now + 200; return; }
                 wanderNear(home, 24, 0.68);
                 if (now >= nextBuildTick && buildsDone < effectiveBuildCap(80)) {
                     nextBuildTick = now + scaledInterval(400, 400);
@@ -2371,8 +2376,23 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
+    private int ownedToolTier(Item... tiers) {
+        for (int i = tiers.length - 1; i >= 0; i--) {
+            if (countItem(tiers[i]) > 0 || this.getMainHandItem().is(tiers[i])) return i + 1;
+        }
+        return 0;
+    }
+
     private void craftToolIfMissing(Item tool, Item material, int materialCount) {
-        if (countItem(tool) > 0 || this.getMainHandItem().is(tool)) return;
+        // Upgrade vero (memoria base): pietra batte legno, ferro batte pietra.
+        int tier = tool == Items.IRON_PICKAXE || tool == Items.IRON_AXE || tool == Items.IRON_SWORD ? 3
+                : tool == Items.STONE_PICKAXE || tool == Items.STONE_AXE || tool == Items.STONE_SWORD ? 2 : 1;
+        int owned = tool == Items.IRON_PICKAXE || tool == Items.STONE_PICKAXE || tool == Items.WOODEN_PICKAXE
+                ? ownedToolTier(Items.WOODEN_PICKAXE, Items.STONE_PICKAXE, Items.IRON_PICKAXE)
+                : tool == Items.IRON_AXE || tool == Items.STONE_AXE || tool == Items.WOODEN_AXE
+                ? ownedToolTier(Items.WOODEN_AXE, Items.STONE_AXE, Items.IRON_AXE)
+                : ownedToolTier(Items.WOODEN_SWORD, Items.STONE_SWORD, Items.IRON_SWORD);
+        if (!BaseKnowledge.shouldUpgrade(owned, tier)) return;
         if (countItem(Items.STICK) < 2 || !hasInventorySpaceFor(tool, 1)) return;
         if (consumeItem(material, materialCount) && consumeItem(Items.STICK, 2)) {
             addOrDrop(new ItemStack(tool, 1));
