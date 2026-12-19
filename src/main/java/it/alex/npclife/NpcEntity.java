@@ -5414,8 +5414,11 @@ public class NpcEntity extends PathfinderMob {
     public boolean hurt(DamageSource source, float amount) {
         // Niente friendly fire: colpo di un compagno = errore, danno
         // annullato, nessuna ritorsione a catena, scuse dell'aggressore.
+        // Solo colpi senza motivo: se c'e' odio/offesa accumulata
+        // (affinita' molto negativa) il conflitto resta possibile.
         if (!this.level().isClientSide() && source.getEntity() instanceof NpcEntity attacker
-                && isAlly(attacker)) {
+                && isAlly(attacker)
+                && attacker.affinity.get(this.getUUID()) > -40f) {
             this.setLastHurtByMob(null);
             attacker.combatThreatId = null;
             long now = this.level().getGameTime();
