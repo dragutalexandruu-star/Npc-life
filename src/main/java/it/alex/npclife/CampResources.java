@@ -27,7 +27,7 @@ public final class CampResources {
     private CampResources() {}
 
     private static final int SCAN_RADIUS = 24;
-    private static final int SEED_MIN_DIST = 6;
+    private static final int SEED_MIN_DIST = 9;
     private static final int SEED_MAX_DIST = 14;
     private static final int MAX_SEEDED_BLOCKS = 28;
 
@@ -65,9 +65,9 @@ public final class CampResources {
         if (c.stone == 0 || c.coal == 0 || c.iron == 0) {
             seedOutcrop(level, center, budget, c);
         }
-        if (c.water == 0) {
-            seedPond(level, center, budget);
-        }
+        // Niente pozze aperte seminate (playtest: trappola senza senso).
+        // L'acqua del campo e' contenuta (calderone nel recinto); il sito
+        // viene scelto vicino ad acqua vera dal punteggio risorse.
         int seeded = MAX_SEEDED_BLOCKS - budget[0];
         if (seeded > 0) {
             NpcLifeMod.LOGGER.info(
@@ -173,33 +173,4 @@ public final class CampResources {
         }
     }
 
-    /** Minuscolo stagno 2×2 solo su prato piatto libero: acqua per campi futuri. */
-    private static void seedPond(ServerLevel level, BlockPos center, int[] budget) {
-        for (int attempt = 0; attempt < 40 && budget[0] >= 4; attempt++) {
-            BlockPos base = seedSpot(level, center, attempt + 29);
-            if (base == null) continue;
-            boolean ok = true;
-            for (int dx = 0; dx <= 1 && ok; dx++) {
-                for (int dz = 0; dz <= 1; dz++) {
-                    BlockPos p = base.offset(dx, 0, dz);
-                    if (!level.hasChunk(p.getX() >> 4, p.getZ() >> 4)
-                            || !level.getBlockState(p).isAir()
-                            || !level.getBlockState(p.below()).is(Blocks.GRASS_BLOCK)) {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if (!ok) continue;
-            for (int dx = 0; dx <= 1; dx++) {
-                for (int dz = 0; dz <= 1; dz++) {
-                    BlockPos p = base.offset(dx, 0, dz);
-                    level.setBlock(p.below(), Blocks.DIRT.defaultBlockState(), 3);
-                    level.setBlock(p, Blocks.WATER.defaultBlockState(), 3);
-                    budget[0]--;
-                }
-            }
-            return;
-        }
-    }
 }

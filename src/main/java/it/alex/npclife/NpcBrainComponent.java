@@ -109,6 +109,13 @@ final class NpcBrainComponent {
         return lastGoal;
     }
 
+    /** Reward/punishment leggero: esito vero -> valore azione+contesto, con decadimento. */
+    void recordOutcome(String action, String context, boolean success, double magnitude) {
+        memory.recordOutcome(action, context, "survival", success,
+                Math.max(0.05, Math.min(1.0, magnitude)),
+                ExperienceMemory.LearningMode.PRACTICE, 60, false, false);
+    }
+
     void recordDanger(BlockPos pos, double severity) {
         if (pos != null) memory.recordDanger(pos.getX(), pos.getY(), pos.getZ(), severity, "", 0, true);
     }

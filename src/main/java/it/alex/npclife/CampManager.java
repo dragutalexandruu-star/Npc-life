@@ -1434,43 +1434,124 @@ public final class CampManager {
                 || state.is(Blocks.NETHER_BRICKS) || state.is(Blocks.SMOOTH_STONE);
     }
 
+    /** Quota superficie a una colonna (solo chunk caricati), o -1. */
+    private static int groundY(ServerLevel level, int x, int z) {
+        if (!level.hasChunk(x >> 4, z >> 4)) return -1;
+        return level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+    }
+
+    private static void placeAtGround(ServerLevel level, BlockPos center, int dx, int dz,
+                                      net.minecraft.world.level.block.state.BlockState state) {
+        int y = groundY(level, center.getX() + dx, center.getZ() + dz);
+        if (y < 0 || Math.abs(y - center.getY()) > 3) return;
+        placeIfAir(level, new BlockPos(center.getX() + dx, y, center.getZ() + dz), state);
+    }
+
     /**
-     * Accampamento appena cominciato: falò, tronchi-sedile, piccola tenda,
-     * tavolo da lavoro, cassa, lanterna. Solo su aria libera, niente distruzione.
+     * Accampamento appena cominciato ma vero (playtest: prima era arredo):
+     * falo' centrale con anello di sedili a distanza di sicurezza, rifugio
+     * chiuso a nord con tetto, letti, cassa e luce; recinto completo con
+     * cancello a sud; tavolo, calderone d'acqua contenuta, sentiero.
+     * Solo aria libera su terreno naturale: niente distruzione, niente
+     * costruzioni del giocatore toccate. Resta un campo, non un villaggio.
      */
     private static void buildSmallCamp(ServerLevel level, BlockPos center) {
         placeIfAir(level, center, Blocks.CAMPFIRE.defaultBlockState());
-        placeIfAir(level, center.offset(2, 0, 0), Blocks.OAK_LOG.defaultBlockState());
-        placeIfAir(level, center.offset(-2, 0, 0), Blocks.OAK_LOG.defaultBlockState());
-        placeIfAir(level, center.offset(0, 0, 2), Blocks.OAK_LOG.defaultBlockState());
-        placeIfAir(level, center.offset(3, 0, 2), Blocks.CRAFTING_TABLE.defaultBlockState());
-        placeIfAir(level, center.offset(3, 0, -2), Blocks.CHEST.defaultBlockState());
-        placeIfAir(level, center.offset(-3, 0, 2), Blocks.OAK_FENCE.defaultBlockState());
-        placeIfAir(level, center.offset(-3, 1, 2), Blocks.LANTERN.defaultBlockState());
-        // Tenda semplice: 4 pali + tetto di lana bianca 3x3 a 2 blocchi d'altezza.
-        BlockPos tent = center.offset(0, 0, -4);
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                placeIfAir(level, tent.offset(dx, 2, dz), Blocks.WHITE_WOOL.defaultBlockState());
+        // Sedili-tronco a 2 blocchi dal fuoco: anello di sicurezza visibile.
+        placeAtGround(level, center, 2, 0, Blocks.OAK_LOG.defaultBlockState());
+        placeAtGround(level, center, -2, 0, Blocks.OAK_LOG.defaultBlockState());
+        placeAtGround(level, center, 0, 2, Blocks.OAK_LOG.defaultBlockState());
+        placeAtGround(level, center, 0, -2, Blocks.OAK_LOG.defaultBlockState());
+        // Rifugio chiuso a nord (z=-6..-4): muri assi/lana, tetto, porta aperta a sud.
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -6; dz <= -4; dz++) {
+                boolean wall = dx == -2 || dx == 2 || dz == -6;
+                boolean door = dz == -4 && dx == 0;
+                if (wall && !door) {
+                    placeAtGround(level, center, dx, dz, Blocks.OAK_PLANKS.defaultBlockState());
+                    int y = groundY(level, center.getX() + dx, center.getZ() + dz);
+                    if (y >= 0) placeIfAir(level,
+                            new BlockPos(center.getX() + dx, y + 1, center.getZ() + dz),
+                            Blocks.WHITE_WOOL.defaultBlockState());
+                }
+                int y = groundY(level, center.getX() + dx, center.getZ() + dz);
+                if (y >= 0) placeIfAir(level,
+                        new BlockPos(center.getX() + dx, y + 2, center.getZ() + dz),
+                        Blocks.OAK_SLAB.defaultBlockState());
             }
         }
-        placeIfAir(level, tent.offset(-1, 0, -1), Blocks.OAK_FENCE.defaultBlockState());
-        placeIfAir(level, tent.offset(1, 0, -1), Blocks.OAK_FENCE.defaultBlockState());
-        placeIfAir(level, tent.offset(-1, 1, -1), Blocks.OAK_FENCE.defaultBlockState());
-        placeIfAir(level, tent.offset(1, 1, -1), Blocks.OAK_FENCE.defaultBlockState());
-        placeIfAir(level, tent, Blocks.HAY_BLOCK.defaultBlockState());
-        // Garanzia risorse essenziali vicino al campo (regola Alex):
-        // erbe/cibo/legno/minerali/acqua seminati se mancano, limiti in CampResources.
+        // Porta vera apribile dagli NPC (pathfinding porte gia' attivo).
+        int doorY = groundY(level, center.getX(), center.getZ() - 4);
+        if (doorY >= 0) {
+            placeIfAir(level, new BlockPos(center.getX(), doorY, center.getZ() - 4),
+                    Blocks.OAK_DOOR.defaultBlockState()
+                            .setValue(net.minecraft.world.level.block.DoorBlock.HALF,
+                                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER));
+            placeIfAir(level, new BlockPos(center.getX(), doorY + 1, center.getZ() - 4),
+                    Blocks.OAK_DOOR.defaultBlockState()
+                            .setValue(net.minecraft.world.level.block.DoorBlock.HALF,
+                                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER));
+        }
+        // Letti veri (piede+testa) per i fondatori, giaciglio extra, cassa.
+        placeBed(level, center, -1, -5);
+        placeBed(level, center, 1, -5);
+        placeAtGround(level, center, -1, -4, Blocks.HAY_BLOCK.defaultBlockState());
+        placeAtGround(level, center, 2, -4, Blocks.CHEST.defaultBlockState());
+        placeAtGround(level, center, 3, 2, Blocks.CRAFTING_TABLE.defaultBlockState());
+        placeAtGround(level, center, 3, -2, Blocks.CAULDRON.defaultBlockState());
+        placeAtGround(level, center, -3, 2, Blocks.OAK_FENCE.defaultBlockState());
+        int ly = groundY(level, center.getX() - 3, center.getZ() + 2);
+        if (ly >= 0) placeIfAir(level, new BlockPos(center.getX() - 3, ly + 1, center.getZ() + 2),
+                Blocks.LANTERN.defaultBlockState());
+        placeAtGround(level, center, 3, -3, Blocks.OAK_FENCE.defaultBlockState());
+        int ly2 = groundY(level, center.getX() + 3, center.getZ() - 3);
+        if (ly2 >= 0) placeIfAir(level, new BlockPos(center.getX() + 3, ly2 + 1, center.getZ() - 3),
+                Blocks.LANTERN.defaultBlockState());
+        // Recinto completo raggio 7 con cancello a sud: difendibile, leggibile.
+        for (int d = -7; d <= 7; d++) {
+            placeAtGround(level, center, d, -7, Blocks.OAK_FENCE.defaultBlockState());
+            if (d != 0) placeAtGround(level, center, d, 7, Blocks.OAK_FENCE.defaultBlockState());
+            else placeAtGround(level, center, d, 7, Blocks.OAK_FENCE_GATE.defaultBlockState());
+            placeAtGround(level, center, -7, d, Blocks.OAK_FENCE.defaultBlockState());
+            placeAtGround(level, center, 7, d, Blocks.OAK_FENCE.defaultBlockState());
+        }
         CampResources.ensureEssentialResources(level, center);
-        // Piccola radura battuta intorno al falò (solo erba -> sentiero).
+        // Sentiero calpestato: anello intorno al falo' e via verso il cancello.
         for (int dx = -2; dx <= 2; dx++) {
             for (int dz = -2; dz <= 2; dz++) {
+                if (dx == 0 && dz == 0) continue;
                 BlockPos ground = center.offset(dx, -1, dz);
-                if (level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
+                if (level.hasChunkAt(ground) && level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
                     level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
                 }
             }
         }
+        for (int dz = 3; dz <= 7; dz++) {
+            int y = groundY(level, center.getX(), center.getZ() + dz);
+            if (y < 0) continue;
+            BlockPos ground = new BlockPos(center.getX(), y - 1, center.getZ() + dz);
+            if (level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
+                level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
+            }
+        }
+    }
+
+    private static void placeBed(ServerLevel level, BlockPos center, int dx, int dz) {
+        int y = groundY(level, center.getX() + dx, center.getZ() + dz);
+        if (y < 0) return;
+        // Testa a nord, piede a sud: letto vanilla completo.
+        placeIfAir(level, new BlockPos(center.getX() + dx, y, center.getZ() + dz - 1),
+                Blocks.WHITE_BED.defaultBlockState()
+                        .setValue(net.minecraft.world.level.block.BedBlock.PART,
+                                net.minecraft.world.level.block.state.properties.BedPart.HEAD)
+                        .setValue(net.minecraft.world.level.block.BedBlock.FACING,
+                                net.minecraft.core.Direction.SOUTH));
+        placeIfAir(level, new BlockPos(center.getX() + dx, y, center.getZ() + dz),
+                Blocks.WHITE_BED.defaultBlockState()
+                        .setValue(net.minecraft.world.level.block.BedBlock.PART,
+                                net.minecraft.world.level.block.state.properties.BedPart.FOOT)
+                        .setValue(net.minecraft.world.level.block.BedBlock.FACING,
+                                net.minecraft.core.Direction.SOUTH));
     }
 
     private static void spawnCampNpcs(ServerLevel level, BlockPos center, boolean pregenerated) {
