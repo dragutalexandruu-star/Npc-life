@@ -121,14 +121,7 @@ public final class CampManager {
     private static long pregenLastSlowHandlerLogTick = 0;
     private static long pregenFreeDiskMb = -1;
     private static boolean hardwareMessageSent = false;
-    // Watchdog / auto-degradazione (pregen + area attiva).
-    private static long watchdogLastTickNanos = 0;
-    private static double tickPeriodEmaMs = 50.0;
-    private static double memoryUsedRatio = 0;
-    private static long memoryFreeMb = Long.MAX_VALUE;
-    private static long memoryCriticalTicks = 0;
-    private static int watchdogLevel = 0;
-    private static long watchdogLastLogTick = 0;
+    // Watchdog: estratto in ServerWatchdog (reset a SERVER_STARTING).
 
     /** Candidato campo pre-generato in costruzione (uno alla volta). */
     private static final class PregenCandidate {
@@ -186,10 +179,9 @@ public final class CampManager {
             pregenLastDiskCheckTick = 0;
             pregenFreeDiskMb = -1;
             hardwareMessageSent = false;
-            watchdogLastTickNanos = 0;
-            tickPeriodEmaMs = 50.0;
-            memoryCriticalTicks = 0;
-            watchdogLevel = 0;
+            ServerWatchdog.reset();
+            pregenLastSlowHandlerLogTick = 0;
+            lastPregenBossbarName = null;
         });
         // Primo player: riassunto hardware/preset in chat (solo locale).
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
@@ -228,7 +220,7 @@ public final class CampManager {
 
     private static void onServerTick(MinecraftServer server) {
         tickCounter++;
-        sampleWatchdog();
+        ServerWatchdog.sample(tickCounter);
         ServerLevel overworld = server.overworld();
 
         // Pre-generazione progressiva: polling leggero ogni tick (un solo
@@ -507,7 +499,7 @@ public final class CampManager {
         }
 
         // Budget in tempo reale attivo (watchdog in cooldown duro escluso).
-        boolean watchdogCooldown = watchdogLevel >= 2;
+        boolean watchdogCooldown = ServerWatchdog.level() >= 2;
         if (!watchdogCooldown) {
             long now = System.nanoTime();
             if (pregenLastActiveNanos > 0) {
@@ -624,7 +616,7 @@ public final class CampManager {
                 candidate.pendingChunk = null;
                 candidate.nextChunkIndex++;
                 recordPregenCompletion(pending);
-                pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
+                pregenNextChunkTick = tickCounter + ServerWatchdog.effectivePregenIntervalTicks();
                 if (!candidate.centerChecked) {
                     candidate.centerChecked = true;
                     // Controllo precoce sul solo chunk centrale: oceano/montagna/
@@ -691,7 +683,7 @@ public final class CampManager {
                 NpcLifeMod.LOGGER.debug("NPC Life pregen: timeout chunk {} {}, saltato", cx, cz);
             }
         }
-        int concurrency = effectivePregenConcurrency();
+        int concurrency = ServerWatchdog.effectivePregenConcurrency();
         boolean queueExhausted = false;
         while (pregenInFlight.size() < concurrency && tickCounter >= pregenNextChunkTick) {
             if (registry.pregenChunksRequested() >= NpcLifeConfig.pregenMaxTotalChunks) break;
@@ -720,7 +712,7 @@ public final class CampManager {
             level.getChunkSource().addRegionTicket(PREGEN_TICKET, next, 0, next);
             pregenInFlight.put(ChunkPos.asLong(next.x, next.z), tickCounter);
             pregenDoneThisRun.add(ChunkPos.asLong(next.x, next.z));
-            pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
+            pregenNextChunkTick = tickCounter + ServerWatchdog.effectivePregenIntervalTicks();
         }
         return queueExhausted && pregenInFlight.isEmpty();
     }
@@ -870,68 +862,6 @@ public final class CampManager {
     // ---------- Watchdog, pacing adattivo, disco/memoria ----------
 
     /**
-     * Campiona periodo tick (EMA) e memoria: livello 0 normale,
-     * 1 rallenta (pacing x4, 1 chunk in volo, area attiva dimezzata),
-     * 2 cooldown (niente nuove richieste pregen, area attiva minima).
-     * Il periodo tick include l'attesa per i 20 TPS: ~50ms = sano,
-     * sopra 60/90ms il server e' sotto pressione vera.
-     */
-    private static void sampleWatchdog() {
-        long now = System.nanoTime();
-        if (watchdogLastTickNanos > 0) {
-            double periodMs = Math.min(250.0, (now - watchdogLastTickNanos) / 1_000_000.0);
-            if (periodMs > 0 && periodMs < 5000) {
-                tickPeriodEmaMs = tickPeriodEmaMs * 0.95 + periodMs * 0.05;
-            }
-        }
-        watchdogLastTickNanos = now;
-        if (tickCounter % 20 == 0) {
-            Runtime runtime = Runtime.getRuntime();
-            long max = runtime.maxMemory();
-            long used = runtime.totalMemory() - runtime.freeMemory();
-            memoryUsedRatio = max > 0 ? (double) used / (double) max : 0;
-            memoryFreeMb = Math.max(0, (max - used) / (1024 * 1024));
-            if (memoryUsedRatio > 0.97) memoryCriticalTicks += 20;
-            else memoryCriticalTicks = 0;
-        }
-        int level = 0;
-        if (tickPeriodEmaMs > 60 || memoryUsedRatio > 0.88) level = 1;
-        if (tickPeriodEmaMs > 90 || memoryUsedRatio > 0.95
-                || (memoryFreeMb < 64 && memoryUsedRatio > 0.90)) level = 2;
-        if (level != watchdogLevel) {
-            watchdogLevel = level;
-            if (tickCounter - watchdogLastLogTick > 600) {
-                watchdogLastLogTick = tickCounter;
-                NpcLifeMod.LOGGER.info("NPC Life watchdog: livello {} (periodo tick ~{} ms, "
-                                + "memoria {}% usata, {} MB liberi): {}",
-                        level, String.format(Locale.ROOT, "%.0f", tickPeriodEmaMs),
-                        Math.round(memoryUsedRatio * 100), memoryFreeMb,
-                        level == 0 ? "ritmo normale"
-                                : level == 1 ? "rallento pregen e area attiva"
-                                : "pausa richieste pregen, area attiva minima");
-            }
-        }
-    }
-
-    /** Intervallo adattivo tra nuove richieste chunk (tick). */
-    private static int effectivePregenIntervalTicks() {
-        int base = NpcLifeConfig.pregenChunkIntervalTicks;
-        return switch (watchdogLevel) {
-            case 1 -> Math.min(400, base * 4);
-            case 2 -> Math.min(1200, base * 20);
-            default -> Math.max(2, base); // ritmo sano = valore config, mai 10x piu veloce
-        };
-    }
-
-    private static int effectivePregenConcurrency() {
-        return switch (watchdogLevel) {
-            case 1 -> 1;
-            case 2 -> 0;
-            default -> NpcLifeConfig.pregenMaxConcurrentChunks;
-        };
-    }
-
-    /**
      * Controllo disco (volume del mondo) e memoria critica sostenuta.
      * Ritorna false se la sessione va messa in pausa persistita
      * (disco sotto soglia o memoria critica da >30s): si riparte solo
@@ -940,10 +870,10 @@ public final class CampManager {
      */
     private static boolean checkPregenDiskAndMemory(MinecraftServer server, ServerLevel level,
                                                     CampRegistry registry) {
-        if (memoryCriticalTicks > 600) {
+        if (ServerWatchdog.memoryCriticalTicks() > 600) {
             registry.setPregenPaused(true);
             announcePregen(server, "Pre-generazione messa in PAUSA dal watchdog: memoria quasi "
-                    + "esaurita (" + Math.round(memoryUsedRatio * 100) + "% usata). "
+                    + "esaurita (" + Math.round(ServerWatchdog.memoryUsedRatio() * 100) + "% usata). "
                     + "Mondo giocabile con quanto generato; libera RAM/assegna piu' memoria "
                     + "a Minecraft, poi /npc pregen resume.");
             savePregenState(level);
@@ -1169,9 +1099,9 @@ public final class CampManager {
                 registry.pregenChunksRequested(), NpcLifeConfig.pregenMaxTotalChunks,
                 diskEstimateText(registry.pregenChunksRequested()),
                 pregenChunksPerMinute(), projectedRadius, projectedRadius * 16,
-                tickPeriodEmaMs, Math.round(memoryUsedRatio * 100),
+                ServerWatchdog.tickPeriodEmaMs(), Math.round(ServerWatchdog.memoryUsedRatio() * 100),
                 pregenFreeDiskMb >= 0 ? pregenFreeDiskMb + " MB" : "ignoto",
-                watchdogLevel, NpcLifeConfig.resolvedHardwarePreset);
+                ServerWatchdog.level(), NpcLifeConfig.resolvedHardwarePreset);
     }
 
     /** /npc pregen stop: interrompe sempre, stato persistito in pausa. */
@@ -1220,7 +1150,7 @@ public final class CampManager {
         pregenDiskWarned = false;
         pregenLastDiskCheckTick = tickCounter - 600;
         pregenFreeDiskMb = -1;
-        memoryCriticalTicks = 0;
+        ServerWatchdog.clearMemoryCritical();
         savePregenState(level);
         String message = "Pre-generazione ripresa dalla fase "
                 + pregenPhaseName(registry.pregenPhase())
@@ -1351,7 +1281,7 @@ public final class CampManager {
         CultureService.onCampFounded(level, camp); // cultura anche pre-scoperta
         releasePregenTickets(level, candidate);
         pregenCandidate = null;
-        pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
+        pregenNextChunkTick = tickCounter + ServerWatchdog.effectivePregenIntervalTicks();
         NpcLifeMod.LOGGER.info("NPC Life pregen: campo {}/{} fondato a {} {} {} "
                         + "(non scoperto: vita lenta a rotazione, ritmo x{})",
                 registry.pregeneratedCount(), NpcLifeConfig.pregenCamps,
@@ -1363,7 +1293,7 @@ public final class CampManager {
         if (candidate == null) return;
         releasePregenTickets(level, candidate);
         pregenCandidate = null;
-        pregenNextChunkTick = tickCounter + effectivePregenIntervalTicks();
+        pregenNextChunkTick = tickCounter + ServerWatchdog.effectivePregenIntervalTicks();
         NpcLifeMod.LOGGER.info("NPC Life pregen: candidato a {} {} abbandonato ({})",
                 candidate.centerX, candidate.centerZ, reason);
     }
@@ -1635,8 +1565,8 @@ public final class CampManager {
         // Auto-degradazione watchdog: MSPT/memoria sotto pressione ->
         // area attiva ridotta (mai sotto un campo intero da 9 chunk se
         // il budget config lo permetteva), rotazione pre-scoperta ferma.
-        int effectiveMaxCamps = watchdogLevel >= 2 ? 1 : NpcLifeConfig.activeAreaMaxCamps;
-        int effectiveMaxChunks = switch (watchdogLevel) {
+        int effectiveMaxCamps = ServerWatchdog.level() >= 2 ? 1 : NpcLifeConfig.activeAreaMaxCamps;
+        int effectiveMaxChunks = switch (ServerWatchdog.level()) {
             case 1 -> Math.min(NpcLifeConfig.activeAreaMaxChunks,
                     Math.max(9, NpcLifeConfig.activeAreaMaxChunks / 2));
             case 2 -> Math.min(NpcLifeConfig.activeAreaMaxChunks, 9);
@@ -1686,7 +1616,7 @@ public final class CampManager {
                 CampRegistry.Camp rotating = undiscovered.get(slot);
                 Set<Long> coverage = coverageChunks(rotating.center,
                         NpcLifeConfig.activeAreaRadiusBlocks);
-                if (watchdogLevel < 2 && desired.size() + coverage.size() <= effectiveMaxChunks) {
+                if (ServerWatchdog.level() < 2 && desired.size() + coverage.size() <= effectiveMaxChunks) {
                     selectedPregen = rotating;
                     selected.add(rotating);
                     desired.addAll(coverage);
@@ -1736,7 +1666,7 @@ public final class CampManager {
             }
         }
         String key = selectedDiscovered.stream().map(camp -> camp.center.toShortString()).toList()
-                + "|" + enabled + "|" + playersOnline + "|watchdog" + watchdogLevel;
+                + "|" + enabled + "|" + playersOnline + "|watchdog" + ServerWatchdog.level();
         if (!key.equals(lastActiveAreaKey)) {
             lastActiveAreaKey = key;
             if (selectedDiscovered.isEmpty()) {
