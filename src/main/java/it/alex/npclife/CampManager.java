@@ -1503,13 +1503,9 @@ public final class CampManager {
             int cy = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x + c[0], z + c[1]);
             if (Math.abs(cy - y) > 5) return null; // oltre: pendenza estrema
         }
-        if (requireNeighborChunks) {
-            // Footprint recinto +-7: i chunk degli angoli devono essere
-            // caricati, altrimenti la costruzione morirebbe a meta' piano.
-            for (int[] c : new int[][]{{-8, -8}, {8, -8}, {-8, 8}, {8, 8}}) {
-                if (!level.hasChunk((x + c[0]) >> 4, (z + c[1]) >> 4)) return null;
-            }
-        }
+        // Niente requisito chunk footprint qui: il comando esplicito li
+        // carica prima di costruire (ensureFootprintChunksLoaded), la
+        // fondazione naturale prova il candidato successivo se mancano.
         if (hasArtificialNear(level, pos, exemptCenter)) return null;
         return pos;
     }
