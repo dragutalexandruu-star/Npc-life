@@ -102,9 +102,9 @@ final class NpcBrainComponent {
                 .socialGain(0.75).routine(s.evening() ? 0.8 : 0.25).build());
 
         DecisionEngine.Decision decision = engine.decide(ctx, candidates);
-        if (decision != null && decision.candidate() != null) {
-            lastGoal = decision.candidate().kind();
-            lastGoalId = decision.candidate().id();
+        if (decision != null && decision.chosen() != null) {
+            lastGoal = decision.chosen().kind();
+            lastGoalId = decision.chosen().id();
         }
         return lastGoal;
     }
