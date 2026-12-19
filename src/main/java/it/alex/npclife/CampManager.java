@@ -1622,7 +1622,6 @@ public final class CampManager {
 
     /** Quota superficie a una colonna (solo chunk caricati), o -1. */
     private static int groundY(ServerLevel level, int x, int z) {
-        if (!chunkPresent(level, x >> 4, z >> 4)) return -1;
         return level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
     }
 
@@ -1982,9 +1981,6 @@ public final class CampManager {
     /** Pianifica un blocco struttura: cella aria o pianta sostituibile, mai altro. */
     private static boolean planStructure(ServerLevel level, CampPlan plan,
                                          BlockPos pos, BlockState state) {
-        if (!chunkPresent(level, pos.getX() >> 4, pos.getZ() >> 4)) {
-            return plan.fail("chunk struttura non caricato a " + pos.toShortString());
-        }
         if (!plan.plannedCells.add(pos.immutable())) {
             return plan.fail("cella pianificata due volte a " + pos.toShortString());
         }
