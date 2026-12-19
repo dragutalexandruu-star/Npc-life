@@ -2,6 +2,9 @@ package it.alex.npclife.client;
 
 import it.alex.npclife.NpcEntity;
 import it.alex.npclife.NpcLifeMod;
+import it.alex.npclife.items.NpcLifeItems;
+import net.fabricmc.fabric.api.blockrenderlayer.v1.BlockRenderLayerMap;
+import net.minecraft.client.renderer.RenderType;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
 import net.minecraft.client.model.HumanoidModel;
@@ -16,6 +19,8 @@ public class NpcLifeClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         EntityRendererRegistry.register(NpcLifeMod.NPC, NpcRenderer::new);
+        // Erba medicinale: modello cross con alpha, serve cutout o sfondo nero.
+        BlockRenderLayerMap.INSTANCE.putBlock(NpcLifeItems.MEDICINAL_HERB_BLOCK, RenderType.cutout());
     }
 
     static class NpcRenderer extends MobRenderer<NpcEntity, NpcModel<NpcEntity>> {

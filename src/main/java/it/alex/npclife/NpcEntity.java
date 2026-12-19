@@ -1,6 +1,11 @@
 package it.alex.npclife;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.entity.monster.AbstractSkeleton;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -60,7 +65,10 @@ import net.minecraft.world.phys.AABB;
 
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import it.alex.npclife.culture.CultureService;
@@ -128,7 +136,24 @@ public class NpcEntity extends PathfinderMob {
     private BlockPos mineTarget = null;
     private String mineKind = null;
     private long mineStartTick = 0;
-    private int mineProgress = 0;
+    private double mineProgress = 0;
+    private BlockPos mineStandPos = null;   // cella in piedi validata (LOS+path)
+    private long lastMineTick = -1;
+    private long mineStuckSince = -1;
+    private long mineActiveTicks = 0;       // solo tick in tickMining: notte/fuga non consumano timeout
+    private final Map<BlockPos, Long> mineBlacklist = new HashMap<>(); // transiente
+    // Difesa giro1 (transienti): minaccia attiva, strafe, riparo, allarme
+    private UUID combatThreatId = null;
+    private long combatUntilTick = 0;
+    private long nextReflexTick = 0;
+    private int strafeSign = 1;
+    private long nextStrafeFlipTick = 0;
+    private boolean threatWasDrawing = false;
+    private BlockPos shelterPos = null;
+    private UUID shelterThreatId = null;
+    private long shelterUntilTick = 0;
+    private long alertCooldownTick = 0;
+    private long nextMeleeTick = 0;
     private long pendingCollectUntilTick = 0; // aspetta che il pickup delay dei drop scada
     private long nextHungerTick = 0;          // fame lenta nel tempo (persistito)
     private long lastTradeTick = -100000;     // cooldown scambio v1 con smeraldi
@@ -632,7 +657,11 @@ public class NpcEntity extends PathfinderMob {
                 case "mercante" -> Items.WOODEN_SWORD;
                 default -> Items.WOODEN_PICKAXE;
             };
-            setEquipmentPreserving(EquipmentSlot.MAINHAND, new ItemStack(tool));
+            // Tutti i fondatori adulti con un'arma vera in mano (playtest:
+            // raccoglitore/esploratore nascevano disarmati); attrezzo in zaino.
+            addOrDrop(new ItemStack(tool));
+            setEquipmentPreserving(EquipmentSlot.MAINHAND,
+                    new ItemStack(tool == Items.WOODEN_AXE ? Items.WOODEN_AXE : Items.WOODEN_SWORD));
             addOrDrop(new ItemStack(Items.BREAD, 3));
             addOrDrop(new ItemStack(Items.OAK_PLANKS, 8));
         }
@@ -855,6 +884,19 @@ public class NpcEntity extends PathfinderMob {
         return ok;
     }
 
+    /** Waypoint urgente (strafe): salta i guard anti-ricalcolo, throttle del chiamante. */
+    private boolean navigateToForced(double x, double y, double z, double speed) {
+        double adjusted = adjustedSpeed(speed, true);
+        boolean ok = this.getNavigation().moveTo(x, y, z, adjusted);
+        navTargetPos = new Vec3(x, y, z);
+        navTargetEntityId = null;
+        navEntityPosAtIssue = null;
+        navTargetSpeed = adjusted;
+        lastNavIssueTick = this.level().getGameTime();
+        navBackoffUntilTick = lastNavIssueTick + 30;
+        return ok;
+    }
+
     /** Ferma la navigazione e dimentica la meta: la prossima richiesta
      *  ricalcola davvero (niente backoff su una meta abbandonata). */
     private void stopNavigation() {
@@ -1022,6 +1064,13 @@ public class NpcEntity extends PathfinderMob {
         // LOD comportamentale: vicino al player AI completa; lontano (es. campo
         // in forceload) pensiero raro e azioni semplici, ma vita vera e graduale.
         // Niente catch-up: se i chunk sono scaricati, la vita e' in pausa (come vanilla).
+        // Riflesso difesa: solo in combattimento attivo vicino al player,
+        // 5 volte/s: strafe anti-arciere/scudo tra un think e l'altro.
+        if (combatThreatId != null && now < combatUntilTick && now >= nextReflexTick
+                && level.getNearestPlayer(this, NpcLifeConfig.lodFarDistance) != null) {
+            nextReflexTick = now + 4;
+            tickCombatReflex(level, now);
+        }
         if (now < nextThinkTick) return;
         ensureIdentity(); // nome/mestiere casuale/kit se mancanti (idempotente)
         refreshLifeSpeedFactor(level); // lento solo in campo pre-generato ignoto
@@ -1052,14 +1101,14 @@ public class NpcEntity extends PathfinderMob {
                 brainDayTime >= 11000 && brainDayTime < 13000);
 
         if (migrating) {
+            if (tickCombat(level, now)) return; // difesa prima del cibo
             if (tryEat(now)) return;
-            if (tickCombat(level, now)) return; // anche in viaggio: mangia e si difende/fugge
             tickMigration(level, now);
             return;
         }
         if (isCaravanTravelling()) {
+            if (tickCombat(level, now)) return;
             if (tryEat(now)) return;
-            if (tickCombat(level, now)) return; // in viaggio con lo zaino: mangia e si difende
             tickCaravan(level, now);
             return;
         }
@@ -1070,8 +1119,8 @@ public class NpcEntity extends PathfinderMob {
         boolean evening = dayTime >= 11000 && dayTime < 13000;
 
         if (night || evening) {
-            if (tryEat(now)) return;
             if (tickCombat(level, now)) return; // mai indifeso di notte; minori/creeper = fuga
+            if (tryEat(now)) return;
         }
         if (night) {
             // Notte: torna a casa e riposa
@@ -1119,8 +1168,8 @@ public class NpcEntity extends PathfinderMob {
 
         // Bisogni player-like prima del lavoro: mangiare, difendersi, craftare.
         if (!far) {
-            if (tryEat(now)) return;
             if (tickCombat(level, now)) return;
+            if (tryEat(now)) return;
             maybeCraftAndEquip(level, now);
             collectNearbyDrops(level);
             // Se sta minando un blocco, continua finche' non lo rompe (azione vera).
@@ -1607,10 +1656,161 @@ public class NpcEntity extends PathfinderMob {
         }
     }
 
+    /** Miglior arma posseduta (mano o inventario); la equipaggia se serve. Tier 0 = nessuna. */
+    private int equipBestWeapon() {
+        Item[] tiers = {Items.DIAMOND_SWORD, Items.IRON_SWORD, Items.DIAMOND_AXE,
+                Items.STONE_SWORD, Items.IRON_AXE, Items.WOODEN_SWORD,
+                Items.STONE_AXE, Items.WOODEN_AXE};
+        for (int i = 0; i < tiers.length; i++) {
+            if (this.getMainHandItem().is(tiers[i])) return tiers.length - i;
+            if (equipFromInventory(EquipmentSlot.MAINHAND, tiers[i])) return tiers.length - i;
+        }
+        return 0;
+    }
+
+    private boolean hasShieldReady() {
+        if (this.getItemBySlot(EquipmentSlot.OFFHAND).is(Items.SHIELD)) return true;
+        return equipFromInventory(EquipmentSlot.OFFHAND, Items.SHIELD);
+    }
+
+    /** LOS vera tra due punti (collider): il test che conta contro le frecce. */
+    private boolean losClear(ServerLevel level, Vec3 from, Vec3 to) {
+        BlockHitResult hit = level.clip(new ClipContext(from, to,
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
+        return hit.getType() == BlockHitResult.Type.MISS;
+    }
+
+    /** Riparo: candidato raggiungibile fuori LOS della minaccia, luce, verso casa. Cache 100 tick. */
+    private BlockPos findShelter(ServerLevel level, Monster threat, long now) {
+        if (shelterPos != null && now < shelterUntilTick
+                && threat.getUUID().equals(shelterThreatId)) return shelterPos;
+        BlockPos bestPos = null;
+        double bestScore = -1e18;
+        List<BlockPos> candidates = new ArrayList<>();
+        BlockPos base = home != null ? home : this.blockPosition();
+        for (int r : new int[]{3, 6, 9}) {
+            for (int a = 0; a < 8; a++) {
+                int x = base.getX() + (int) Math.round(Math.cos(a * Math.PI / 4) * r);
+                int z = base.getZ() + (int) Math.round(Math.sin(a * Math.PI / 4) * r);
+                if (!chunkLoaded(level, x, z)) continue;
+                int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+                candidates.add(new BlockPos(x, y, z));
+            }
+        }
+        candidates.add(this.blockPosition());
+        for (BlockPos cand : candidates) {
+            if (!chunkLoaded(level, cand)) continue;
+            if (!level.getBlockState(cand).getCollisionShape(level, cand).isEmpty()) continue;
+            if (!level.getBlockState(cand.above()).getCollisionShape(level, cand.above()).isEmpty()) continue;
+            if (level.getBlockState(cand.below()).getCollisionShape(level, cand.below()).isEmpty()) continue;
+            boolean hidden = !losClear(level, threat.getEyePosition(),
+                    Vec3.atCenterOf(cand).add(0, 0.6, 0));
+            int light = level.getBrightness(LightLayer.BLOCK, cand);
+            double score = (hidden ? 100 : 0) + light * 2.0
+                    + Math.min(20, Math.sqrt(cand.distSqr(threat.blockPosition()))) * 1.5
+                    - Math.sqrt(cand.distSqr(this.blockPosition())) * 2.0
+                    - (home == null ? 0 : Math.sqrt(cand.distSqr(home)) * 0.5);
+            if (score > bestScore) { bestScore = score; bestPos = cand; }
+        }
+        shelterPos = bestPos;
+        shelterThreatId = threat.getUUID();
+        shelterUntilTick = now + 100;
+        return bestPos;
+    }
+
+    /** Va al riparo (o fugge pesando via-da-minaccia + verso casa). True se occupa il tick. */
+    private boolean shelterFrom(ServerLevel level, Monster threat, long now) {
+        BlockPos shelter = findShelter(level, threat, now);
+        if (shelter != null) {
+            if (this.blockPosition().distSqr(shelter) <= 2
+                    && !losClear(level, threat.getEyePosition(), this.getEyePosition())) {
+                stopNavigation(); // gia' nascosto: resta, mangia/cura qui
+                return false;
+            }
+            navigateTo(shelter.getX() + 0.5, shelter.getY(), shelter.getZ() + 0.5, 1.15, true);
+            return true;
+        }
+        fleeFrom(level, threat);
+        return true;
+    }
+
+    /** Allarme ai compagni del campo (max 1 ogni 100 tick): rivalutano da soli. */
+    private void raiseAlert(ServerLevel level, Monster threat, long now) {
+        if (now < alertCooldownTick) return;
+        alertCooldownTick = now + 100;
+        for (NpcEntity ally : campNpcs(level, 24)) {
+            if (ally == this || !ally.isAlive()) continue;
+            ally.nextCombatScanTick = 0;
+            ally.combatThreatId = threat.getUUID();
+            ally.combatUntilTick = now + 200;
+        }
+    }
+
+    @Override
+    public boolean hurt(DamageSource source, float amount) {
+        boolean ok = super.hurt(source, amount);
+        if (ok && !this.level().isClientSide() && source.getEntity() instanceof Monster m) {
+            ServerLevel level = (ServerLevel) this.level();
+            long now = level.getGameTime();
+            combatThreatId = m.getUUID();
+            combatUntilTick = now + 200;
+            nextCombatScanTick = 0;
+            if (eatFoodItem != null) finishEating(); // niente pasto in campo aperto sotto tiro
+            equipBestWeapon();
+            brain.recordDanger(m.blockPosition(), 0.85);
+            raiseAlert(level, m, now);
+        }
+        return ok;
+    }
+
+    /** Riflesso anti-arciere: strafe diagonale, inversione dopo il rilascio; scudo se carica. */
+    private void tickCombatReflex(ServerLevel level, long now) {
+        var e = level.getEntity(combatThreatId);
+        if (!(e instanceof Monster threat) || !threat.isAlive()
+                || this.distanceToSqr(threat) > 20 * 20) {
+            combatThreatId = null;
+            return;
+        }
+        if (!(threat instanceof AbstractSkeleton) || family.stage().isMinor()) return;
+        if (!losClear(level, threat.getEyePosition(), this.getEyePosition())) return;
+        double dist = Math.sqrt(this.distanceToSqr(threat));
+        if (dist < 3 || dist > 18) return;
+        boolean drawing = threat.isUsingItem();
+        if (threatWasDrawing && !drawing) { // freccia partita: cambia lato subito
+            strafeSign = -strafeSign;
+            nextStrafeFlipTick = now + 12 + this.random.nextInt(8);
+        }
+        threatWasDrawing = drawing;
+        if (drawing && hasShieldReady()) {
+            faceToward(threat.getX(), threat.getZ());
+            if (!this.isUsingItem()) this.startUsingItem(InteractionHand.OFFHAND);
+        } else if (this.isUsingItem() && this.getUsedItemHand() == InteractionHand.OFFHAND) {
+            this.stopUsingItem();
+        }
+        if (now >= nextStrafeFlipTick) {
+            strafeSign = -strafeSign;
+            nextStrafeFlipTick = now + 12 + this.random.nextInt(8);
+        }
+        Vec3 toThreat = threat.position().subtract(this.position());
+        double len = Math.max(0.1, Math.sqrt(toThreat.x * toThreat.x + toThreat.z * toThreat.z));
+        Vec3 fwd = new Vec3(toThreat.x / len, 0, toThreat.z / len);
+        Vec3 side = new Vec3(-fwd.z, 0, fwd.x).scale(strafeSign);
+        // Armato e in salute: avanza a zigzag; altrimenti arretra a zigzag verso riparo/casa.
+        boolean advance = equipBestWeapon() > 0 && this.getHealth() > 8
+                && family.stage().canFight && !family.stage().isMinor();
+        Vec3 wp = this.position().add(fwd.scale(advance ? 3.0 : -2.0)).add(side.scale(2.4));
+        int wx = (int) Math.floor(wp.x), wz = (int) Math.floor(wp.z);
+        if (!chunkLoaded(level, wx, wz)) return;
+        int wy = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, wx, wz);
+        if (Math.abs(wy - this.blockPosition().getY()) > 3) return; // niente burroni
+        if (!level.getFluidState(new BlockPos(wx, wy, wz)).isEmpty()) return;
+        navigateToForced(wx + 0.5, wy, wz + 0.5, 1.12);
+    }
+
     /**
-     * Difesa: combatte solo da adulto equipaggiato e in salute; minori,
-     * disarmati e chiunque davanti a un creeper fuggono (mai melee col creeper).
-     * Ritorna true se l'azione occupa il tick.
+     * Difesa giro1: niente provocazione di mostri di passaggio, arma vera
+     * dall'inventario, riparo con LOS invece del centro campo, strafe
+     * anti-arciere nel riflesso, allarme ai compagni, isteresi ritirata.
      */
     private boolean tickCombat(ServerLevel level, long now) {
         if (now < nextCombatScanTick) return false;
@@ -1618,60 +1818,90 @@ public class NpcEntity extends PathfinderMob {
         Monster hostile = null;
         Creeper creeper = null;
         double best = 16 * 16, bestCreeper = 10 * 10;
+        boolean targetingMe = false, targetingAlly = false;
+        int hostileCount = 0, rangedCount = 0;
         for (Monster m : level.getEntitiesOfClass(Monster.class, this.getBoundingBox().inflate(16))) {
             double d = this.distanceToSqr(m);
             if (d < best) { best = d; hostile = m; }
             if (m instanceof Creeper c && d < bestCreeper) { bestCreeper = d; creeper = c; }
+            if (m.getTarget() == this) targetingMe = true;
+            if (m.getTarget() instanceof NpcEntity || m.getTarget() instanceof Player) targetingAlly = true;
+            hostileCount++;
+            if (m instanceof AbstractSkeleton) rangedCount++;
         }
-        if (hostile == null) return false;
-        brain.recordDanger(this.blockPosition(), creeper != null ? 0.95 : 0.7);
+        if (hostile == null) { combatThreatId = null; return false; }
+        boolean relevant = targetingMe || targetingAlly || creeper != null
+                || (home != null && hostile.blockPosition().distSqr(home) <= 12 * 12
+                    && best <= 10 * 10 && this.hasLineOfSight(hostile));
+        if (!relevant) {
+            brain.recordDanger(hostile.blockPosition(), 0.4);
+            return shelterFrom(level, hostile, now); // monitora al riparo, niente inseguimento
+        }
+        brain.recordDanger(hostile.blockPosition(), creeper != null ? 0.95 : 0.7);
+        combatThreatId = hostile.getUUID();
+        combatUntilTick = now + 200;
+        raiseAlert(level, hostile, now);
         if (creeper != null) { fleeFrom(level, creeper); return true; }
-        ItemStack weapon = this.getMainHandItem();
-        boolean armed = weapon.is(Items.WOODEN_SWORD) || weapon.is(Items.STONE_SWORD)
-                || weapon.is(Items.IRON_SWORD) || weapon.is(Items.DIAMOND_SWORD)
-                || weapon.is(Items.WOODEN_AXE) || weapon.is(Items.STONE_AXE)
-                || weapon.is(Items.IRON_AXE) || weapon.is(Items.DIAMOND_AXE);
-        boolean brave = family.stage().canFight && !family.stage().isMinor()
-                && armed && this.getHealth() > 8 && foodLevel > 4;
+        int weaponTier = equipBestWeapon();
+        hasShieldReady();
+        boolean adult = family.stage().canFight && !family.stage().isMinor();
+        // Isteresi: ingaggia con vantaggio, disingaggia sotto 7 HP o troppi ranged.
+        boolean brave = adult && weaponTier > 0 && foodLevel > 4
+                && this.getHealth() > 7 && !(rangedCount >= 2 && hostileCount >= 3);
         if (!brave) {
-            // Minori da chi li accudisce, gli altri a casa/luce.
             NpcEntity caregiver = family.stage().isMinor() ? nearestCaregiver(level) : null;
-            if (caregiver != null) navigateToEntity(caregiver, 1.1, true);
-            else moveHome(level, 1.1);
+            if (caregiver != null && this.distanceToSqr(caregiver) > 9) {
+                navigateToEntity(caregiver, 1.15, true);
+            } else {
+                shelterFrom(level, hostile, now);
+            }
             return true;
         }
-        lookAtEntity(hostile); // testa sull'ostile in inseguimento e in mischia
-        if (best > 2.2 * 2.2) {
-            navigateToEntity(hostile, 1.05, true);
-        } else {
+        lookAtEntity(hostile);
+        if (best > 2.6 * 2.6) {
+            // Contro arciere il riflesso fa lo strafe; qui path di base.
+            if (!(hostile instanceof AbstractSkeleton)) navigateToEntity(hostile, 1.08, true);
+            else if (this.getNavigation().isDone()) navigateToEntity(hostile, 1.08, true);
+        } else if (now >= nextMeleeTick && this.hasLineOfSight(hostile)) {
+            nextMeleeTick = now + 12;
             faceToward(hostile.getX(), hostile.getZ());
             this.swing(InteractionHand.MAIN_HAND);
-            setAnimAction(ANIM_ATTACK, 16); // ciclo colpi continuo tra uno scan e l'altro
+            setAnimAction(ANIM_ATTACK, 16);
             this.doHurtTarget(hostile);
             damageToolInHand();
             if (hostile.isDeadOrDying()) {
-                // Difesa vera del campo: cronaca + eroe locale (cooldown lungo).
                 CultureService.recordDefence(level, this, hostile.getName().getString());
+                combatThreatId = null;
             }
         }
         return true;
     }
 
-    /** Fuga in direzione opposta alla minaccia, senza leggere chunk non caricati. */
+    /** Fuga pesata: via dalla minaccia + verso casa/luce, mai cieca. */
     private void fleeFrom(ServerLevel level, Monster threat) {
-        lookAtEntity(threat); // fugge guardando la minaccia, come un player spaventato
+        lookAtEntity(threat);
         double dx = this.getX() - threat.getX(), dz = this.getZ() - threat.getZ();
         double len = Math.max(0.1, Math.sqrt(dx * dx + dz * dz));
-        int x = (int) Math.floor(this.getX() + dx / len * 12);
-        int z = (int) Math.floor(this.getZ() + dz / len * 12);
+        double vx = dx / len, vz = dz / len;
+        if (home != null) {
+            double hx = home.getX() + 0.5 - this.getX(), hz = home.getZ() + 0.5 - this.getZ();
+            double hl = Math.max(0.1, Math.sqrt(hx * hx + hz * hz));
+            vx += hx / hl * 0.6;
+            vz += hz / hl * 0.6;
+            double vl = Math.max(0.1, Math.sqrt(vx * vx + vz * vz));
+            vx /= vl; vz /= vl;
+        }
+        int x = (int) Math.floor(this.getX() + vx * 12);
+        int z = (int) Math.floor(this.getZ() + vz * 12);
         int y = chunkLoaded(level, x, z)
                 ? level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z)
                 : this.blockPosition().getY();
-        navigateTo(x + 0.5, y, z + 0.5, 1.15, true); // fuga: veloce ma non teletrasporto
+        navigateTo(x + 0.5, y, z + 0.5, 1.15, true);
     }
 
     /** Blocco minabile adesso? Tipo giusto, niente block entity, hardness >= 0,
-     *  mobGriefing attivo, chunk caricato, lontano (in orizzontale) dalle costruzioni. */
+     *  mobGriefing attivo, chunk caricato, lontano dalle costruzioni, contesto
+     *  naturale (niente stripped/travi orizzontali, niente vicini artificiali). */
     private boolean isValidMineTarget(ServerLevel level, BlockPos pos, String kind) {
         if (pos == null || kind == null || !chunkLoaded(level, pos) || !canModifyWorld(level)) {
             return false;
@@ -1679,11 +1909,42 @@ public class NpcEntity extends PathfinderMob {
         double dx = pos.getX() - home.getX(), dz = pos.getZ() - home.getZ();
         if (dx * dx + dz * dz <= 36) return false; // anti-griefing: mai vicino al centro campo
         BlockState state = level.getBlockState(pos);
-        boolean match = kind.equals("log")
-                ? state.is(BlockTags.LOGS)
-                : (state.is(Blocks.STONE) || state.is(Blocks.COAL_ORE) || state.is(Blocks.IRON_ORE));
+        boolean match;
+        if (kind.equals("log")) {
+            match = state.is(BlockTags.LOGS) && !isStrippedLog(state);
+            // Tronchi naturali verticali: travi player orizzontali escluse.
+            if (match && state.hasProperty(net.minecraft.world.level.block.RotatedPillarBlock.AXIS)
+                    && state.getValue(net.minecraft.world.level.block.RotatedPillarBlock.AXIS)
+                            != Direction.Axis.Y) match = false;
+        } else {
+            match = state.is(Blocks.STONE) || state.is(Blocks.COAL_ORE) || state.is(Blocks.IRON_ORE);
+            if (match) {
+                // Parete player in stone ha vicini artificiali; scogliera no.
+                for (Direction dir : Direction.values()) {
+                    BlockPos n = pos.relative(dir);
+                    if (!chunkLoaded(level, n)) continue;
+                    if (isArtificial(level.getBlockState(n))) { match = false; break; }
+                }
+            }
+        }
         return match && level.getBlockEntity(pos) == null
                 && state.getDestroySpeed(level, pos) >= 0;
+    }
+
+    private boolean isStrippedLog(BlockState state) {
+        String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+        return id.startsWith("stripped_");
+    }
+
+    private boolean isArtificial(BlockState state) {
+        if (state.isAir()) return false;
+        return state.is(BlockTags.PLANKS) || state.is(BlockTags.WOODEN_DOORS)
+                || state.is(BlockTags.FENCES) || state.is(BlockTags.STAIRS)
+                || state.is(BlockTags.SLABS) || state.is(Blocks.GLASS)
+                || state.is(Blocks.TORCH) || state.is(Blocks.WALL_TORCH)
+                || state.is(Blocks.CRAFTING_TABLE) || state.is(Blocks.CHEST)
+                || state.is(Blocks.FURNACE) || state.is(Blocks.COBBLESTONE)
+                || state.is(Blocks.COBBLESTONE_WALL);
     }
 
     /** Ha un piccone (mano o inventario) adatto a questo blocco, tier incluso? */
@@ -1698,20 +1959,65 @@ public class NpcEntity extends PathfinderMob {
         return false;
     }
 
+    private boolean mineBlacklisted(BlockPos pos, String kind, long now) {
+        Long until = mineBlacklist.get(pos);
+        if (until != null && now < until) return true;
+        if (kind.equals("log")) {
+            Long col = mineBlacklist.get(new BlockPos(pos.getX(), 0, pos.getZ()));
+            if (col != null && now < col) return true;
+        }
+        return false;
+    }
+
+    private void blacklistMine(BlockPos pos, String kind, long now) {
+        if (pos == null) return;
+        if (mineBlacklist.size() > 64) mineBlacklist.entrySet().removeIf(e -> now >= e.getValue());
+        mineBlacklist.put(pos.immutable(), now + 6000);
+        if (kind != null && kind.equals("log")) {
+            mineBlacklist.put(new BlockPos(pos.getX(), 0, pos.getZ()), now + 6000);
+        }
+    }
+
+    /** Cella in piedi adiacente: piedi+testa liberi, pavimento solido, LOS al target. */
+    private BlockPos findStandPos(ServerLevel level, BlockPos target) {
+        BlockPos best = null;
+        double bestD = Double.MAX_VALUE;
+        for (Direction dir : Direction.Plane.HORIZONTAL) {
+            for (int dy = -2; dy <= 1; dy++) {
+                BlockPos stand = target.relative(dir).above(dy);
+                if (!chunkLoaded(level, stand)) continue;
+                if (!level.getBlockState(stand).getCollisionShape(level, stand).isEmpty()) continue;
+                if (!level.getBlockState(stand.above()).getCollisionShape(level, stand.above()).isEmpty()) continue;
+                BlockPos floor = stand.below();
+                if (level.getBlockState(floor).getCollisionShape(level, floor).isEmpty()) continue;
+                if (floor.equals(target)) continue;
+                Vec3 eye = new Vec3(stand.getX() + 0.5, stand.getY() + 1.62, stand.getZ() + 0.5);
+                BlockHitResult hit = level.clip(new ClipContext(eye, Vec3.atCenterOf(target),
+                        ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
+                if (!hit.getBlockPos().equals(target)) continue; // niente attraverso i muri
+                double d = stand.distSqr(this.blockPosition());
+                if (d < bestD) { bestD = d; best = stand; }
+            }
+        }
+        return best;
+    }
+
     /**
-     * Cerca un blocco da minare vicino a casa (campione limitato, solo chunk
-     * caricati). Tronco: il piu' basso della colonna (base dell'albero, a
-     * distanza orizzontale raggiungibile). Pietra/minerali esposti: scansione
-     * fino a dy -8 sotto la superficie, solo con piccone adatto in dotazione.
+     * Cerca un blocco da minare: candidati raccolti e ordinati per distanza,
+     * validati con stand+LOS+path (max 3 path check), blacklist dei fallimenti.
+     * Log: solo entro 2 dalla base raggiungibile (niente tronchi sospesi).
+     * Stone: aria sopra O lato esposto, piccone giusto, niente buca 1x1.
      */
     private boolean startMining(ServerLevel level, String kind) {
         if (!canModifyWorld(level)) return false;
-        for (int i = 0; i < 40; i++) {
+        long now = level.getGameTime();
+        List<BlockPos> candidates = new ArrayList<>();
+        for (int i = 0; i < 60 && candidates.size() < 8; i++) {
             int x = home.getX() + this.random.nextInt(33) - 16;
             int z = home.getZ() + this.random.nextInt(33) - 16;
-            if (!chunkLoaded(level, x, z)) continue; // mai generare terreno nuovo
+            if (!chunkLoaded(level, x, z)) continue;
             double ndx = x - this.getX(), ndz = z - this.getZ();
-            if (ndx * ndx + ndz * ndz > 32 * 32) continue; // distanza orizzontale sensata
+            if (ndx * ndx + ndz * ndz > 32 * 32) continue;
             int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
             int depth = kind.equals("log") ? -10 : -8;
             BlockPos candidate = null;
@@ -1719,94 +2025,148 @@ public class NpcEntity extends PathfinderMob {
                 BlockPos pos = new BlockPos(x, y + dy, z);
                 if (!isValidMineTarget(level, pos, kind)) continue;
                 if (kind.equals("log")) {
-                    candidate = pos; // continua a scendere: vince il tronco piu' basso
+                    candidate = pos; // scende: vince il piu' basso nella finestra
                 } else {
-                    // Solo pietra esposta (aria sopra) e con piccone del tier giusto.
-                    if (!level.getBlockState(pos.above()).isAir()) continue;
+                    boolean exposed = level.getBlockState(pos.above()).isAir();
+                    if (!exposed) {
+                        for (Direction dir : Direction.Plane.HORIZONTAL) {
+                            if (level.getBlockState(pos.relative(dir)).isAir()) { exposed = true; break; }
+                        }
+                    }
+                    if (!exposed) continue;
                     if (!hasPickaxeFor(level.getBlockState(pos))) continue;
                     candidate = pos;
                     break;
                 }
             }
-            if (candidate != null) {
-                mineTarget = candidate.immutable();
-                mineKind = kind;
-                mineStartTick = level.getGameTime();
-                mineProgress = 0;
-                equipToolFor(kind);
-                return true;
+            if (candidate != null && !mineBlacklisted(candidate, kind, now)
+                    && !candidates.contains(candidate)) {
+                candidates.add(candidate);
             }
+        }
+        candidates.sort(Comparator.comparingDouble(c -> c.distSqr(this.blockPosition())));
+        int pathChecks = 0;
+        for (BlockPos cand : candidates) {
+            BlockPos stand = findStandPos(level, cand);
+            if (stand == null) { blacklistMine(cand, kind, now); continue; }
+            if (pathChecks++ >= 3) break;
+            var path = this.getNavigation().createPath(stand, 0);
+            if (path == null || !path.canReach()) { blacklistMine(cand, kind, now); continue; }
+            mineTarget = cand.immutable();
+            mineStandPos = stand.immutable();
+            mineKind = kind;
+            mineStartTick = now;
+            mineProgress = 0;
+            mineActiveTicks = 0;
+            mineStuckSince = -1;
+            lastMineTick = -1;
+            equipToolFor(kind);
+            return true;
         }
         return false;
     }
 
     /**
-     * Mining vero: cammina al blocco, lo colpisce col tempo di rottura, raccoglie
-     * i drop. Rivalida tutto a ogni pensiero (tipo, block entity, hardness,
-     * mobGriefing, chunk, attrezzo) e abbandona dopo 30s di timeout.
+     * Mining vero: va allo stand validato, colpisce con velocita' utensile
+     * vera e tempo trascorso, crepe visive, abbandono rapido se fermo fuori
+     * portata, catena di taglio sullo stesso albero. Timeout solo attivo.
      */
     private void tickMining(ServerLevel level, long now) {
         if (mineTarget == null) return;
-        // Timeout: pensiero lento pre-scoperta (fino a 400 tick) non deve
-        // far scadere il target prima di arrivare al blocco.
-        if (now - mineStartTick > (isPreDiscoverySlow() ? 6000 : 600)) {
+        mineActiveTicks += 10;
+        if (mineActiveTicks > (isPreDiscoverySlow() ? 6000 : 1200)) {
+            blacklistMine(mineTarget, mineKind, now);
             brain.recordResource(mineTarget, mineKind, false);
-            clearMineTarget(); return;
+            clearMineTarget(level); return;
         }
         if (!isValidMineTarget(level, mineTarget, mineKind)) {
-            brain.recordResource(mineTarget, mineKind, false);
-            clearMineTarget(); return;
+            clearMineTarget(level); return;
         }
         BlockState state = level.getBlockState(mineTarget);
-        if (mineKind.equals("stone")) {
-            // Pietra/minerali solo col piccone giusto in mano, altrimenti niente.
-            equipToolFor("stone");
-            ItemStack hand = this.getMainHandItem();
-            boolean pickInHand = hand.is(Items.WOODEN_PICKAXE) || hand.is(Items.STONE_PICKAXE)
-                    || hand.is(Items.IRON_PICKAXE) || hand.is(Items.DIAMOND_PICKAXE);
-            if (!pickInHand || (state.requiresCorrectToolForDrops()
-                    && !hand.isCorrectToolForDrops(state))) { clearMineTarget(); return; }
+        equipToolFor(mineKind); // anche log: ascia vera in mano
+        ItemStack hand = this.getMainHandItem();
+        boolean correct = !state.requiresCorrectToolForDrops()
+                || hand.isCorrectToolForDrops(state);
+        if (mineKind.equals("stone") && !correct) {
+            blacklistMine(mineTarget, mineKind, now);
+            clearMineTarget(level); return;
         }
-        double dx = mineTarget.getX() + 0.5 - this.getX();
-        double dz = mineTarget.getZ() + 0.5 - this.getZ();
-        double horizSqr = dx * dx + dz * dz;
-        // Testa sul blocco sia in avvicinamento sia mentre colpisce.
+        if (mineStandPos == null) mineStandPos = findStandPos(level, mineTarget);
         lookAtPoint(mineTarget.getX() + 0.5, mineTarget.getY() + 0.5, mineTarget.getZ() + 0.5);
-        if (horizSqr > 3.5 * 3.5 || Math.abs(mineTarget.getY() - this.blockPosition().getY()) > 3) {
-            navigateTo(mineTarget.getX() + 0.5, mineTarget.getY(),
-                    mineTarget.getZ() + 0.5, 0.8, false);
-            return; // irraggiungibile: ci pensa il timeout sopra
+        double eyeDistSqr = this.getEyePosition().distanceToSqr(Vec3.atCenterOf(mineTarget));
+        boolean inReach = eyeDistSqr <= 4.2 * 4.2
+                && Math.abs(mineTarget.getY() - this.blockPosition().getY()) <= 3
+                && losClear(level, this.getEyePosition(), Vec3.atCenterOf(mineTarget));
+        if (!inReach) {
+            lastMineTick = -1;
+            if (mineStandPos != null) {
+                navigateTo(mineStandPos.getX() + 0.5, mineStandPos.getY(),
+                        mineStandPos.getZ() + 0.5, 0.85, false);
+            }
+            if (this.getNavigation().isDone()) {
+                if (mineStuckSince < 0) mineStuckSince = now;
+                else if (now - mineStuckSince > 100) { // 5s fermo fuori portata: basta
+                    blacklistMine(mineTarget, mineKind, now);
+                    brain.recordResource(mineTarget, mineKind, false);
+                    clearMineTarget(level);
+                }
+            } else {
+                mineStuckSince = -1;
+            }
+            return;
         }
+        mineStuckSince = -1;
         stopNavigation();
         faceToward(mineTarget.getX() + 0.5, mineTarget.getZ() + 0.5);
         this.swing(InteractionHand.MAIN_HAND);
-        // Ciclo di colpi continuo nel modello tra un think e l'altro
-        // (durata lunga solo al ritmo lento pre-scoperta, think raro).
         setAnimAction(ANIM_MINE, isPreDiscoverySlow() ? 160 : 26);
-        float hardness = Math.max(0.2f, state.getDestroySpeed(level, mineTarget));
-        int neededTicks = (int) Math.ceil(hardness * 30);
-        // Progresso per pensiero: ~10 tick vicino al player; al ritmo lento
-        // il pensiero e' raro, quindi ogni colpo conta di piu' (ma i colpi
-        // restano rari: e' la rotazione a dettare il ritmo vero).
-        mineProgress += isPreDiscoverySlow() ? 30 : 10;
-        if (mineProgress >= neededTicks) {
+        double needed = MiningRules.neededTicks(state.getDestroySpeed(level, mineTarget), correct);
+        long elapsed = lastMineTick < 0 ? 10 : Math.min(40, now - lastMineTick);
+        lastMineTick = now;
+        double pace = isPreDiscoverySlow() ? lifeSpeedFactor : 1.0;
+        mineProgress += MiningRules.progressFor(elapsed, hand.getDestroySpeed(state), pace);
+        int stage = (int) Math.min(9, mineProgress / needed * 10);
+        level.destroyBlockProgress(this.getId(), mineTarget, stage); // crepe visive
+        if (mineProgress >= needed) {
             BlockPos target = mineTarget;
             String kind = mineKind;
-            clearMineTarget();
+            BlockPos stand = mineStandPos;
+            clearMineTarget(level);
             if (isValidMineTarget(level, target, kind)) {
-                level.destroyBlock(target, true, this); // drop veri a terra
+                level.destroyBlock(target, true, this);
                 brain.recordResource(target, kind, true);
                 damageToolInHand();
                 foodLevel = Math.max(0, foodLevel - 1);
-                pendingCollectUntilTick = now + 40; // aspetta il pickup delay, poi raccoglie
+                pendingCollectUntilTick = now + 15;
+                // Catena di taglio: prossimo log sopra, se raggiungibile dallo stesso stand.
+                if (kind.equals("log")) {
+                    BlockPos above = target.above();
+                    if (isValidMineTarget(level, above, "log")
+                            && above.getY() - this.blockPosition().getY() <= 2
+                            && findStandPos(level, above) != null) {
+                        mineTarget = above.immutable();
+                        mineStandPos = stand;
+                        mineKind = "log";
+                        mineProgress = 0;
+                        mineActiveTicks = 0;
+                        lastMineTick = -1;
+                        equipToolFor("log");
+                    }
+                }
             }
         }
     }
 
-    private void clearMineTarget() {
+    private void clearMineTarget(ServerLevel level) {
+        if (mineTarget != null && level != null) {
+            level.destroyBlockProgress(this.getId(), mineTarget, -1);
+        }
         mineTarget = null;
         mineKind = null;
+        mineStandPos = null;
         mineProgress = 0;
+        mineStuckSince = -1;
+        lastMineTick = -1;
     }
 
     /**
@@ -1885,6 +2245,15 @@ public class NpcEntity extends PathfinderMob {
         equipArmor(EquipmentSlot.CHEST, Items.IRON_CHESTPLATE, Items.LEATHER_CHESTPLATE, Items.IRON_INGOT, 8, Items.LEATHER, 8);
         equipArmor(EquipmentSlot.LEGS, Items.IRON_LEGGINGS, Items.LEATHER_LEGGINGS, Items.IRON_INGOT, 7, Items.LEATHER, 7);
         equipArmor(EquipmentSlot.FEET, Items.IRON_BOOTS, Items.LEATHER_BOOTS, Items.IRON_INGOT, 4, Items.LEATHER, 4);
+        // Scudo (6 assi + 1 lingotto, ricetta vanilla): difesa anti-freccia.
+        if (countItem(Items.SHIELD) == 0
+                && !this.getItemBySlot(EquipmentSlot.OFFHAND).is(Items.SHIELD)
+                && countItem(Items.OAK_PLANKS) >= 6 && countItem(Items.IRON_INGOT) >= 1
+                && hasInventorySpaceFor(Items.SHIELD, 1)
+                && consumeItem(Items.OAK_PLANKS, 6) && consumeItem(Items.IRON_INGOT, 1)) {
+            addOrDrop(new ItemStack(Items.SHIELD, 1));
+            equipFromInventory(EquipmentSlot.OFFHAND, Items.SHIELD);
+        }
         // Arco se ha filo (da ragni/drop): tappa base, uso in combattimento v2
         if (countItem(Items.BOW) == 0 && countItem(Items.STRING) >= 3 && countItem(Items.STICK) >= 3
                 && hasInventorySpaceFor(Items.BOW, 1)
