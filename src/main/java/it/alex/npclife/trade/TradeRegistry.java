@@ -71,7 +71,7 @@ public class TradeRegistry extends SavedData {
     }
 
     public static TradeRegistry get(ServerLevel level) {
-        return level.getDataStorage().computeIfAbsent(FACTORY, "npclife_trade");
+        return level.getServer().overworld().getDataStorage().computeIfAbsent(FACTORY, "npclife_trade");
     }
 
     public List<Route> routes() { return routes; }
@@ -88,6 +88,7 @@ public class TradeRegistry extends SavedData {
 
     /** Registra l'incontro vero tra due campi. Ritorna la rotta (nuova o esistente). */
     public Route recordMeeting(BlockPos x, BlockPos y, long day) {
+        if (x == null || y == null || x.equals(y)) return null;
         Route existing = routeBetween(x, y);
         if (existing != null) return existing;
         if (routes.size() >= MAX_ROUTES) return null;
@@ -108,6 +109,7 @@ public class TradeRegistry extends SavedData {
 
     @Override
     public CompoundTag save(CompoundTag tag, HolderLookup.Provider registries) {
+        tag.putInt("DataVersion", 1);
         ListTag list = new ListTag();
         for (Route r : routes) {
             CompoundTag c = new CompoundTag();
