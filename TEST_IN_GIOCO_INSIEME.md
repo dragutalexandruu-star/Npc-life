@@ -114,3 +114,45 @@ Checklist retest per Alex (dopo il fix, mondo nuovo o `/npc camp` in zona nuova)
       entro pochi secondi e riprende il lavoro.
 - [ ] Notte nel campo nuovo: NPC dentro la capanna/recinto, nessuno
       fermo sul falò; mattina: escono dal cancello.
+
+## Fix spawn campo (2026-12-19 14:41, Alex: /npc camp non spawna nessuno)
+Cause: (1) candidati solo 56-88 dal player + distanza minima 256 dai campi
+esistenti = rifiuto matematico vicino a un campo; (2) si provava a costruire
+UN solo sito (soglia risorse >=10) e il tutto-o-niente rifiutava per una sola
+foglia/tronco/pozza/gradino nel footprint; (3) centro con erba alta/fiori o
+sotto chioma scartato dal pre-filtro.
+Fix (commit b44f564, Actions run 146 verde, jar 482.578 byte, headless
+avvio+riavvio puliti, log server_test/campfix_headless_log.txt):
+- /npc camp manuale: 144 candidati a anelli 24-128 blocchi, separazione campi
+  24 (naturale/pregen restano 256), prova fino a 20 siti ordinati per risorse,
+  messaggio con coordinate/distanza/abitanti o motivi conteggiati.
+- Preparazione terreno (richiesta Alex): rimuove nel footprint erba, fiori,
+  neve, foglie, tronchi naturali, canna/bambu'/cactus; livella rilievi naturali
+  (anche roccia non preziosa), riempie buche e acqua bassa (<=3) con terra,
+  recinto livellato verso il vicino. Mai artificiali/block entity/minerali/
+  lava/coltivazioni: quei siti si scartano, non si distruggono.
+- Fondatori: persistenza esplicita, addFreshEntity verificato e conteggiato.
+Retest Alex: sostituisci jar, riavvia, /npc camp anche vicino al campo
+esistente e in zona con alberi/erba alta: deve fondare e dirti coordinate;
+vai li' e verifica campo completo + 4-6 abitanti. Se fallisce, il messaggio
+in chat dice i motivi: mandami quello.
+
+## Retest spawn campo (2026-12-19)
+Nuovo jar run #155 con fix superflat: sostituisci il jar in mods, riavvia,
+prova /npc camp in mondo normale e in superflat. Atteso: campo fondato anche
+in superflat (verificato headless a 0,-60,0, NPC persistenti dopo riavvio).
+Se fallisce, annota il messaggio esatto in chat e il bioma/terreno.
+
+## Retest giro 3 (2026-12-19 sera)
+Sostituisci jar, riavvia, /npc camp nuovo. In ordine:
+1. Giorno: NPC escono dal cancello (lo aprono e richiudono), tagliano/
+   minano fuori, rientrano. Nessuno oscillare contro fence.
+2. Sera: rientro prima del buio, deposito in cassa comune (aprila e
+   controlla contenuto), cancello/porta chiusi la notte.
+3. Notte: foto posa sonno - sdraiati sul letto, testa sul cuscino, niente
+   testa nel muro; chi non ha letto su fieno in capanna, non a terra fuori.
+4. Mattina: si alzano a lato letto, escono dal cancello, lavoro riprende;
+   cantiere casa parte/avanza entro 1-2 giorni, banco usato.
+5. /npc debug camp: obiettivo/incarico/letto di ciascuno.
+6. Combattimento con zombie: niente colpi tra compagni, scuse se errore.
+Se qualcosa si blocca: foto + cosa faceva + ora di gioco.

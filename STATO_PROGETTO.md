@@ -228,3 +228,39 @@ pendenza estrema; in quei casi si cerca un candidato vicino, non si rinuncia.
 Caso test obbligatorio: superflat senza alberi/acqua/minerali vicini — il
 campo spawna comunque (risorse essenziali seminate in modo credibile o kit).
 Comando di test anche da console: `/npc camp at <x> <z>`.
+
+## Fix spawn superflat consegnato (2026-12-19 17:26 CET)
+Causa esatta: in superflat superficie y=-60, codice trattava surfaceY<0 come
+chunk assente. Fix sentinella Integer.MIN_VALUE in CampManager.java (3 punti),
+caricato su GitHub commit ae1d6b9 dopo approvazione Alex, build Actions #155
+verde (1m32s). Nuovo jar 483.985 byte (md5 4550a25a5c5f2a752f3dcdbf7146cc04)
+in your_files/npc-life/. Retest headless: superflat vero /npc camp at 0 0 ->
+campo fondato a 0,-60,0 con 3 abitanti, NPC presenti dopo riavvio, exit 0;
+mondo normale avvio+riavvio Done, comandi pregen/trade OK, nessun errore mod
+(solo Yggdrasil rete ambiente test). Limite noto: /npc camp at lontano da
+chunk caricati (es. 200,200 da console) rifiuta con siti provati 0; in gioco
+/npc camp vicino al giocatore carica il footprint.
+
+## Giro 3 (2026-12-19 sera, playtest Alex)
+Diagnosi 4 agent paralleli in fix_giro3/ (A pathfinding, B interazioni,
+C obiettivi/letti/sonno, D QA). Causa madre: nessuno apriva mai cancello
+recinto ne' porta capanna; setCanOpenDoors pianifica ma non apre. Mining
+fuori recinto sempre irraggiungibile e blacklistato, cassa/banco/letto
+dietro porta chiusa, soglie deposito irraggiungibili coi tetti raccolta.
+Fix integrati: rotta a tappe via cancello noto (registro campo, backfill
+vecchi campi) con apertura/chiusura fisica cancello+porta e anti-blocco;
+mining accettato oltre recinto via cancello, ricerca piu' larga; soglie
+cassa/kit/cantiere raggiungibili; nucleo obiettivi generale riusabile
+(objective/ObjectiveEngine, test tools/objectives) applicato a campo:
+letti per tutti, cibo, legno, pietra, utensili, casa - un obiettivo alla
+volta per NPC con sotto-incarico, anti-idle; letto assegnato persistente
+nel registro (claim, coppia), controllo serale, incarico lana se manca;
+sonno posa vanilla con startSleeping (testa sul cuscino), fieno in capanna
+come ripiego, sveglia a lato letto; niente colpi senza motivo tra compagni
+(danno annullato, scuse, controllo linea in mischia) ma conflitti con
+odio/offesa accumulati restano possibili; /npc debug camp.
+Build Actions #159 verde, poi commit cancello alla fondazione + conflitti
+con motivo. Headless: avvio+riavvio Done exit 0, campo fondato, debug OK,
+solo errore Yggdrasil rete test. Da provare in gioco: uscita/rientro
+cancello, raccolta+deposito+cantiere in un giorno, posa sonno foto,
+letti per tutti entro pochi giorni.
