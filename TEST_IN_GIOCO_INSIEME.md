@@ -156,3 +156,22 @@ Sostituisci jar, riavvia, /npc camp nuovo. In ordine:
 5. /npc debug camp: obiettivo/incarico/letto di ciascuno.
 6. Combattimento con zombie: niente colpi tra compagni, scuse se errore.
 Se qualcosa si blocca: foto + cosa faceva + ora di gioco.
+
+## Retest memoria spaziale (2026-12-19 sera)
+Sostituisci jar, riavvia (mondo esistente va bene: memoria nuova vuota,
+si riempie vivendo; nessun reset). Osserva un giorno di gioco:
+1. Giorno: dopo il primo taglio/mining, gli NPC tornano verso lo stesso
+   bosco/affioramento invece di cercare ogni volta a caso; escono e
+   rientrano dal cancello lungo la stessa strada.
+2. Cassa/banco/letto: vanno diretti al deposito/banco/letto noto.
+3. Sera al falò: possibile frase "Mi hanno raccontato dove trovare
+   legna buona" (condivisione posti tra compagni).
+4. `/npc debug camp`: per campo `bacheca[luoghi:.. rotte:.. mining:..]`,
+   per NPC `memoria[...]` e contatori `luoghi=/ritorni=/rotte=` crescenti.
+5. Se tagli tu tutto un bosco usato da loro: dopo 1-2 visite a vuoto
+   smettono di tornarci e cercano altrove.
+6. Lana/letti: se non ci sono pecore o ferro per le cesoie, l'incarico
+   lana non resta fermo tutto il giorno: dopo pochi minuti l'NPC dice
+   che non si trova adesso e passa ad altro lavoro/obiettivo; se trova
+   pecore, il posto viene ricordato (debug: `animal:1` in bacheca).
+Se qualcosa si blocca: foto + `/npc debug camp` + ora di gioco.

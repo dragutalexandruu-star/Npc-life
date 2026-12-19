@@ -34,7 +34,7 @@ design interni `design_cervello.md` §5.4, `STRUTTURA_INTELLIGENZA.md`
 `HOME, BED, STORAGE (deposito/cassa), WORK (banco/cottura), MINING
 (pietra/carbone/ferro), WOOD, FOOD (colture/bacche), WATER
 (attraversamenti), DANGER, TRADE (negozio/campo commercio), PORTAL
-(cancello/porta)`. Ogni luogo: posizione, **cella in piedi** da cui lo si
+(cancello/porta), ANIMAL (pecore/lana)`. Ogni luogo: posizione, **cella in piedi** da cui lo si
 usa davvero, dettaglio risorsa, forza, successi/fallimenti, volte trovato
 vuoto, pericolo, stima risorsa rimasta, provenienza
 (vissuto/osservato/raccontato), scopritore. Aree risorsa si fondono entro
@@ -77,6 +77,14 @@ arrivo carovana, cancello scoperto, pericolo vissuto, casa.
 - **Passeggiata**: mete in zona pericolo ricordato evitate.
 - **Acqua**: fallimenti di attraversamento ricordati (personale) stringono
   la prudenza; successi condivisi in bacheca.
+- **Pecore/lana**: luogo pecore registrato e condiviso quando trovate/
+  tosate; senza pecore pronte si torna al posto noto prima di vagare, e
+  se lì non c'è più nessuna pecora il ricordo si indebolisce. Incarico
+  lana (o altro bisogno campo) senza progresso stock entro timeout —
+  più corto senza cesoie né ferro per farle — **fallisce** con memoria
+  negativa (cooldown campo mezzo giorno, preferenza azione negativa,
+  luogo pecore fallito) e l'obiettivo passa al successivo eseguibile
+  invece di restare fermo su letti/lana (prova distante 19/12).
 - **Commercio**: negozio e campo di destinazione registrati; la strada
   della carovana (andata e ritorno) diventa rotta imparata e condivisa.
 - **Dialogo**: l'NPC sa dire che conosce posti di legno/pietra vicini.

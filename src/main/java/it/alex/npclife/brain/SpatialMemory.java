@@ -63,7 +63,7 @@ public final class SpatialMemory {
     /** Tipo di luogo: cosa ci si fa li', non solo dove sta. */
     public enum PlaceKind {
         HOME, BED, STORAGE, WORK, MINING, WOOD, FOOD, WATER,
-        DANGER, TRADE, PORTAL
+        DANGER, TRADE, PORTAL, ANIMAL
     }
 
     /** Come si sa: vissuto vale piu' di raccontato. */
@@ -86,6 +86,8 @@ public final class SpatialMemory {
     public static final int DETAIL_CAMP = 13;
     public static final int DETAIL_HAY = 14;
     public static final int DETAIL_CROSSING = 15;
+    public static final int DETAIL_SHEEP = 16;
+    public static final int DETAIL_WOOL = 17;
 
     /** Tetti duri. Personale 48/24, bacheca campo 64/32. */
     public record Caps(int places, int routes) {
@@ -200,7 +202,7 @@ public final class SpatialMemory {
             double halfLife = switch (p.kind()) {
                 case HOME, BED -> Double.POSITIVE_INFINITY;
                 case DANGER -> 4.0;
-                case MINING, WOOD, FOOD, WATER -> 7.0;
+                case MINING, WOOD, FOOD, WATER, ANIMAL -> 7.0;
                 case STORAGE, WORK, TRADE -> 21.0;
                 case PORTAL -> 30.0;
             };
@@ -247,7 +249,7 @@ public final class SpatialMemory {
     /** Raggio di fusione: un bosco/affioramento e' un'area, una cassa un punto. */
     private static double mergeRadiusSqr(PlaceKind kind) {
         return switch (kind) {
-            case MINING, WOOD, FOOD -> 36.0;   // 6 blocchi: stessa area risorsa
+            case MINING, WOOD, FOOD, ANIMAL -> 36.0; // 6 blocchi: stessa area risorsa
             case DANGER, WATER -> 64.0;        // 8 blocchi: stessa zona
             case HOME, TRADE -> 100.0;         // 10 blocchi: stesso campo/negozio
             default -> 9.0;                    // 3 blocchi: cassa/letto/banco/portale
