@@ -339,6 +339,7 @@ public final class CampManager {
             return new CampSpawnResult(false, "Registro campi pieno.");
         }
         int tried = 0;
+        String firstFailure = null;
         for (int ring = 0; ring <= 64; ring += 8) {
             int steps = ring == 0 ? 1 : 16;
             for (int i = 0; i < steps; i++) {
@@ -349,7 +350,10 @@ public final class CampManager {
                 if (spot == null) continue;
                 if (registry.isTooCloseToExistingCamp(spot, 24)) continue;
                 tried++;
-                if (!buildSmallCamp(level, spot)) continue;
+                if (!buildSmallCamp(level, spot)) {
+                    if (firstFailure == null) firstFailure = spot.toShortString() + ": " + lastBuildFailure;
+                    continue;
+                }
                 CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
                 if (founded == null) return new CampSpawnResult(false, "Registro campi pieno.");
                 int spawned = spawnCampNpcs(level, spot, false);
@@ -364,7 +368,7 @@ public final class CampManager {
         }
         return new CampSpawnResult(false, "Nessun campo fondato vicino a " + targetX
                 + "," + targetZ + ": siti provati " + tried
-                + (lastBuildFailure != null ? ", ultimo motivo: " + lastBuildFailure : "")
+                + (firstFailure != null ? ", primo motivo: " + firstFailure : "")
                 + " (chunk caricati? costruzioni/acqua profonda/pendenza estrema?)");
     }
 
