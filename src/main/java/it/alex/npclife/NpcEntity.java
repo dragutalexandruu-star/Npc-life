@@ -1468,6 +1468,20 @@ public class NpcEntity extends PathfinderMob {
         prepareLot(level, home, 3);
     }
 
+    private void plantSomething(ServerLevel level) {
+        if (!canModifyWorld(level) || home == null) return;
+        BlockPos base = findFreeSpotNearHome(level, 14);
+        if (base == null) return;
+        prepareLot(level, base, 1);
+        if (countItem(Items.OAK_SAPLING) > 0 && consumeItem(Items.OAK_SAPLING, 1)) {
+            placeIfAir(level, base, Blocks.OAK_SAPLING.defaultBlockState());
+            buildsDone++;
+        } else if (countItem(Items.SWEET_BERRIES) > 0 && consumeItem(Items.SWEET_BERRIES, 1)) {
+            placeIfAir(level, base, Blocks.SWEET_BERRY_BUSH.defaultBlockState());
+            buildsDone++;
+        }
+    }
+
     private void buildHouse(ServerLevel level) {
         if (!canModifyWorld(level) || countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST) return;
         BlockPos spot = findFreeSpotNearHome(level, 20);
