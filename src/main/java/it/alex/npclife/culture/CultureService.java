@@ -443,27 +443,19 @@ public final class CultureService {
      * uno spazio, pronta da appendere. "" se cultura spenta/senza campo.
      */
     public static String dialogueLine(ServerLevel level, NpcEntity npc) {
+        // Standard testi Alex: una frase breve, una informazione.
         CultureProfile profile = profileFor(level, npc);
         if (profile == null) return "";
         long seed = dialogueSeed(level, npc);
-        StringBuilder line = new StringBuilder();
-        line.append(" Siamo ").append(profile.biomeLabelIt());
-        String jobLabel = CultureProfile.jobLabelIt(profile.dominantJob);
-        if (!jobLabel.isEmpty()) line.append(", soprattutto ").append(jobLabel);
-        line.append(": qui conta ").append(profile.dominantValueName())
-                .append(", il nostro vessillo è ").append(CultureProfile.colorLabelIt(profile.color))
-                .append(" e a tavola va forte ").append(profile.stapleFoodLabelIt()).append(". ");
-        line.append(profile.sayingFor(seed));
-        CultureProfile.ChronicleEntry memory = profile.entryFor(seed);
-        if (memory != null) {
-            line.append(" Ricordiamo ancora: ").append(memory.text())
-                    .append(" (giorno ").append(memory.day()).append(").");
-        }
-        if (!profile.heroName.isEmpty()) {
-            line.append(" Il nostro eroe è ").append(profile.heroName).append(".");
-        }
-        line.append(" Portami un libro e ti racconto la nostra cronaca.");
-        return line.toString();
+        return switch ((int) Math.floorMod(seed, 3)) {
+            case 0 -> " Qui conta " + profile.dominantValueName() + ".";
+            case 1 -> " A tavola va forte " + profile.stapleFoodLabelIt() + ".";
+            default -> {
+                CultureProfile.ChronicleEntry memory = profile.entryFor(seed);
+                yield memory == null ? " Stiamo ancora costruendo il campo."
+                        : " Ricordiamo: " + memory.text() + ".";
+            }
+        };
     }
 
     /** Cronaca raccontata (libro in mano): fondazione + voci recenti, max 4. */

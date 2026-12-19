@@ -3290,15 +3290,14 @@ public class NpcEntity extends PathfinderMob {
         lastGreetTick = now;
         long dayTime = level.getDayTime() % 24000L;
         String hello = dayTime < 6000 ? "Buongiorno" : dayTime < 12000 ? "Ciao" : "Buonasera";
-        String culturalHello = CultureService.greetingPhrase(level, this);
-        if (!culturalHello.isEmpty()) hello = culturalHello;
+        // Saluti brevi e chiari: niente frasi poetiche oscure in chat.
         String line = family.stage().isMinor()
                 ? ChildhoodInterests.childPhrase(family.dominantInterest())
                 : switch (job) {
-            case "costruttore" -> "sto sistemando il nostro accampamento, un pezzo alla volta.";
-            case "raccoglitore" -> "sto piantando e raccogliendo in giro, il mondo si riempie.";
-            case "mercante" -> "se ti serve qualcosa, chiedi pure: tratto onesto.";
-            default -> "sono appena tornato da un giro, c'è tanto da vedere là fuori.";
+            case "costruttore" -> "Sto sistemando il campo.";
+            case "raccoglitore" -> "Sto raccogliendo qui intorno.";
+            case "mercante" -> "Se ti serve qualcosa, chiedi.";
+            default -> "Sono appena tornato da un giro.";
         };
         player.sendSystemMessage(Component.literal(
                 "<" + family.fullName() + " " + jobLabel() + "> " + hello + ", "
