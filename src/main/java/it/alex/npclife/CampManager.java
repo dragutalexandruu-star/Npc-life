@@ -342,9 +342,23 @@ public final class CampManager {
                 // costruzione sincrona qui sotto li trova caricati.
                 level.getChunkSource().addRegionTicket(TicketType.FORCED, chunk, 2, chunk);
                 level.getChunkSource().getChunk(cx, cz, ChunkStatus.FULL, true);
+            }
+        }
+    }
+
+    private static void releaseFootprintTickets(ServerLevel level, BlockPos center) {
+        for (int cx = (center.getX() - 8) >> 4; cx <= (center.getX() + 8) >> 4; cx++) {
+            for (int cz = (center.getZ() - 8) >> 4; cz <= (center.getZ() + 8) >> 4; cz++) {
+                ChunkPos chunk = new ChunkPos(cx, cz);
                 level.getChunkSource().removeRegionTicket(TicketType.FORCED, chunk, 2, chunk);
             }
         }
+    }
+
+    /** Chunk davvero presente (hasChunk puo' dire no a chunk appena caricati). */
+    private static boolean chunkPresent(ServerLevel level, int cx, int cz) {
+        return level.hasChunk(cx, cz)
+                || level.getChunkSource().getChunkNow(cx, cz) != null;
     }
 
     /**
@@ -376,7 +390,9 @@ public final class CampManager {
                 if (registry.isTooCloseToExistingCamp(spot, 24)) continue;
                 tried++;
                 ensureFootprintChunksLoaded(level, spot);
-                if (!buildSmallCamp(level, spot)) {
+                boolean built = buildSmallCamp(level, spot);
+                releaseFootprintTickets(level, spot);
+                if (!built) {
                     if (firstFailure == null) firstFailure = spot.toShortString() + ": " + lastBuildFailure;
                     continue;
                 }
@@ -480,7 +496,9 @@ public final class CampManager {
             buildTried++;
             BlockPos spot = candidate.spot();
             if (manual) ensureFootprintChunksLoaded(level, spot);
-            if (!buildSmallCamp(level, spot)) continue;
+            boolean built = buildSmallCamp(level, spot);
+            if (manual) releaseFootprintTickets(level, spot);
+            if (!built) continue;
             CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
             if (founded == null) {
                 return new CampSpawnResult(false, "Registro campi pieno.");
@@ -1604,7 +1622,7 @@ public final class CampManager {
 
     /** Quota superficie a una colonna (solo chunk caricati), o -1. */
     private static int groundY(ServerLevel level, int x, int z) {
-        if (!level.hasChunk(x >> 4, z >> 4)) return -1;
+        if (!chunkPresent(level, x >> 4, z >> 4)) return -1;
         return level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
     }
 
@@ -1964,7 +1982,7 @@ public final class CampManager {
     /** Pianifica un blocco struttura: cella aria o pianta sostituibile, mai altro. */
     private static boolean planStructure(ServerLevel level, CampPlan plan,
                                          BlockPos pos, BlockState state) {
-        if (!level.hasChunkAt(pos)) {
+        if (!chunkPresent(level, pos.getX() >> 4, pos.getZ() >> 4)) {
             return plan.fail("chunk struttura non caricato a " + pos.toShortString());
         }
         if (!plan.plannedCells.add(pos.immutable())) {
