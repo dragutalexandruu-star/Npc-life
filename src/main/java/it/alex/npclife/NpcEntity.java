@@ -1985,9 +1985,9 @@ public class NpcEntity extends PathfinderMob {
 
     /** Fuga: barca vuota vicina gia' pronta, sale e guida via. */
     private boolean tryBoardNearbyBoat(ServerLevel level, Vec3 goal, long now) {
-        AbstractBoat best = null;
+        Boat best = null;
         double bestDist = Double.MAX_VALUE;
-        for (Boat boat : level.getEntitiesOfClass(AbstractBoat.class,
+        for (Boat boat : level.getEntitiesOfClass(Boat.class,
                 this.getBoundingBox().inflate(4.0))) {
             if (!boat.getPassengers().isEmpty()) continue;
             double dist = this.distanceToSqr(boat);
