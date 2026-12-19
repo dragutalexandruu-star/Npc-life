@@ -1,0 +1,168 @@
+package it.alex.npclife;
+
+import it.alex.npclife.brain.DecisionCandidate;
+import it.alex.npclife.brain.DecisionContext;
+import it.alex.npclife.brain.DecisionEngine;
+import it.alex.npclife.brain.ExperienceMemory;
+import it.alex.npclife.brain.GoalKind;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Componente cervello di NpcEntity (refactor incrementale): decisione
+ * centrale prioritaria + memoria esperienze, collegati a stati veri.
+ * La cascata esistente resta esecutore/fallback: il motore sceglie tra
+ * fame, sicurezza, famiglia, viaggio, lavoro, riposo e sociale con
+ * urgenza/costi/rischi/interruzione/ripresa; niente catch-up, gli orologi
+ * avanzano solo col tempo vissuto a chunk caricati.
+ */
+final class NpcBrainComponent {
+    private DecisionEngine engine = new DecisionEngine();
+    private ExperienceMemory memory = new ExperienceMemory();
+    private long lastLivedTick = -1;
+    private GoalKind lastGoal = GoalKind.WORK;
+    private String lastGoalId = "work";
+
+    GoalKind lastGoal() { return lastGoal; }
+    String lastGoalId() { return lastGoalId; }
+    ExperienceMemory memory() { return memory; }
+
+    /** Snapshot onesto dello stato reale al momento del pensiero. */
+    record Snapshot(int foodLevel, double healthFraction, boolean night, boolean evening,
+                    boolean far, boolean travelling, boolean migrating, boolean hasFamily,
+                    boolean childHungry, boolean hasFood, boolean employedOrOwner,
+                    double distanceHome, double knownDangerHere, int intelligence,
+                    int creativity, long seed) {}
+
+    GoalKind decide(Snapshot s, long nowTick) {
+        if (lastLivedTick >= 0) {
+            long delta = Math.max(0, Math.min(400, nowTick - lastLivedTick));
+            engine.advanceLivedTicks(delta);
+            memory.advanceLivedDays(delta / 24000.0);
+        }
+        lastLivedTick = nowTick;
+
+        DecisionContext ctx = DecisionContext.builder()
+                .foodLevel(s.foodLevel())
+                .healthFraction(s.healthFraction())
+                .energySatisfaction(s.night() ? 25 : s.evening() ? 45 : 75)
+                .socialSatisfaction(s.hasFamily() ? 65 : 45)
+                .familySatisfaction(s.childHungry() ? 25 : 70)
+                .comfortSatisfaction(s.distanceHome() < 16 ? 75 : 45)
+                .workPressure(s.employedOrOwner() ? 0.55 : 0.35)
+                .travelPressure(s.travelling() || s.migrating() ? 0.85 : 0.1)
+                .familyPressure(s.childHungry() ? 0.95 : s.hasFamily() ? 0.35 : 0.05)
+                .wealthGap(0.3)
+                .threat(s.knownDangerHere() > 0.6 ? 0.45 : 0.0, 12)
+                .darkness(s.night() ? 0.9 : s.evening() ? 0.5 : 0.0)
+                .sheltered(s.distanceHome() < 9)
+                .night(s.night())
+                .hasDependents(s.hasFamily())
+                .fear(s.knownDangerHere() * 60)
+                .intelligence(s.intelligence())
+                .curiosity(Math.max(20, Math.min(95, s.creativity())))
+                .familyOrientation(s.hasFamily() ? 70 : 45)
+                .seed(s.seed())
+                .build();
+
+        List<DecisionCandidate> candidates = new ArrayList<>(8);
+        candidates.add(DecisionCandidate.builder("eat", GoalKind.EAT)
+                .hungerRelief(0.9).routine(0.4)
+                .vetoFactor(s.hasFood() ? 1.0 : 0.0)
+                .minCommitmentTicks(40).build());
+        candidates.add(DecisionCandidate.builder("seek-food", GoalKind.SEEK_FOOD)
+                .hungerRelief(0.65).distanceBlocks(14).timeTicks(600)
+                .knownDanger(s.knownDangerHere()).build());
+        candidates.add(DecisionCandidate.builder("safety-home", GoalKind.SAFETY)
+                .safetyGain(0.9).distanceBlocks(Math.min(14, s.distanceHome()))
+                .obligation(s.night() ? 0.8 : 0.2).build());
+        candidates.add(DecisionCandidate.builder("family-care", GoalKind.FAMILY)
+                .familyValue(s.childHungry() ? 1.0 : 0.55).socialGain(0.4)
+                .obligation(s.childHungry() ? 0.95 : 0.3)
+                .vetoFactor(s.hasFamily() ? 1.0 : 0.0).build());
+        candidates.add(DecisionCandidate.builder("travel", GoalKind.TRAVEL)
+                .travelProgress(0.9).distanceBlocks(14).timeTicks(1200)
+                .obligation(s.travelling() || s.migrating() ? 0.9 : 0.0)
+                .knownDanger(s.knownDangerHere())
+                .vetoFactor(s.travelling() || s.migrating() ? 1.0 : 0.0).build());
+        candidates.add(DecisionCandidate.builder("work", GoalKind.WORK)
+                .workProgress(0.8).projectFit(0.65).routine(0.6)
+                .skillFit(0.5 + memory.skillEfficiency("work") - 1.0)
+                .preferenceBias(memory.preferenceFor("work", s.night() ? "night" : "day"))
+                .knownDanger(s.knownDangerHere())
+                .vetoFactor(s.night() ? 0.0 : 1.0).build());
+        candidates.add(DecisionCandidate.builder("rest", GoalKind.REST)
+                .restGain(0.9).routine(s.night() ? 0.9 : 0.1)
+                .vetoFactor(s.night() || s.evening() ? 1.0 : 0.0).build());
+        candidates.add(DecisionCandidate.builder("social", GoalKind.SOCIAL)
+                .socialGain(0.75).routine(s.evening() ? 0.8 : 0.25).build());
+
+        DecisionEngine.Decision decision = engine.decide(ctx, candidates);
+        if (decision != null && decision.candidate() != null) {
+            lastGoal = decision.candidate().kind();
+            lastGoalId = decision.candidate().id();
+        }
+        return lastGoal;
+    }
+
+    void recordDanger(BlockPos pos, double severity) {
+        if (pos != null) memory.recordDanger(pos.getX(), pos.getY(), pos.getZ(), severity, "", 0, true);
+    }
+
+    void recordResource(BlockPos pos, String kind, boolean success) {
+        if (pos == null) return;
+        if (success) {
+            memory.rememberPlace(ExperienceMemory.PlaceKind.RESOURCE,
+                    pos.getX(), pos.getY(), pos.getZ(), kind == null ? 0 : kind.hashCode() & 0xFFFF,
+                    true, 0.0, 0.8, "");
+            memory.recordOutcome("gather", kind == null ? "resource" : kind, "work", true, 0.7,
+                    ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
+        } else {
+            memory.markPlaceEmpty(ExperienceMemory.PlaceKind.RESOURCE,
+                    pos.getX(), pos.getZ(), kind == null ? 0 : kind.hashCode() & 0xFFFF);
+            memory.recordOutcome("gather", kind == null ? "resource" : kind, "work", false, 0.4,
+                    ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
+        }
+    }
+
+    void recordHelp(UUID who, boolean received, double magnitude) {
+        if (who != null) memory.recordHelp(who.toString(), received, magnitude, 0, 0, 0, false, false, 0);
+    }
+
+    void recordWorkOutcome(boolean success) {
+        memory.recordOutcome("work", "day", "work", success, success ? 0.65 : 0.35,
+                ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
+    }
+
+    double dangerAt(BlockPos pos) {
+        return pos == null ? 0 : memory.dangerAt(pos.getX(), pos.getZ(), 24);
+    }
+
+    void save(CompoundTag tag) {
+        tag.put("NpcBrainDecision", BrainNbt.toTag(engine.toMap()));
+        tag.put("NpcBrainMemory", BrainNbt.toTag(memory.toMap()));
+        tag.putString("NpcBrainGoal", lastGoal.name());
+        tag.putString("NpcBrainGoalId", lastGoalId);
+    }
+
+    void load(CompoundTag tag) {
+        engine = tag.contains("NpcBrainDecision")
+                ? DecisionEngine.fromMap(BrainNbt.fromTag(tag.getCompound("NpcBrainDecision")))
+                : new DecisionEngine();
+        memory = tag.contains("NpcBrainMemory")
+                ? ExperienceMemory.fromMap(BrainNbt.fromTag(tag.getCompound("NpcBrainMemory")))
+                : new ExperienceMemory();
+        lastLivedTick = -1;
+        try {
+            lastGoal = GoalKind.valueOf(tag.getString("NpcBrainGoal"));
+        } catch (RuntimeException e) {
+            lastGoal = GoalKind.WORK;
+        }
+        String id = tag.getString("NpcBrainGoalId");
+        lastGoalId = id == null || id.isBlank() ? "work" : id;
+    }
+}
