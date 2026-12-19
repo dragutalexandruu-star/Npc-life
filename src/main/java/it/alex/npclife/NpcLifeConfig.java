@@ -49,8 +49,8 @@ public final class NpcLifeConfig {
     public static int campMaxDistanceFromPlayer = 88;
     /** Distanza minima tra due accampamenti. */
     public static int campMinDistanceBetweenCamps = 256;
-    public static int campMinNpcs = 2;
-    public static int campMaxNpcs = 4;
+    public static int campMinNpcs = 4;
+    public static int campMaxNpcs = 6;
 
     // --- Pre-generazione accampamenti + evoluzione lenta pre-scoperta ---
     // Idea Alex: campi gia' spawnati sparsi intorno allo spawn, terreno

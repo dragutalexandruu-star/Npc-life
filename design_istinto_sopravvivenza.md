@@ -89,3 +89,17 @@ dei fallimenti, uscita dall'acqua, campo iniziale difendibile.
 Arco usato in combattimento, guardia notturna a rotazione, casa con porta
 chiusa di notte, percezione cadute avanzata, apprendimento per osservazione
 completo, taratura soglie sul playtest.
+
+## Pacchetto conoscenze fondatori (decisione Alex)
+Ogni accampamento nasce con 4-6 fondatori, mestieri complementari, che sanno
+già: usare e piazzare crafting table; craftare assi, bastoni, attrezzi,
+letto, porta, recinto; usare la cassa comune (depositare surplus, ritirare
+cibo/materiali per bisogno, senza svuotarla: scorte personali minime);
+usare letto e rifugio con porta di notte/pericolo; campfire e forno a
+distanza di sicurezza; torce e luce perimetrale; attrezzo giusto per blocco
+(ascia legno, piccone pietra/minerali, spada difesa, scudo anti-ranged);
+gestire fame e condividere cibo/materiali con compagni in difficoltà;
+aprire porte e cancelli senza bloccarsi. Queste conoscenze sono usate nelle
+routine quotidiane, non solo presenti in codice: crafting nel lavoro,
+cassa nel tick economia, rifugio nel rientro notturno, anello sicurezza
+intorno al fuoco, condivisione in famiglia/festa.

@@ -3173,6 +3173,7 @@ public class NpcEntity extends PathfinderMob {
         // Commercio interno al campo: bisogni veri contro surplus vero,
         // smeraldi veri, transazione atomica, niente duplicazione.
         tryInternalTrade(level, cfg);
+        tryCampChest(level);
         if (foodLevel >= 10 || countItem(Items.BREAD) > 0) return;
         BusinessData shop = EconomyService.nearestOpenSelling(
                 registry.businesses(), this.blockPosition(), Items.BREAD, 16.0 * 16.0);
@@ -3207,6 +3208,43 @@ public class NpcEntity extends PathfinderMob {
             other.brain.recordOutcome("trade", "internal", true, 0.5);
             setAnimAction(ANIM_WAVE, 30);
             return;
+        }
+    }
+
+    /** Cassa comune del campo: deposita surplus, ritira cibo se affamato.
+     *  Solo la cassa del proprio campo (posizione nota), mai casse player. */
+    private void tryCampChest(ServerLevel level) {
+        if (home == null) return;
+        BlockPos chestPos = home.offset(2, 0, -4);
+        if (this.blockPosition().distSqr(chestPos) > 64 || !chunkLoaded(level, chestPos)) return;
+        if (!(level.getBlockEntity(chestPos) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity chest)) return;
+        // Ritiro cibo se affamato e senza pane.
+        if (foodLevel < 10 && countItem(Items.BREAD) == 0) {
+            for (int i = 0; i < chest.getContainerSize(); i++) {
+                ItemStack stack = chest.getItem(i);
+                if (stack.is(Items.BREAD) && stack.getCount() > 0) {
+                    ItemStack taken = chest.removeItem(i, Math.min(4, stack.getCount()));
+                    addToInventory(taken);
+                    chest.setChanged();
+                    return;
+                }
+            }
+        }
+        // Deposito surplus: tronchi/assi oltre scorta personale.
+        Item surplusItem = countLogs() > 24 ? Items.OAK_LOG
+                : countItem(Items.OAK_PLANKS) > 48 ? Items.OAK_PLANKS : null;
+        if (surplusItem == null) return;
+        int amount = 16;
+        for (int i = 0; i < chest.getContainerSize(); i++) {
+            ItemStack stack = chest.getItem(i);
+            if (stack.isEmpty() || (stack.is(surplusItem) && stack.getCount() + amount <= 64)) {
+                if (!consumeItem(surplusItem, amount)) return;
+                if (stack.isEmpty()) chest.setItem(i, new ItemStack(surplusItem, amount));
+                else stack.grow(amount);
+                chest.setChanged();
+                brain.recordOutcome("store", "chest", true, 0.4);
+                return;
+            }
         }
     }
 
