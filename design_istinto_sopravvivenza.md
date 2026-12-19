@@ -103,3 +103,9 @@ aprire porte e cancelli senza bloccarsi. Queste conoscenze sono usate nelle
 routine quotidiane, non solo presenti in codice: crafting nel lavoro,
 cassa nel tick economia, rifugio nel rientro notturno, anello sicurezza
 intorno al fuoco, condivisione in famiglia/festa.
+
+Terraforming: se il lotto scelto e' ingombro/irregolare, prima si prepara:
+via erba/fiori/arbusti, buche riempite con terra vera raccolta, piattaforma
+naturale per capanna/recinto/cantiere e sentieri. Mai costruzioni del
+giocatore, alberi grandi solo se necessario con ripiantumazione, niente
+scavi enormi. Catena: scelta lotto -> preparazione terreno -> costruzione.

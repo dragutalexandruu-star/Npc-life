@@ -1395,11 +1395,35 @@ public class NpcEntity extends PathfinderMob {
      * Ogni cosa costa materiali veri controllati PRIMA di piazzare:
      * senza materiali non piazza nulla (niente blocchi dal nulla).
      */
+    /** Terraforming base: libera erba/fiori/arbusti nel lotto, riempie
+     *  buche con terra vera dall'inventario. Mai blocchi artificiali,
+     *  mai alberi grandi, niente scavi enormi. */
+    private void prepareLot(ServerLevel level, BlockPos center, int radius) {
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                BlockPos pos = center.offset(dx, 0, dz);
+                if (!chunkLoaded(level, pos)) continue;
+                BlockState state = level.getBlockState(pos);
+                if (state.is(Blocks.SHORT_GRASS) || state.is(Blocks.TALL_GRASS)
+                        || state.is(BlockTags.FLOWERS) || state.is(Blocks.DEAD_BUSH)
+                        || state.is(Blocks.FERN) || state.is(Blocks.SNOW)) {
+                    level.destroyBlock(pos, false, this);
+                } else if (state.isAir() && level.getBlockState(pos.below()).isAir()
+                        && countItem(Items.DIRT) > 0) {
+                    if (consumeItem(Items.DIRT, 1)) {
+                        level.setBlock(pos.below(), Blocks.DIRT.defaultBlockState(), 3);
+                    }
+                }
+            }
+        }
+    }
+
     private void buildSmallThing(ServerLevel level) {
         if (!canModifyWorld(level)) return;
         if (buildsDone >= effectiveBuildCap(60)) return; // tetto strutture pre-scoperta
         BlockPos base = findFreeSpotNearHome(level, 12);
         if (base == null) return;
+        prepareLot(level, base, 1);
         // Tipi pagabili adesso: [tipo, item costo, quantita']
         List<int[]> affordable = new ArrayList<>();
         if (countItem(Items.OAK_PLANKS) >= 4 && level.getBlockState(base.above()).isAir()) {
