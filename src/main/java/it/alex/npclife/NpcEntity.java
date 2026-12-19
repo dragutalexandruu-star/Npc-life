@@ -1419,129 +1419,55 @@ public class NpcEntity extends PathfinderMob {
     }
 
     private void buildSmallThing(ServerLevel level) {
-        if (!canModifyWorld(level)) return;
-        if (buildsDone >= effectiveBuildCap(60)) return; // tetto strutture pre-scoperta
-        BlockPos base = findFreeSpotNearHome(level, 12);
-        if (base == null) return;
-        prepareLot(level, base, 1);
-        // Tipi pagabili adesso: [tipo, item costo, quantita']
-        List<int[]> affordable = new ArrayList<>();
-        if (countItem(Items.OAK_PLANKS) >= 4 && level.getBlockState(base.above()).isAir()) {
-            affordable.add(new int[]{0, 4}); // lampione: palo+lanterna ~4 assi
+        // Niente costruzione casuale sparsa (playtest): ogni blocco appartiene
+        // a un progetto con scopo. Sentiero verso il cancello, lampione lungo
+        // il sentiero, riparazione recinto. Senza progetto: prepara terreno.
+        if (!canModifyWorld(level) || home == null) return;
+        if (buildsDone >= effectiveBuildCap(60)) return;
+        // 1) Sentiero campo -> cancello sud, un blocco alla volta.
+        for (int dz = 3; dz <= 7; dz++) {
+            BlockPos ground = home.offset(0, -1, dz);
+            if (chunkLoaded(level, ground) && level.getBlockState(ground).is(Blocks.GRASS_BLOCK)
+                    && level.getBlockState(ground.above()).isAir()) {
+                level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
+                buildsDone++;
+                brain.recordOutcome("build", "path", true, 0.5);
+                return;
+            }
         }
-        if (countItem(Items.OAK_PLANKS) >= 2) affordable.add(new int[]{1, 2}); // panchina
-        if (countItem(Items.COBBLESTONE) >= 2) affordable.add(new int[]{2, 2}); // muretto
-        if (level.getBlockState(base.below()).is(Blocks.GRASS_BLOCK)
-                && (countItem(Items.COBBLESTONE) >= 1 || countItem(Items.OAK_PLANKS) >= 1)) {
-            affordable.add(new int[]{3, 1}); // sentiero battuto
-        }
-        if (affordable.isEmpty()) return;
-        int[] choice = affordable.get(this.random.nextInt(affordable.size()));
-        boolean placed = false;
-        Item costItem = Items.OAK_PLANKS;
-        switch (choice[0]) {
-            case 0 -> placed = placeIfAir(level, base, Blocks.OAK_FENCE.defaultBlockState())
-                    && placeIfAir(level, base.above(), Blocks.LANTERN.defaultBlockState());
-            case 1 -> placed = placeIfAir(level, base, Blocks.OAK_STAIRS.defaultBlockState());
-            case 2 -> { costItem = Items.COBBLESTONE;
-                    placed = placeIfAir(level, base, Blocks.COBBLESTONE_WALL.defaultBlockState()); }
-            default -> {
-                costItem = countItem(Items.COBBLESTONE) >= 1 ? Items.COBBLESTONE : Items.OAK_PLANKS;
-                BlockPos ground = base.below();
-                if (chunkLoaded(level, ground) && level.getBlockEntity(ground) == null
-                        && level.getBlockState(ground).is(Blocks.GRASS_BLOCK)) {
-                    placed = level.setBlock(ground, Blocks.DIRT_PATH.defaultBlockState(), 3);
+        // 2) Lampione lungo il sentiero (solo due punti funzionali).
+        for (int dz : new int[]{3, 6}) {
+            BlockPos base = home.offset(1, 0, dz);
+            if (chunkLoaded(level, base) && level.getBlockState(base).isAir()
+                    && countItem(Items.OAK_PLANKS) >= 4) {
+                if (placeIfAir(level, base, Blocks.OAK_FENCE.defaultBlockState())
+                        && placeIfAir(level, base.above(), Blocks.LANTERN.defaultBlockState())) {
+                    consumeItem(Items.OAK_PLANKS, 4);
+                    buildsDone++;
+                    brain.recordOutcome("build", "lamp", true, 0.5);
+                    return;
                 }
             }
         }
-        if (placed && consumeItem(costItem, choice[1])) {
-            buildsDone++;
-            brain.recordOutcome("build", job, true, 0.65); // reward
-            foodLevel = Math.max(0, foodLevel - 1); // lavorare consuma fame, come un player
-            workAt(base, 28); // braccio che lavora verso l'opera appena fatta
-            VisualEffects.work(level, this, job, 3); // opera finita, se il player guarda
-        }
-    }
-
-    /** Pianta solo semi/fiori/arboscelli veri che ha in inventario (consumati). */
-    private void plantSomething(ServerLevel level) {
-        if (!canModifyWorld(level)) return;
-        if (buildsDone >= effectiveBuildCap(80)) return; // tetto strutture pre-scoperta
-        Item[] items = {Items.POPPY, Items.DANDELION, Items.OAK_SAPLING,
-                Items.BIRCH_SAPLING, Items.SWEET_BERRIES};
-        BlockState[] plants = {
-                Blocks.POPPY.defaultBlockState(), Blocks.DANDELION.defaultBlockState(),
-                Blocks.OAK_SAPLING.defaultBlockState(), Blocks.BIRCH_SAPLING.defaultBlockState(),
-                Blocks.SWEET_BERRY_BUSH.defaultBlockState()};
-        List<Integer> owned = new ArrayList<>();
-        for (int i = 0; i < items.length; i++) if (countItem(items[i]) > 0) owned.add(i);
-        if (owned.isEmpty()) return; // senza semi veri non pianta nulla
-        BlockPos base = findFreeSpotNearHome(level, 20);
-        if (base == null) return;
-        int pick = owned.get(this.random.nextInt(owned.size()));
-        if (placeIfAir(level, base, plants[pick]) && consumeItem(items[pick], 1)) {
-            buildsDone++;
-            workAt(base, 24); // si china/pianta verso il punto seminato
-            VisualEffects.work(level, this, job, 3);
-        }
-    }
-
-    private BlockPos findFreeSpotNearHome(ServerLevel level, int radius) {
-        for (int i = 0; i < 12; i++) {
-            int x = home.getX() + this.random.nextInt(radius * 2 + 1) - radius;
-            int z = home.getZ() + this.random.nextInt(radius * 2 + 1) - radius;
-            if (!chunkLoaded(level, x, z)) continue; // mai generare terreno nuovo
-            int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
-            BlockPos pos = new BlockPos(x, y, z);
-            BlockState ground = level.getBlockState(pos.below());
-            if (level.getBlockState(pos).isAir() && level.getBlockEntity(pos.below()) == null
-                    && (ground.is(Blocks.GRASS_BLOCK) || ground.is(Blocks.DIRT) || ground.is(Blocks.PODZOL)
-                    || ground.is(Blocks.COARSE_DIRT) || ground.is(Blocks.SAND) || ground.is(Blocks.GRAVEL)
-                    || ground.is(Blocks.SNOW_BLOCK) || ground.is(Blocks.MOSS_BLOCK)
-                    || ground.is(Blocks.STONE) || ground.is(Blocks.COBBLESTONE))) {
-                return pos;
+        // 3) Riparazione recinto perimetrale se manca un pezzo.
+        for (int d = -7; d <= 7; d++) {
+            for (BlockPos pos : new BlockPos[]{home.offset(d, 0, -7), home.offset(d, 0, 7),
+                    home.offset(-7, 0, d), home.offset(7, 0, d)}) {
+                if (d == 0 && pos.getZ() == home.getZ() + 7) continue; // cancello
+                if (chunkLoaded(level, pos) && level.getBlockState(pos).isAir()
+                        && countItem(Items.OAK_PLANKS) >= 2) {
+                    if (placeIfAir(level, pos, Blocks.OAK_FENCE.defaultBlockState())) {
+                        consumeItem(Items.OAK_PLANKS, 2);
+                        buildsDone++;
+                        return;
+                    }
+                }
             }
         }
-        return null;
+        // Nessun progetto sensato: prepara terreno intorno al campo.
+        prepareLot(level, home, 3);
     }
 
-    private boolean placeIfAir(ServerLevel level, BlockPos pos, BlockState state) {
-        if (!chunkLoaded(level, pos) || !canModifyWorld(level)) return false;
-        if (!level.getBlockState(pos).isAir() || level.getBlockEntity(pos) != null) return false;
-        return level.setBlock(pos, state, 3);
-    }
-
-    /**
-     * Falo' serale vicino a casa: consuma un falo' vero, oppure la sua ricetta
-     * (3 tronchi + carbone/carbonella + 3 bastoni). Senza materiali: niente fuoco.
-     */
-    private void maybePlaceCampfire(ServerLevel level, BlockPos near) {
-        BlockPos pos = near.offset(1, 0, 0);
-        if (!chunkLoaded(level, pos) || !canModifyWorld(level)) return;
-        if (!level.getBlockState(pos).isAir() || level.getBlockEntity(pos) != null
-                || !level.getBlockState(pos.below()).isSolidRender(level, pos.below())) return;
-        boolean paid;
-        if (countItem(Items.CAMPFIRE) > 0) {
-            paid = consumeItem(Items.CAMPFIRE, 1);
-        } else if (countLogs() >= 3 && countItem(Items.STICK) >= 3
-                && (countItem(Items.COAL) > 0 || countItem(Items.CHARCOAL) > 0)) {
-            paid = consumeAnyLog(3) && consumeItem(Items.STICK, 3)
-                    && (consumeItem(Items.COAL, 1) || consumeItem(Items.CHARCOAL, 1));
-        } else {
-            return;
-        }
-        if (paid && level.setBlock(pos, Blocks.CAMPFIRE.defaultBlockState(), 3)) {
-            workAt(pos, 24); // accende il falo' guardandolo
-            VisualEffects.campfire(level, pos); // fuoco appena acceso
-        }
-    }
-
-    /**
-     * Piccola casa 5x5: pareti legno, tetto, porta aperta, torcia se la ha.
-     * Solo su terreno piatto libero: pavimento solo sopra erba/terra/podzol
-     * senza block entity, volume senza blocchi ne' entita', chunk caricati.
-     * Costo reale HOUSE_PLANK_COST assi (vedi costante), consumate davvero.
-     */
     private void buildHouse(ServerLevel level) {
         if (!canModifyWorld(level) || countItem(Items.OAK_PLANKS) < HOUSE_PLANK_COST) return;
         BlockPos spot = findFreeSpotNearHome(level, 20);
