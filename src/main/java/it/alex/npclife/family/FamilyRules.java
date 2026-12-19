@@ -24,7 +24,7 @@ public final class FamilyRules {
     public static boolean canCourt(UUID aId, FamilyData a, float aLikesB,
                                    UUID bId, FamilyData b, float bLikesA) {
         if (!FamilyConfig.familyEnabled) return false;
-        if (a == null || b == null) return false;
+        if (a == null || b == null || a == b) return false;
         if (!a.stage().canPartner || !b.stage().canPartner) return false;
         if (a.hasPartner() || b.hasPartner()) return false;
         if (Genealogy.isCloseRelative(aId, a, bId, b)) return false;
