@@ -297,70 +297,138 @@ public final class CampManager {
         return base * 3 / 4 + level.random.nextInt((int) Math.min(Integer.MAX_VALUE, base / 2 + 1));
     }
 
-    /** Cerca un punto idoneo già generato/caricato e fonda un piccolo accampamento. */
+    /** Esito fondazione con messaggio chiaro per il comando manuale. */
+    public record CampSpawnResult(boolean ok, String message) {}
+
+    private static String lastBuildFailure = null;
+
+    /** Fondazione naturale durante esplorazione: regole piene (256 tra campi). */
     public static boolean trySpawnCampNear(ServerLevel level, ServerPlayer player) {
-        if (level.dimension() != Level.OVERWORLD) return false; // campi solo overworld
+        return trySpawnCamp(level, player, false).ok();
+    }
+
+    /**
+     * Comando manuale /npc camp (richiesta Alex 2026-12-19): deve quasi
+     * sempre riuscire in terreno normale. Cerca molti candidati a distanze
+     * variabili intorno al player, prepara il terreno rimuovendo gli
+     * ostacoli naturali nel footprint e prova piu' siti finche' uno riesce.
+     * La separazione dai campi esistenti scende a 24 (niente sovrapposizione
+     * dei recinti) invece dei 256 della scoperta naturale: chi usa il
+     * comando sta testando vicino a dove si trova. Mai distruggere
+     * costruzioni del giocatore, strutture artificiali o blocchi preziosi:
+     * quei siti vengono scartati e si prova il successivo.
+     */
+    public static CampSpawnResult trySpawnCampManual(ServerLevel level, ServerPlayer player) {
+        return trySpawnCamp(level, player, true);
+    }
+
+    private static CampSpawnResult trySpawnCamp(ServerLevel level, ServerPlayer player,
+                                                boolean manual) {
+        if (level.dimension() != Level.OVERWORLD) {
+            return new CampSpawnResult(false, "Gli accampamenti esistono solo in overworld.");
+        }
         CampRegistry registry = CampRegistry.get(level);
         if (registry.camps().size() >= CampRegistry.MAX_REGISTERED_CAMPS) {
-            NpcLifeMod.LOGGER.debug("NPC Life: tetto campi registrati ({}) raggiunto, "
-                    + "niente nuove fondazioni", CampRegistry.MAX_REGISTERED_CAMPS);
-            return false;
+            return new CampSpawnResult(false, "Registro campi pieno ("
+                    + CampRegistry.MAX_REGISTERED_CAMPS + " campi): niente nuove fondazioni.");
         }
-        BlockPos bestSpot = null;
-        int bestScore = -1;
-        for (int attempt = 0; attempt < 16; attempt++) {
-            double angle = level.random.nextDouble() * Math.PI * 2;
-            int dist = NpcLifeConfig.campMinDistanceFromPlayer
-                    + level.random.nextInt(Math.max(1,
-                            NpcLifeConfig.campMaxDistanceFromPlayer - NpcLifeConfig.campMinDistanceFromPlayer));
-            int x = player.blockPosition().getX() + (int) Math.round(Math.cos(angle) * dist);
-            int z = player.blockPosition().getZ() + (int) Math.round(Math.sin(angle) * dist);
-            BlockPos spot = surfaceSpot(level, x, z, null);
-            if (spot == null) continue;
-            if (registry.isTooCloseToExistingCamp(spot, NpcLifeConfig.campMinDistanceBetweenCamps)) continue;
-            // Niente campi dentro/accanto a villaggi, NPC esistenti o altri player
-            // (niente pop-in davanti a qualcuno).
-            if (!level.getEntitiesOfClass(NpcEntity.class, new AABB(spot).inflate(40)).isEmpty()) continue;
-            if (!level.getEntitiesOfClass(AbstractVillager.class, new AABB(spot).inflate(40)).isEmpty()) continue;
+        int minBetweenCamps = manual ? 24 : NpcLifeConfig.campMinDistanceBetweenCamps;
+        int entityExclusion = manual ? 16 : 40;
+        int playerExclusion = manual ? 16 : 48;
+        // Candidati: manuale = anelli deterministici a distanze variabili
+        // (decorrelati, passo angolare ampio); naturale = casuali 56-88.
+        List<int[]> points = new ArrayList<>();
+        if (manual) {
+            int[] rings = {24, 32, 40, 48, 56, 72, 88, 104, 128};
+            double phase = level.random.nextDouble() * Math.PI * 2;
+            for (int ring = 0; ring < rings.length; ring++) {
+                int steps = 16;
+                for (int i = 0; i < steps; i++) {
+                    double angle = phase + (Math.PI * 2 * i / steps) + ring * 0.37;
+                    points.add(new int[]{
+                            player.blockPosition().getX() + (int) Math.round(Math.cos(angle) * rings[ring]),
+                            player.blockPosition().getZ() + (int) Math.round(Math.sin(angle) * rings[ring])});
+                }
+            }
+        } else {
+            for (int attempt = 0; attempt < 24; attempt++) {
+                double angle = level.random.nextDouble() * Math.PI * 2;
+                int dist = NpcLifeConfig.campMinDistanceFromPlayer
+                        + level.random.nextInt(Math.max(1,
+                                NpcLifeConfig.campMaxDistanceFromPlayer
+                                        - NpcLifeConfig.campMinDistanceFromPlayer));
+                points.add(new int[]{
+                        player.blockPosition().getX() + (int) Math.round(Math.cos(angle) * dist),
+                        player.blockPosition().getZ() + (int) Math.round(Math.sin(angle) * dist)});
+            }
+        }
+        record Candidate(BlockPos spot, int score, double dist) {}
+        List<Candidate> candidates = new ArrayList<>();
+        int rejectedSurface = 0, rejectedClose = 0, rejectedEntities = 0;
+        for (int[] point : points) {
+            BlockPos spot = surfaceSpot(level, point[0], point[1], null);
+            if (spot == null) { rejectedSurface++; continue; }
+            if (registry.isTooCloseToExistingCamp(spot, minBetweenCamps)) {
+                rejectedClose++; continue;
+            }
+            if (!level.getEntitiesOfClass(NpcEntity.class,
+                    new AABB(spot).inflate(entityExclusion)).isEmpty()
+                    || !level.getEntitiesOfClass(AbstractVillager.class,
+                            new AABB(spot).inflate(entityExclusion)).isEmpty()) {
+                rejectedEntities++; continue;
+            }
             boolean playerTooClose = false;
             for (ServerPlayer other : level.players()) {
-                if (other.blockPosition().distSqr(spot) < 48.0 * 48.0) { playerTooClose = true; break; }
+                if (other != player
+                        && other.blockPosition().distSqr(spot) < (double) playerExclusion * playerExclusion) {
+                    playerTooClose = true; break;
+                }
             }
-            if (playerTooClose) continue;
-            // Preferisci siti ricchi di risorse essenziali (regola Alex);
-            // se nessuno e' ricco, vince il migliore e la semina garantisce il resto.
+            if (playerTooClose) { rejectedEntities++; continue; }
             int score = CampResources.resourceScore(level, spot);
-            if (score < 10 && attempt < 15) {
-                if (score > bestScore) { bestScore = score; bestSpot = spot; }
-                continue;
-            }
-            if (bestSpot != null && bestScore > score) spot = bestSpot;
-            if (!buildSmallCamp(level, spot)) {
-                // Sito non costruibile in sicurezza (footprint bloccato):
-                // niente campo fantasma registrato, si cerca un altro sito.
-                if (spot == bestSpot) { bestSpot = null; bestScore = -1; }
-                continue;
-            }
+            double dist = Math.sqrt(player.blockPosition().distSqr(spot));
+            candidates.add(new Candidate(spot, score, dist));
+        }
+        // Risorse essenziali vicino (regola Alex) ordinano, non bloccano:
+        // si provano piu' siti in ordine finche' uno si costruisce davvero.
+        candidates.sort(Comparator.comparingDouble(
+                (Candidate c) -> c.score() * 4.0 - c.dist() / 16.0).reversed());
+        int buildTried = 0;
+        int maxBuilds = manual ? 20 : 8;
+        for (Candidate candidate : candidates) {
+            if (buildTried >= maxBuilds) break;
+            // Due candidati vicini: se il primo fallisce per un albero, il
+            // secondo a pochi blocchi fallirebbe uguale; ma con la
+            // preparazione terreno gli ostacoli naturali si rimuovono, quindi
+            // vale comunque provare i migliori.
+            buildTried++;
+            BlockPos spot = candidate.spot();
+            if (!buildSmallCamp(level, spot)) continue;
             CampRegistry.Camp founded = registry.addCamp(spot, level.getGameTime());
-            if (founded == null) return false; // tetto (race impossibile, difesa)
-            spawnCampNpcs(level, spot, false);
-            CultureService.onCampFounded(level, founded); // tratti/cronaca/vessillo da subito
-            NpcLifeMod.LOGGER.info("NPC Life: nuovo accampamento a {} {} {}", spot.getX(), spot.getY(), spot.getZ());
-            return true;
-        }
-        // Nessun sito ricco: fonda comunque nel migliore trovato,
-        // la semina in buildSmallCamp garantisce le risorse mancanti.
-        if (bestSpot != null) {
-            if (!buildSmallCamp(level, bestSpot)) return false;
-            CampRegistry.Camp founded = registry.addCamp(bestSpot, level.getGameTime());
-            if (founded == null) return false;
-            spawnCampNpcs(level, bestSpot, false);
+            if (founded == null) {
+                return new CampSpawnResult(false, "Registro campi pieno.");
+            }
+            int spawned = spawnCampNpcs(level, spot, false);
             CultureService.onCampFounded(level, founded);
-            NpcLifeMod.LOGGER.info("NPC Life: nuovo accampamento a {} {} {} (sito migliore, risorse seminate)",
-                    bestSpot.getX(), bestSpot.getY(), bestSpot.getZ());
-            return true;
+            NpcLifeMod.LOGGER.info(
+                    "NPC Life: nuovo accampamento a {} {} {} con {} fondatori (manuale={})",
+                    spot.getX(), spot.getY(), spot.getZ(), spawned, manual);
+            return new CampSpawnResult(true,
+                    "Accampamento fondato a " + spot.getX() + ", " + spot.getY() + ", "
+                            + spot.getZ() + " (" + Math.round(candidate.dist())
+                            + " blocchi da te) con " + spawned + " abitanti.");
         }
-        return false;
+        String detail = "punti provati " + points.size()
+                + ": terreno/acqua/pendenza/costruzioni " + rejectedSurface
+                + ", troppo vicini a un campo esistente " + rejectedClose
+                + ", persone/villaggi vicini " + rejectedEntities
+                + ", siti validi ma non costruibili " + buildTried
+                + (lastBuildFailure != null ? " (ultimo motivo: " + lastBuildFailure + ")" : "");
+        NpcLifeMod.LOGGER.info("NPC Life: fondazione campo fallita (manuale={}): {}",
+                manual, detail);
+        return new CampSpawnResult(false,
+                "Nessun campo fondato: " + detail
+                        + ". Prova in pianura aperta, lontano da villaggi e costruzioni.");
     }
 
     // ================= Pre-generazione accampamenti =================
@@ -1345,14 +1413,18 @@ public final class CampManager {
         if (!level.hasChunk(x >> 4, z >> 4)) return null;
         int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
         BlockPos pos = new BlockPos(x, y, z);
+        // Suolo naturale qualsiasi (anche roccia affiorante, terracotta,
+        // fango) o acqua bassa con fondo naturale: la preparazione terreno
+        // livella/riempie. Erba alta/fiori/neve al centro sono rimovibili,
+        // non un motivo di rifiuto; niente canSeeSky: sotto una chioma si
+        // pulisce il footprint (richiesta Alex: rimuovere cio' che blocca).
         BlockState ground = level.getBlockState(pos.below());
-        boolean goodGround = ground.is(Blocks.GRASS_BLOCK) || ground.is(Blocks.DIRT)
-                || ground.is(Blocks.COARSE_DIRT) || ground.is(Blocks.PODZOL)
-                || ground.is(Blocks.SAND) || ground.is(Blocks.GRAVEL)
-                || ground.is(Blocks.SNOW_BLOCK) || ground.is(Blocks.MOSS_BLOCK);
+        boolean goodGround = isNaturalSupport(ground)
+                || (ground.getFluidState().isSource()
+                        && ground.is(Blocks.WATER) && shallowWaterBottom(level, pos.below()) != null);
         if (!goodGround) return null;
-        if (!level.getBlockState(pos).isAir() || !level.getBlockState(pos.above()).isAir()) return null;
-        if (!level.canSeeSky(pos)) return null;
+        if (!isFreeOrClearable(level.getBlockState(pos))
+                || !isFreeOrClearable(level.getBlockState(pos.above()))) return null;
         // Pendenza dolce: angoli entro 3 blocchi di altezza.
         for (int[] c : SLOPE_CORNERS) {
             if (requireNeighborChunks) {
@@ -1361,14 +1433,21 @@ public final class CampManager {
                 return null; // angolo fuori dal chunk centrale: non valutabile senza generare
             }
             int cy = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x + c[0], z + c[1]);
-            if (Math.abs(cy - y) > 3) return null;
+            if (Math.abs(cy - y) > 5) return null; // oltre: pendenza estrema
+        }
+        if (requireNeighborChunks) {
+            // Footprint recinto +-7: i chunk degli angoli devono essere
+            // caricati, altrimenti la costruzione morirebbe a meta' piano.
+            for (int[] c : new int[][]{{-8, -8}, {8, -8}, {-8, 8}, {8, 8}}) {
+                if (!level.hasChunk((x + c[0]) >> 4, (z + c[1]) >> 4)) return null;
+            }
         }
         if (hasArtificialNear(level, pos, exemptCenter)) return null;
         return pos;
     }
 
     private static boolean hasArtificialNear(ServerLevel level, BlockPos center, BlockPos exemptCenter) {
-        int radius = 12;
+        int radius = 9;
         int minCx = (center.getX() - radius) >> 4;
         int maxCx = (center.getX() + radius) >> 4;
         int minCz = (center.getZ() - radius) >> 4;
@@ -1391,7 +1470,7 @@ public final class CampManager {
                     long ez = z - exemptCenter.getZ();
                     if (ex * ex + ez * ez <= 8L * 8L) continue; // strutture del campo stesso (tenda, negozi a ±5,±5)
                 }
-                for (int dy = -4; dy <= 6; dy++) {
+                for (int dy = -2; dy <= 5; dy++) {
                     scan.set(x, center.getY() + dy, z);
                     BlockState state = level.getBlockState(scan);
                     if (state.isAir()) continue;
@@ -1526,13 +1605,17 @@ public final class CampManager {
                 || !planCampCore(level, plan, center, baseY)
                 || !planFence(level, plan, center, baseY)
                 || !planHutRoof(level, plan, center, baseY)) {
+            lastBuildFailure = plan.failure;
             NpcLifeMod.LOGGER.debug(
                     "NPC Life: sito campo {} rifiutato prima di costruire ({})",
                     center.toShortString(), plan.failure);
             return false;
         }
         planCampPath(level, plan, center, baseY); // cosmetico: mai bloccante
-        if (!executeCampPlan(level, plan, center)) return false;
+        if (!executeCampPlan(level, plan, center)) {
+            lastBuildFailure = "esecuzione/rollback";
+            return false;
+        }
         CampResources.ensureEssentialResources(level, center);
         for (BlockPos ground : plan.pathGround) {
             if (level.hasChunkAt(ground)
@@ -1551,7 +1634,7 @@ public final class CampManager {
         for (int dx = -2; dx <= 2; dx++) {
             for (int dz = -6; dz <= -3; dz++) {
                 if (!planFlatColumn(level, plan, center.getX() + dx, center.getZ() + dz,
-                        baseY, true, baseY + 3)) return false;
+                        baseY, true, baseY + 6)) return false;
             }
         }
         // Muri bassi in assi su tutto il perimetro, porta a sud (0,-3).
@@ -1626,7 +1709,7 @@ public final class CampManager {
                 {3, 2}, {3, -2}, {-3, -4}, {-3, 2}, {3, -3}};
         for (int[] c : columns) {
             if (!planFlatColumn(level, plan, center.getX() + c[0], center.getZ() + c[1],
-                    baseY, false, baseY + 3)) return false;
+                    baseY, false, baseY + 5)) return false;
         }
         if (!planAt(level, plan, center, 0, 0, baseY,
                 Blocks.CAMPFIRE.defaultBlockState())) return false;
@@ -1675,49 +1758,43 @@ public final class CampManager {
         for (int d = -6; d <= 7; d++) perimeter.add(new int[]{7, d});
         for (int d = 6; d >= -7; d--) perimeter.add(new int[]{d, 7});
         for (int d = 6; d >= -6; d--) perimeter.add(new int[]{-7, d});
-        int firstY = Integer.MIN_VALUE;
         int prevY = Integer.MIN_VALUE;
         for (int[] c : perimeter) {
             boolean gate = c[0] == 0 && c[1] == 7;
             int y = planFenceColumn(level, plan, center.getX() + c[0], center.getZ() + c[1],
-                    baseY, gate ? Blocks.OAK_FENCE_GATE.defaultBlockState()
+                    baseY, prevY, gate ? Blocks.OAK_FENCE_GATE.defaultBlockState()
                             : Blocks.OAK_FENCE.defaultBlockState());
             if (y == Integer.MIN_VALUE) return false;
-            if (prevY != Integer.MIN_VALUE && Math.abs(y - prevY) > 1) {
-                return plan.fail("salto recinto >1 a " + (center.getX() + c[0])
-                        + "," + (center.getZ() + c[1]));
-            }
-            if (firstY == Integer.MIN_VALUE) firstY = y;
             prevY = y;
-        }
-        if (Math.abs(prevY - firstY) > 1) {
-            return plan.fail("salto recinto >1 alla chiusura del perimetro");
         }
         return true;
     }
 
-    /** Ritorna la quota terreno fotografata, o Integer.MIN_VALUE se rifiutata. */
+    /**
+     * Colonna recinto: la quota segue il terreno ma viene livellata verso
+     * il vicino (salto massimo 1) riempiendo buche/acqua bassa o tagliando
+     * rilievi naturali, invece di rifiutare il sito per un gradino.
+     * Ritorna la quota scelta, o Integer.MIN_VALUE se impossibile
+     * (acqua profonda, artificiale, pendenza estrema).
+     */
     private static int planFenceColumn(ServerLevel level, CampPlan plan, int x, int z,
-                                       int centerY, BlockState state) {
+                                       int centerY, int prevY, BlockState state) {
         int surfaceY = groundY(level, x, z);
         if (surfaceY < 0) {
             plan.fail("chunk recinto non caricato a " + x + "," + z);
             return Integer.MIN_VALUE;
         }
-        if (Math.abs(surfaceY - centerY) > 3) {
-            plan.fail("recinto troppo in pendenza a " + x + "," + z);
+        int y = Math.max(centerY - 4, Math.min(centerY + 4, surfaceY));
+        if (prevY != Integer.MIN_VALUE) {
+            y = Math.max(prevY - 1, Math.min(prevY + 1, y));
+        }
+        if (!planFlatColumn(level, plan, x, z, y, false, y + 3)) {
             return Integer.MIN_VALUE;
         }
-        if (!isNaturalSupport(level.getBlockState(new BlockPos(x, surfaceY - 1, z)))) {
-            plan.fail("supporto recinto non naturale a " + x + "," + z);
+        if (!planStructure(level, plan, new BlockPos(x, y, z), state)) {
             return Integer.MIN_VALUE;
         }
-        if (!planStructure(level, plan, new BlockPos(x, surfaceY, z), state)) {
-            return Integer.MIN_VALUE;
-        }
-        // Metà alta di erba/fiori alti sopra lo steccato: via con la pulizia.
-        clearVegetation(level, plan, x, z, surfaceY + 1, surfaceY + 1);
-        return surfaceY;
+        return y;
     }
 
     /**
@@ -1732,24 +1809,65 @@ public final class CampManager {
                                           int baseY, boolean plankFloor, int clearTopY) {
         int surfaceY = groundY(level, x, z);
         if (surfaceY < 0) return plan.fail("chunk non caricato a " + x + "," + z);
-        if (Math.abs(surfaceY - baseY) > 2) {
+        if (Math.abs(surfaceY - baseY) > 4) {
             return plan.fail("pendenza eccessiva a " + x + "," + z
                     + " (superficie " + surfaceY + ", base " + baseY + ")");
         }
-        if (surfaceY <= baseY) {
-            BlockPos support = new BlockPos(x, surfaceY - 1, z);
-            if (!isNaturalSupport(level.getBlockState(support))) {
-                return plan.fail("supporto non naturale a " + x + "," + z);
+        if (surfaceY > baseY) {
+            // Rilievo: si taglia dall'alto solo natura (terreno morbido,
+            // roccia naturale non preziosa, piante/tronchi/foglie). Mai
+            // artificiali, block entity, minerali o lava: sito rifiutato.
+            for (int y = surfaceY - 1; y >= baseY; y--) {
+                BlockPos cell = new BlockPos(x, y, z);
+                BlockState current = level.getBlockState(cell);
+                if (!isNaturalSupport(current) && !isClearableObstacle(current)) {
+                    return plan.fail("rilievo non livellabile (" + current.getBlock()
+                            + ") a " + cell.toShortString());
+                }
+                plan.touch(level, cell);
+                plan.groundWork.add(new CampPlacement(cell.immutable(),
+                        Blocks.AIR.defaultBlockState()));
             }
+        }
+        // Supporto sotto la quota base: se e' acqua bassa, aria (buca),
+        // pianta o tronco, si cerca il fondo naturale entro 5 blocchi e si
+        // riempie con terra (fondamenta). Acqua profonda/lava/artificiale
+        // = sito impossibile, si prova un altro candidato.
+        BlockPos support = new BlockPos(x, baseY - 1, z);
+        BlockState supportState = level.getBlockState(support);
+        if (!isNaturalSupport(supportState)) {
+            BlockPos bottom = null;
+            for (int y = baseY - 1; y >= baseY - 5; y--) {
+                BlockState cell = level.getBlockState(new BlockPos(x, y, z));
+                if (isNaturalSupport(cell)) { bottom = new BlockPos(x, y, z); break; }
+                if (!cell.isAir() && !isClearableObstacle(cell)
+                        && !(cell.is(Blocks.WATER) && !cell.getFluidState().isEmpty())) {
+                    return plan.fail("supporto non naturale (" + cell.getBlock()
+                            + ") a " + x + "," + y + "," + z);
+                }
+            }
+            if (bottom == null) {
+                return plan.fail("acqua profonda o buca senza fondo a " + x + "," + z);
+            }
+            for (int y = bottom.getY() + 1; y < baseY; y++) {
+                BlockPos cell = new BlockPos(x, y, z);
+                plan.touch(level, cell);
+                BlockState fill = plankFloor && y == baseY - 1
+                        ? Blocks.OAK_PLANKS.defaultBlockState()
+                        : Blocks.DIRT.defaultBlockState();
+                plan.groundWork.add(new CampPlacement(cell.immutable(), fill));
+            }
+        } else if (surfaceY <= baseY) {
+            // Fondamenta nelle buche sopra il supporto naturale.
             for (int y = surfaceY; y < baseY; y++) {
                 BlockPos cell = new BlockPos(x, y, z);
                 BlockState current = level.getBlockState(cell);
-                if (!current.isAir() && !isClearablePlant(current)) {
+                if (!current.isAir() && !isClearableObstacle(current)
+                        && !current.is(Blocks.WATER)) {
                     return plan.fail("fondamenta bloccata da " + current.getBlock()
                             + " a " + cell.toShortString());
                 }
                 plan.touch(level, cell);
-                if (isClearablePlant(current)) plan.clearCells.add(cell.immutable());
                 BlockState fill = plankFloor && y == baseY - 1
                         ? Blocks.OAK_PLANKS.defaultBlockState()
                         : Blocks.DIRT.defaultBlockState();
@@ -1760,28 +1878,11 @@ public final class CampManager {
                 plan.groundWork.add(new CampPlacement(support.immutable(),
                         Blocks.OAK_PLANKS.defaultBlockState()));
             }
-        } else {
-            // Rilievo: si rimuove dall'alto solo terreno naturale morbido.
-            for (int y = surfaceY - 1; y >= baseY; y--) {
-                BlockPos cell = new BlockPos(x, y, z);
-                BlockState current = level.getBlockState(cell);
-                if (!isNaturalSoftGround(current)) {
-                    return plan.fail("rilievo non livellabile (" + current.getBlock()
-                            + ") a " + cell.toShortString());
-                }
-                plan.touch(level, cell);
-                plan.groundWork.add(new CampPlacement(cell.immutable(),
-                        Blocks.AIR.defaultBlockState()));
-            }
-            BlockPos support = new BlockPos(x, baseY - 1, z);
-            if (!isNaturalSupport(level.getBlockState(support))) {
-                return plan.fail("supporto non naturale a " + x + "," + z);
-            }
-            if (plankFloor) {
-                plan.touch(level, support);
-                plan.groundWork.add(new CampPlacement(support.immutable(),
-                        Blocks.OAK_PLANKS.defaultBlockState()));
-            }
+        }
+        if (plankFloor && surfaceY > baseY) {
+            plan.touch(level, support);
+            plan.groundWork.add(new CampPlacement(support.immutable(),
+                    Blocks.OAK_PLANKS.defaultBlockState()));
         }
         clearVegetation(level, plan, x, z, baseY, clearTopY);
         return true;
@@ -1797,12 +1898,12 @@ public final class CampManager {
             return plan.fail("cella pianificata due volte a " + pos.toShortString());
         }
         BlockState current = level.getBlockState(pos);
-        if (!current.isAir() && !isClearablePlant(current)) {
+        if (!current.isAir() && !isClearableObstacle(current)) {
             return plan.fail("cella occupata da " + current.getBlock()
                     + " a " + pos.toShortString());
         }
         plan.touch(level, pos);
-        if (isClearablePlant(current)) plan.clearCells.add(pos.immutable());
+        if (isClearableObstacle(current)) plan.clearCells.add(pos.immutable());
         plan.structure.add(new CampPlacement(pos.immutable(), state));
         return true;
     }
@@ -1812,7 +1913,7 @@ public final class CampManager {
                                         int x, int z, int fromY, int toY) {
         for (int y = fromY; y <= toY; y++) {
             BlockPos cell = new BlockPos(x, y, z);
-            if (level.hasChunkAt(cell) && isClearablePlant(level.getBlockState(cell))) {
+            if (level.hasChunkAt(cell) && isClearableObstacle(level.getBlockState(cell))) {
                 plan.touch(level, cell);
                 plan.clearCells.add(cell.immutable());
             }
@@ -1930,6 +2031,48 @@ public final class CampManager {
                 || block == Blocks.SPORE_BLOSSOM;
     }
 
+    /**
+     * Ostacolo naturale rimovibile nel footprint (richiesta Alex: rimuovere
+     * intorno tutto cio' che blocca il campo e piazzarlo comunque): piante
+     * sostituibili, foglie, tronchi naturali, canna/bambu'/cactus e simili.
+     * Mai artificiali, block entity, coltivazioni, minerali/preziosi, lava:
+     * quelli fanno rifiutare il sito, non vengono distrutti. Un tronco di
+     * casa del giocatore e' protetto dalla scansione artificiali intorno
+     * (assi/porte/vetro entro raggio 9 fanno scartare il candidato).
+     */
+    static boolean isClearableObstacle(BlockState state) {
+        if (isClearablePlant(state)) return true;
+        if (state.isAir() || state.hasBlockEntity()
+                || !state.getFluidState().isEmpty() || isArtificial(state)) {
+            return false;
+        }
+        if (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)) return true;
+        Block block = state.getBlock();
+        return block == Blocks.SUGAR_CANE || block == Blocks.BAMBOO
+                || block == Blocks.CACTUS || block == Blocks.KELP
+                || block == Blocks.KELP_PLANT || block == Blocks.SEAGRASS
+                || block == Blocks.TALL_SEAGRASS || block == Blocks.LILY_PAD
+                || block == Blocks.BIG_DRIPLEAF || block == Blocks.BIG_DRIPLEAF_STEM
+                || block == Blocks.CAVE_VINES || block == Blocks.CAVE_VINES_PLANT
+                || block == Blocks.TWISTING_VINES || block == Blocks.TWISTING_VINES_PLANT
+                || block == Blocks.WEEPING_VINES || block == Blocks.WEEPING_VINES_PLANT;
+    }
+
+    private static boolean isFreeOrClearable(BlockState state) {
+        return state.isAir() || isClearableObstacle(state);
+    }
+
+    /** Fondo naturale sotto acqua bassa (max 3 blocchi), o null se profonda. */
+    private static BlockPos shallowWaterBottom(ServerLevel level, BlockPos waterCell) {
+        for (int y = waterCell.getY(); y >= waterCell.getY() - 3; y--) {
+            BlockPos cell = new BlockPos(waterCell.getX(), y, waterCell.getZ());
+            BlockState state = level.getBlockState(cell);
+            if (isNaturalSupport(state)) return cell;
+            if (!state.is(Blocks.WATER)) return null;
+        }
+        return null;
+    }
+
     /** Terreno naturale morbido livellabile (mai sentieri/campi coltivati). */
     private static boolean isNaturalSoftGround(BlockState state) {
         Block block = state.getBlock();
@@ -1962,10 +2105,12 @@ public final class CampManager {
                 || block == Blocks.SANDSTONE || block == Blocks.RED_SANDSTONE
                 || block == Blocks.TERRACOTTA || block == Blocks.ICE
                 || block == Blocks.PACKED_ICE || block == Blocks.BLUE_ICE
-                || block == Blocks.BASALT;
+                || block == Blocks.BASALT || block == Blocks.BLACKSTONE
+                || block == Blocks.MANGROVE_ROOTS || block == Blocks.MUDDY_MANGROVE_ROOTS
+                || block == Blocks.SMOOTH_BASALT;
     }
 
-    private static void spawnCampNpcs(ServerLevel level, BlockPos center, boolean pregenerated) {
+    private static int spawnCampNpcs(ServerLevel level, BlockPos center, boolean pregenerated) {
         int count = NpcLifeConfig.campMinNpcs
                 + level.random.nextInt(Math.max(1, NpcLifeConfig.campMaxNpcs - NpcLifeConfig.campMinNpcs + 1));
         List<NpcEntity> spawned = new ArrayList<>();
@@ -1981,8 +2126,13 @@ public final class CampManager {
             // ricalcola da solo dal registro a ogni pensiero).
             if (pregenerated) npc.setLifeSpeedFactor(NpcLifeConfig.preDiscoverySpeedFactor);
             npc.ensureIdentity();
-            level.addFreshEntity(npc);
-            spawned.add(npc);
+            npc.setPersistenceRequired(); // mai despawn da lontano
+            if (level.addFreshEntity(npc)) {
+                spawned.add(npc);
+            } else {
+                NpcLifeMod.LOGGER.warn(
+                        "NPC Life: fondatore non aggiunto al mondo a {}", center.toShortString());
+            }
         }
         // Fondatori: hanno viaggiato insieme, si conoscono gia' (design §3/§4).
         for (int i = 0; i < spawned.size(); i++) {
@@ -1991,6 +2141,7 @@ public final class CampManager {
                 spawned.get(j).affinityData().add(spawned.get(i).getUUID(), 30f);
             }
         }
+        return spawned.size();
     }
 
     private static void checkDiscovery(MinecraftServer server, ServerLevel level) {

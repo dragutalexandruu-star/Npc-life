@@ -95,11 +95,16 @@ public class NpcLifeMod implements ModInitializer {
                                                 "Gli accampamenti esistono solo in overworld."));
                                         return 0;
                                     }
-                                    boolean ok = CampManager.trySpawnCampNear(
-                                            context.getSource().getLevel(), player);
-                                    context.getSource().sendSuccess(() -> Component.literal(ok
-                                            ? "Accampamento fondato qui vicino: esplora intorno per scoprirlo."
-                                            : "Nessun punto idoneo qui vicino (terreno/chunk/distanza da altri campi)."), false);
+                                    CampManager.CampSpawnResult result =
+                                            CampManager.trySpawnCampManual(
+                                                    context.getSource().getLevel(), player);
+                                    if (result.ok()) {
+                                        context.getSource().sendSuccess(
+                                                () -> Component.literal(result.message()), false);
+                                    } else {
+                                        context.getSource().sendFailure(
+                                                Component.literal(result.message()));
+                                    }
                                     return Command.SINGLE_SUCCESS;
                                 }))
                         .then(Commands.literal("trade")
