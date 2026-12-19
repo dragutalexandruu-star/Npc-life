@@ -354,6 +354,12 @@ public class NpcEntity extends PathfinderMob {
     private long openedEntranceTick = 0, lastApologyTick = -99999;
     // Obiettivo principale corrente (uno alla volta, anti-confusione).
     private String objectiveFocusId = "";
+    public final it.alex.npclife.objective.ActionMetrics metrics =
+            new it.alex.npclife.objective.ActionMetrics();
+    private long brawlUntilTick = -1;
+    private UUID brawlTargetId = null;
+    private long brawlStartTick = -1;
+    private long nextBrawlCheckTick = 0;
     private String objectiveTask = "";
     private long nextObjectiveTick = 0;
 
@@ -2808,27 +2814,109 @@ public class NpcEntity extends PathfinderMob {
      * banco, deposito) -> lavoro del mestiere con fallback immediato
      * tra legno e pietra -> sociale/riposo.
      */
+    /** Audit insediamento: inventario di cosa c'e' prima di decidere. */
+    public it.alex.npclife.objective.SettlementAudit auditSettlement(ServerLevel level) {
+        int pop = 0, adults = 0, bedsClaimed = 0, tools = 0, houses = 0;
+        for (NpcEntity other : campNpcs(level, 40)) {
+            if (!other.isAlive() || other.home == null
+                    || other.home.distSqr(home) > 16) continue;
+            pop++;
+            if (!other.family.stage().isMinor()) adults++;
+            if (other.bedPos != null) bedsClaimed++;
+            if (other.ownedToolTier(Items.WOODEN_PICKAXE, Items.STONE_PICKAXE,
+                    Items.IRON_PICKAXE) >= 2) tools++;
+            houses = Math.max(houses, other.housesBuilt);
+        }
+        int bedsPlaced = 0, chests = 0, benches = 0, fence = 0;
+        if (home != null) {
+            for (int dx = -8; dx <= 8; dx++) for (int dz = -8; dz <= 8; dz++) {
+                for (int dy = -2; dy <= 3; dy++) {
+                    BlockPos pos = home.offset(dx, dy, dz);
+                    if (!chunkLoaded(level, pos)) continue;
+                    var state = level.getBlockState(pos);
+                    if (state.is(net.minecraft.tags.BlockTags.BEDS)
+                            && state.getValue(net.minecraft.world.level.block.BedBlock.PART)
+                            == net.minecraft.world.level.block.state.properties.BedPart.HEAD) bedsPlaced++;
+                    else if (state.is(Blocks.CHEST)) chests++;
+                    else if (state.is(Blocks.CRAFTING_TABLE)) benches++;
+                    else if (state.is(net.minecraft.tags.BlockTags.FENCES)
+                            || state.is(net.minecraft.tags.BlockTags.FENCE_GATES)) fence++;
+                }
+            }
+        }
+        BlockPos gate = home == null ? null : resolveCampGate(level, level.getGameTime());
+        return new it.alex.npclife.objective.SettlementAudit(pop, adults,
+                bedsClaimed, bedsPlaced, campStock(level, "cibo"),
+                campStock(level, "legno"), campStock(level, "pietra"),
+                campStock(level, "ferro"), campStock(level, "lana"),
+                tools, houses, chests, benches, fence >= 20, gate != null, 8);
+    }
+
+    /** Rissa rara con motivo: antipatia forte accumulata, mai casuale,
+     *  si ferma a vita bassa/durata/separazione, conseguenze sociali. */
+    private boolean tickBrawl(ServerLevel level, long now) {
+        if (family.stage().isMinor() || home == null) return false;
+        if (brawlTargetId != null) {
+            NpcEntity target = null;
+            for (NpcEntity other : campNpcs(level, 12)) {
+                if (other.getUUID().equals(brawlTargetId)) { target = other; break; }
+            }
+            float aff = target == null ? 0 : affinity.get(target.getUUID());
+            boolean separated = false;
+            for (NpcEntity other : campNpcs(level, 6)) {
+                if (other != this && target != null && other != target
+                        && !other.family.stage().isMinor()
+                        && other.distanceToSqr(this) < 9) { separated = true; break; }
+            }
+            if (target == null || !target.isAlive()
+                    || it.alex.npclife.social.ConflictRules.shouldStop(
+                            target.getHealth(), aff, now - brawlStartTick, separated)
+                    || now > brawlUntilTick) {
+                if (target != null && separated) {
+                    announceNearby(level, "<" + family.fullName()
+                            + "> Basta cosi', per ora.", 20);
+                }
+                brawlTargetId = null; brawlUntilTick = -1;
+                return false;
+            }
+            if (distanceToSqr(target) > 4) { navigateTo(target.blockPosition(), 0.9, false); return true; }
+            if (now % 16 == 0) {
+                faceToward(target.getX(), target.getZ());
+                this.swing(InteractionHand.MAIN_HAND);
+                target.hurt(this.damageSources().mobAttack(this), 1.0f);
+                affinity.add(target.getUUID(), -2f);
+                target.affinity.add(this.getUUID(), -2f);
+            }
+            return true;
+        }
+        if (now < nextBrawlCheckTick) return false;
+        nextBrawlCheckTick = now + 1200 + this.random.nextInt(1200);
+        for (NpcEntity other : campNpcs(level, 4)) {
+            if (other == this || !other.isAlive() || other.family.stage().isMinor()) continue;
+            boolean sameFamily = other.getUUID().equals(family.partnerId)
+                    || family.childIds.contains(other.getUUID());
+            float aff = affinity.get(other.getUUID());
+            if (it.alex.npclife.social.ConflictRules.canStartBrawl(
+                    aff, false, true, sameFamily, distanceTo(other))) {
+                brawlTargetId = other.getUUID();
+                brawlStartTick = now;
+                brawlUntilTick = now + 300;
+                announceNearby(level, "<" + family.fullName() + "> Con te ho un conto aperto, "
+                        + other.family.fullName() + "!", 24);
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Obiettivo principale campo (nucleo generale): uno alla volta,
      *  sotto-incarico concreto, mai idle confuso di giorno. */
     private void reviewObjectiveFocus(ServerLevel level, long now) {
         if (now < nextObjectiveTick || home == null) return;
         nextObjectiveTick = now + 600;
-        int pop = 0, beds = 0, tools = 0;
-        for (NpcEntity other : campNpcs(level, 40)) {
-            if (!other.isAlive() || other.home == null
-                    || other.home.distSqr(home) > 16) continue;
-            pop++;
-            if (other.bedPos != null) beds++;
-            if (other.ownedToolTier(Items.WOODEN_PICKAXE, Items.STONE_PICKAXE,
-                    Items.IRON_PICKAXE) >= 2) tools++;
-        }
-        java.util.Map<String, Double> metrics = java.util.Map.of(
-                "beds", (double) beds, "population", (double) Math.max(1, pop),
-                "food", (double) campStock(level, "cibo"),
-                "wood", (double) campStock(level, "legno"),
-                "stone", (double) campStock(level, "pietra"),
-                "tools", (double) tools,
-                "house", housesBuilt > 0 || buildLot != null ? 1.0 : 0.0);
+        var audit = auditSettlement(level);
+        int pop = audit.population();
+        java.util.Map<String, Double> metrics = audit.metrics();
         var focus = it.alex.npclife.objective.ObjectiveEngine.chooseFocus(
                 it.alex.npclife.objective.ObjectiveEngine.campStarterObjectives(pop),
                 metrics, objectiveFocusId, 15);
@@ -2853,6 +2941,7 @@ public class NpcEntity extends PathfinderMob {
     private void tickDayWork(ServerLevel level, long now, boolean far) {
         reviewRole(level, now);
         reviewObjectiveFocus(level, now);
+        if (tickBrawl(level, now)) return;
         if (routinePhase != ROUTINE_NONE) { tickRoutine(level, now, far); return; }
         collectNearbyDrops(level);
         if (mineTarget != null) { tickMining(level, now); return; }
@@ -3627,10 +3716,12 @@ public class NpcEntity extends PathfinderMob {
                                   net.minecraft.world.level.block.entity.ChestBlockEntity chest) {
         int moved = 0;
         for (StockRule want : chestWithdrawWants(chest)) {
-            moved += withdrawFromChest(chest, want.item(), want.amount());
+            int w = withdrawFromChest(chest, want.item(), want.amount());
+            metrics.itemsWithdrawn += w; moved += w;
         }
         for (StockRule surplus : chestDepositSurplus()) {
-            moved += depositToChest(chest, surplus.item(), surplus.amount());
+            int d = depositToChest(chest, surplus.item(), surplus.amount());
+            metrics.itemsDeposited += d; moved += d;
         }
         if (moved > 0) {
             this.swing(InteractionHand.MAIN_HAND);
@@ -3987,6 +4078,7 @@ public class NpcEntity extends PathfinderMob {
         }
         buildStage++;
         buildsDone++;
+        metrics.blocksPlaced++;
         routineQuota--;
         this.swing(InteractionHand.MAIN_HAND);
         setAnimAction(ANIM_WORK, 30);
@@ -5418,7 +5510,8 @@ public class NpcEntity extends PathfinderMob {
         // (affinita' molto negativa) il conflitto resta possibile.
         if (!this.level().isClientSide() && source.getEntity() instanceof NpcEntity attacker
                 && isAlly(attacker)
-                && attacker.affinity.get(this.getUUID()) > -40f) {
+                && !it.alex.npclife.social.ConflictRules.hasMotive(
+                        attacker.affinity.get(this.getUUID()), false)) {
             this.setLastHurtByMob(null);
             attacker.combatThreatId = null;
             long now = this.level().getGameTime();
@@ -5885,6 +5978,7 @@ public class NpcEntity extends PathfinderMob {
             clearMineTarget(level);
             if (isValidMineTarget(level, target, kind)) {
                 level.destroyBlock(target, true, this);
+                metrics.blocksBroken++;
                 brain.recordResource(target, kind, true);
                 damageToolInHand();
                 // Fame da lavoro: -1 ogni 4 blocchi minati, non a ogni blocco.

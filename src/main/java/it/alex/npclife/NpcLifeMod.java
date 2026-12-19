@@ -138,16 +138,19 @@ public class NpcLifeMod implements ModInitializer {
                                           .append(" gate=").append(camp.gatePos == null ? "?" : camp.gatePos.toShortString())
                                           .append(" lettiClaim=").append(camp.bedClaims.size());
                                     }
+                                    boolean auditShown = false;
                                     for (NpcEntity npc : level.getEntitiesOfClass(NpcEntity.class,
                                             new net.minecraft.world.phys.AABB(
                                                 context.getSource().getPosition(),
                                                 context.getSource().getPosition()).inflate(64))) {
+                                        if (!auditShown) { sb.append("\nQA audit ").append(npc.auditSettlement(level).summary()); auditShown = true; }
                                         sb.append("\nQA npc=").append(npc.getDisplayName().getString())
                                           .append(" pos=").append(npc.blockPosition().toShortString())
                                           .append(" obiettivo=").append(npc.objectiveFocusId())
                                           .append(" incarico=").append(npc.objectiveTask())
                                           .append(" letto=").append(npc.bedPosition() == null ? "-" : npc.bedPosition().toShortString())
-                                          .append(" posa=").append(npc.getPose());
+                                          .append(" posa=").append(npc.getPose())
+                                          .append(" azioni=").append(npc.metrics.summary());
                                     }
                                     String msg = sb.toString();
                                     context.getSource().sendSuccess(() -> Component.literal(msg), false);
