@@ -69,6 +69,7 @@ import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
 import it.alex.npclife.brain.SpatialMemory;
 import it.alex.npclife.brain.WaterNavigation;
+import it.alex.npclife.objective.VitalityTimer;
 import it.alex.npclife.trade.TradeService;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
@@ -376,6 +377,27 @@ public class NpcEntity extends PathfinderMob {
     private String objectiveFocusId = "";
     public final it.alex.npclife.objective.ActionMetrics metrics =
             new it.alex.npclife.objective.ActionMetrics();
+    // --- Timer vitalita' morbido (VITALITA.md): logica pura in VitalityTimer,
+    // qui solo contesto vissuto, crediti da ActionMetrics e recupero. ---
+    private final VitalityTimer vitality = new VitalityTimer();
+    private VitalityTimer.Band vitalityBand = VitalityTimer.Band.OK;
+    private long lastVitalityTick = -1;
+    private final long[] vitalityMetricSnapshot = new long[8];
+    private boolean vitalitySnapshotReady = false;
+    private Vec3 lastVitalityPos = null;
+    private Vec3 movedAnchorPos = null;
+    private long lastMovedTick = -100000;
+    private long lastMealTick = -100000;
+    private long lastVitalityCreditTick = -1;
+    private double pendingVitalityCredit = 0;
+    private double prevMineProgress = 0;
+    private long vitalityBlockedUntilTick = -1;
+    private long recoverySinceTick = -1;
+    private Vec3 recoveryStartPos = null;
+    private long nextRecoveryTick = 0;
+    private long lastRecoveryCreditTick = -100000;
+    private boolean vitalityProtectedNow = false;
+    private boolean vitalityBlockedNow = false;
     private long brawlUntilTick = -1;
     private UUID brawlTargetId = null;
     private long brawlStartTick = -1;
@@ -642,6 +664,7 @@ public class NpcEntity extends PathfinderMob {
             rememberSpatial(level, SpatialMemory.PlaceKind.TRADE, caravanDest,
                     caravanDest, SpatialMemory.DETAIL_CAMP, 0.0, true);
             finishSpatialJourney(level, true);
+            pendingVitalityCredit += VitalityTimer.CREDIT_TRADE;
             TradeService.onArrived(level, this);
             return;
         }
@@ -788,6 +811,8 @@ public class NpcEntity extends PathfinderMob {
                 other.heal(1.0f);
                 brain.recordHelp(other.getUUID(), false, 35);
                 other.brain.recordHelp(this.getUUID(), true, 35);
+                pendingVitalityCredit += VitalityTimer.CREDIT_HELP;
+                other.pendingVitalityCredit += VitalityTimer.CREDIT_HELP;
                 // Si guardano e il donatore porge il cibo (posa lavoro breve).
                 lookAtEntity(other);
                 other.lookAtEntity(this);
@@ -1735,6 +1760,10 @@ public class NpcEntity extends PathfinderMob {
         if (!urgent) {
             if (this.getHealth() < 8.0f) factor *= 0.85;
             if (foodLevel <= 2) factor *= 0.88;
+            // Vitalita' bassa: passo lento e stanco (in fuga no, adrenalina).
+            if (vitalityBand == VitalityTimer.Band.LOW) factor *= 0.85;
+            else if (vitalityBand == VitalityTimer.Band.CRITICAL
+                    || vitalityBand == VitalityTimer.Band.EMPTY) factor *= 0.7;
         } else {
             // Compenso parziale eta' in urgenza: senza, l'anziano (base
             // 0.75x) in fuga resterebbe sotto il creeper (0.25) e il bebe'
@@ -3206,6 +3235,7 @@ public class NpcEntity extends PathfinderMob {
             nextHungerTick = now + 6000 + this.random.nextInt(600);
         }
         familyTick(level, now);
+        if (tickVitality(level, now)) return; // spento da timer: niente cascata
         ensureEconomyIdentity(); // v1/adulti: tratto+dotazione una tantum (minori esclusi)
         long brainDayTime = level.getDayTime() % 24000L;
         GoalKind brainGoal = decideBrain(level, now, far,
@@ -3327,6 +3357,10 @@ public class NpcEntity extends PathfinderMob {
             if (criticalNeed) interruptRoutine(level, now, PriorityScale.CRITICAL_NEED);
             return;
         }
+        // Vitalita' bassa: prima aiuto/lavoro semplice raggiungibile
+        // (anche se l'obiettivo assegnato e' impossibile: ripiego, non
+        // attesa infinita). Routine/mining in corso non si interrompono.
+        if (tickVitalityRecovery(level, now, far)) return;
         // 6) progetto, 7) ruolo, 8) cassa/banco, 9/10) sociale/riposo.
         tickDayWork(level, now, far);
     }
@@ -3491,6 +3525,285 @@ public class NpcEntity extends PathfinderMob {
 
     public String objectiveFocusId() { return objectiveFocusId; }
     public String objectiveTask() { return objectiveTask; }
+
+    /** Riassunto debug timer vitalita' (/npc debug camp). */
+    public String vitalitySummary() {
+        VitalityTimer.Settings settings = NpcLifeConfig.vitalitySettings();
+        if (!settings.enabled) return "vitalita=off";
+        if (!vitality.initialized()) return "vitalita=piena(non ancora tickata)";
+        return String.format(java.util.Locale.ROOT,
+                "vitalita=%.1fg(%d%%) banda=%s%s%s",
+                vitality.remainingTicks() / (double) VitalityTimer.TICKS_PER_DAY,
+                Math.round(vitality.fraction(settings) * 100.0),
+                vitalityBand,
+                vitalityProtectedNow ? " protetto" : "",
+                vitalityBlockedNow ? " bloccato-pausa" : "");
+    }
+
+    private void snapshotVitalityMetrics() {
+        vitalityMetricSnapshot[0] = metrics.blocksBroken;
+        vitalityMetricSnapshot[1] = metrics.blocksPlaced;
+        vitalityMetricSnapshot[2] = metrics.itemsDeposited;
+        vitalityMetricSnapshot[3] = metrics.itemsWithdrawn;
+        vitalityMetricSnapshot[4] = metrics.itemsCrafted;
+        vitalityMetricSnapshot[5] = metrics.placesLearned;
+        vitalityMetricSnapshot[6] = metrics.knownPlaceReturns;
+        vitalityMetricSnapshot[7] = metrics.routeReuses;
+        vitalitySnapshotReady = true;
+    }
+
+    private NpcEntity nearestCompanion(ServerLevel level) {
+        NpcEntity best = null;
+        double bestD = Double.MAX_VALUE;
+        for (NpcEntity other : level.getEntitiesOfClass(NpcEntity.class,
+                this.getBoundingBox().inflate(32))) {
+            if (other == this || !other.isAlive() || other.family.stage().isMinor()) continue;
+            double d = this.distanceToSqr(other);
+            if (d < bestD) { bestD = d; best = other; }
+        }
+        return best;
+    }
+
+    /**
+     * Avanza il timer vitalita' col tempo vissuto da questo think.
+     * Chunk scaricato = tick() non gira = pausa, e il gap al reload e'
+     * cappato: niente catch-up. Crediti dai delta ActionMetrics
+     * (mining/raccolta, costruzione, deposito/ritiro, craft, esplorazione)
+     * piu' progressi parziali (movimento verso obiettivo, mining parziale)
+     * e crediti espliciti (aiuto, commercio). Ritorna true se l'NPC si e'
+     * spento da timer in questo tick.
+     */
+    private boolean tickVitality(ServerLevel level, long now) {
+        VitalityTimer.Settings settings = NpcLifeConfig.vitalitySettings();
+        if (lastVitalityTick < 0) { // spawn/reload: baseline, niente crediti vecchi
+            lastVitalityTick = now;
+            snapshotVitalityMetrics();
+            lastVitalityPos = this.position();
+            movedAnchorPos = this.position();
+            if (lastVitalityCreditTick < 0) lastVitalityCreditTick = now;
+        }
+        long elapsedRaw = Math.max(0, now - lastVitalityTick);
+        lastVitalityTick = now;
+        double elapsed = Math.min(elapsedRaw, 600)
+                * (isPreDiscoverySlow() ? lifeSpeedFactor : 1.0);
+        // Movimento reale recente: chi e' immobile puo' essere congelato
+        // da un bug, quindi e' protetto dalla morte da timer.
+        if (movedAnchorPos == null) movedAnchorPos = this.position();
+        if (this.position().distanceToSqr(movedAnchorPos) > 2.25) {
+            lastMovedTick = now;
+            movedAnchorPos = this.position();
+        }
+        double movedTowardGoal = 0;
+        if (lastVitalityPos != null && (!this.getNavigation().isDone()
+                || migrating || isCaravanTravelling())) {
+            movedTowardGoal = Math.sqrt(this.position().distanceToSqr(lastVitalityPos));
+        }
+        lastVitalityPos = this.position();
+        double mineDelta = 0;
+        if (mineTarget != null && mineProgress > prevMineProgress) {
+            mineDelta = Math.min(1.0, (mineProgress - prevMineProgress) / 60.0);
+        }
+        prevMineProgress = mineProgress;
+        double credit = pendingVitalityCredit;
+        pendingVitalityCredit = 0;
+        if (vitalitySnapshotReady) {
+            credit += VitalityTimer.creditFor(
+                    metrics.blocksBroken - vitalityMetricSnapshot[0],
+                    metrics.blocksPlaced - vitalityMetricSnapshot[1],
+                    metrics.itemsDeposited - vitalityMetricSnapshot[2],
+                    metrics.itemsWithdrawn - vitalityMetricSnapshot[3],
+                    metrics.itemsCrafted - vitalityMetricSnapshot[4],
+                    metrics.placesLearned - vitalityMetricSnapshot[5],
+                    metrics.knownPlaceReturns - vitalityMetricSnapshot[6],
+                    metrics.routeReuses - vitalityMetricSnapshot[7],
+                    movedTowardGoal, mineDelta);
+        }
+        snapshotVitalityMetrics();
+        if (credit > 0) lastVitalityCreditTick = now;
+
+        VitalityTimer.Context ctx = new VitalityTimer.Context();
+        LifeStage stage = family.stage();
+        ctx.protectedCategory = stage.isMinor() || stage == LifeStage.ELDER
+                || isPreDiscoverySlow() || this.getHealth() < 14.0f || foodLevel <= 6;
+        ctx.healthyAdult = stage == LifeStage.ADULT
+                && this.getHealth() >= 14.0f && foodLevel > 6;
+        ctx.travelling = migrating || isCaravanTravelling();
+        ctx.engaged = routinePhase != ROUTINE_NONE || mineTarget != null
+                || (combatThreatId != null && now < combatUntilTick);
+        boolean taskAssigned = !campNeedKind.isEmpty() || !objectiveTask.isEmpty();
+        // Incarico assegnato ma nessun credito da un giorno e timer gia'
+        // basso: obiettivo impossibile/bloccato dal sistema, non pigrizia.
+        // Decadimento in pausa e ripiego su lavoro semplice (recovery).
+        ctx.blockedObjective = now < vitalityBlockedUntilTick
+                || (taskAssigned && vitalityBand != VitalityTimer.Band.OK
+                        && now - lastVitalityCreditTick > VitalityTimer.TICKS_PER_DAY);
+        ctx.sleeping = sleepingInBed;
+        ctx.eating = eatFoodItem != null || now - lastMealTick < 1200;
+        ctx.movedRecently = now - lastMovedTick < VitalityTimer.TICKS_PER_DAY;
+        ctx.simpleJobAvailable = vitalityBand == VitalityTimer.Band.OK || home != null
+                || findCampChest(level) != null || nearestCompanion(level) != null;
+        vitalityProtectedNow = ctx.protectedCategory || !ctx.healthyAdult;
+        vitalityBlockedNow = ctx.blockedObjective;
+
+        VitalityTimer.Result result = vitality.update(elapsed, credit, ctx, settings);
+        vitalityBand = result.bandAfter;
+        String name = this.getDisplayName().getString();
+        if (result.enteredLow) {
+            NpcLifeMod.LOGGER.warn("NPC Life vitalita': {} sotto soglia ({}), cerca aiuto/lavoro semplice",
+                    name, vitalitySummary());
+        }
+        if (result.enteredCritical) {
+            NpcLifeMod.LOGGER.warn("NPC Life vitalita': {} critico ({})", name, vitalitySummary());
+            announceNearby(level, name + " sembra sfinito: da giorni non conclude nulla.", 64);
+        }
+        if (result.enteredEmpty) {
+            NpcLifeMod.LOGGER.warn("NPC Life vitalita': {} a zero, periodo di grazia iniziato ({})",
+                    name, vitalitySummary());
+            announceNearby(level, name + " si sta spegnendo: gli serve fare qualcosa, subito.", 64);
+        }
+        if (result.recovered) {
+            NpcLifeMod.LOGGER.info("NPC Life vitalita': {} recuperato ({})", name, vitalitySummary());
+        }
+        if (result.deathDue) {
+            dieFromVitality(level);
+            return true;
+        }
+        return false;
+    }
+
+    /** Morte da timer: causa chiara in log/chat e nel messaggio di morte,
+     *  lutto e drop gestiti da die() come ogni altra morte. */
+    private void dieFromVitality(ServerLevel level) {
+        String name = this.getDisplayName().getString();
+        NpcLifeMod.LOGGER.warn("NPC Life vitalita': {} si spegne dopo giorni vissuti senza "
+                + "completare azioni (timer a zero, grazia finita, adulto sano e libero, "
+                + "lavoro semplice disponibile)", name);
+        announceNearby(level, name + " si e' spento dopo giorni senza fare nulla.", 96);
+        try {
+            var source = level.damageSources().source(
+                    net.minecraft.resources.ResourceKey.create(
+                            net.minecraft.core.registries.Registries.DAMAGE_TYPE,
+                            net.minecraft.resources.ResourceLocation.fromNamespaceAndPath(
+                                    "npclife", "vitality")));
+            this.hurt(source, Float.MAX_VALUE);
+        } catch (RuntimeException e) {
+            NpcLifeMod.LOGGER.warn("NPC Life vitalita': damage type non disponibile ({})",
+                    e.getMessage());
+        }
+        if (this.isAlive()) this.kill();
+    }
+
+    private void finishRecovery(long now, double credit) {
+        // Credito solo per recupero vero: aiuto/raccolta/deposito, oppure
+        // obiettivo semplice raggiunto camminando davvero. Gia' sul posto
+        // da fermo non ricarica (e resta protetto come possibile blocco).
+        boolean travelled = recoveryStartPos != null
+                && this.position().distanceToSqr(recoveryStartPos) > 36.0;
+        if (credit > 0 && (travelled || credit >= VitalityTimer.CREDIT_HELP)
+                && now - lastRecoveryCreditTick >= 6000) {
+            pendingVitalityCredit += credit;
+            lastRecoveryCreditTick = now;
+        }
+        recoverySinceTick = -1;
+        recoveryStartPos = null;
+        nextRecoveryTick = now + 6000;
+    }
+
+    /**
+     * Sotto soglia: aiuto/lavoro semplice raggiungibile, in ordine drop
+     * vicini, deposito surplus in cassa, aiuto a/da compagno affamato,
+     * cassa/casa, raccolta semplice, compagno sociale. Se in due minuti
+     * non si conclude nulla, il lavoro semplice e' impossibile (blocco
+     * sistema/terreno): timer in pausa protettiva e riprova piu' tardi,
+     * mai morte per questo. Ritorna true se ha preso il think.
+     */
+    private boolean tickVitalityRecovery(ServerLevel level, long now, boolean far) {
+        if (vitalityBand == VitalityTimer.Band.OK || family.stage().isMinor()) return false;
+        if (routinePhase != ROUTINE_NONE || mineTarget != null) return false;
+        if (now < nextRecoveryTick) return false;
+        if (recoverySinceTick < 0) {
+            recoverySinceTick = now;
+            recoveryStartPos = this.position();
+        }
+        if (now - recoverySinceTick > 2400) {
+            recoverySinceTick = -1;
+            recoveryStartPos = null;
+            vitalityBlockedUntilTick = now + 12000;
+            nextRecoveryTick = now + 12000;
+            NpcLifeMod.LOGGER.warn("NPC Life vitalita': {} non riesce nel lavoro semplice, "
+                    + "timer in pausa protettiva e riprova piu' tardi ({})",
+                    this.getDisplayName().getString(), vitalitySummary());
+            return false;
+        }
+        // 1) Drop vicini da raccogliere.
+        ItemEntity bestDrop = null;
+        double bestDropD = Double.MAX_VALUE;
+        for (ItemEntity drop : level.getEntitiesOfClass(ItemEntity.class,
+                this.getBoundingBox().inflate(12))) {
+            if (drop.getItem().isEmpty() || drop.getItem().is(Items.EMERALD)) continue;
+            double d = this.distanceToSqr(drop);
+            if (d < bestDropD) { bestDropD = d; bestDrop = drop; }
+        }
+        if (bestDrop != null) {
+            if (bestDropD <= 12.25) {
+                collectNearbyDrops(level);
+                finishRecovery(now, VitalityTimer.CREDIT_HELP);
+            } else {
+                navigateTo(bestDrop.getX(), bestDrop.getY(), bestDrop.getZ(), 0.72, false);
+            }
+            return true;
+        }
+        // 2) Deposito surplus nella cassa del campo (routine vera).
+        if (hasChestSurplus() && startChestRoutine(level, now)) {
+            recoverySinceTick = -1;
+            recoveryStartPos = null;
+            tickRoutine(level, now, far);
+            return true;
+        }
+        // 3) Aiuto: compagno vicino, cibo a chi e' affamato.
+        NpcEntity companion = nearestCompanion(level);
+        if (companion != null && (foodLevel < 16 || companion.foodLevel < 16)) {
+            if (this.distanceToSqr(companion) <= 6.25) {
+                boolean helped = companion.shareFoodWith(this) || this.shareFoodWith(companion);
+                lookAtEntity(companion);
+                // shareFoodWith accredita gia' entrambi; senza cibo scambiato
+                // vale comunque aver raggiunto e chiesto aiuto camminando.
+                finishRecovery(now, helped ? 0 : VitalityTimer.CREDIT_BLOCK_BROKEN);
+            } else {
+                navigateTo(companion.getX(), companion.getY(), companion.getZ(), 0.72, false);
+            }
+            return true;
+        }
+        // 4) Cassa o casa: obiettivo semplice raggiungibile.
+        BlockPos chest = findCampChest(level);
+        BlockPos goal = chest != null ? chest : home;
+        if (goal != null && chunkLoaded(level, goal)
+                && this.blockPosition().distSqr(goal) > 9) {
+            navigateTo(goal.getX() + 0.5, goal.getY(), goal.getZ() + 0.5, 0.72, false);
+            return true;
+        }
+        // 5) Raccolta semplice (legno/pietra) col mining normale.
+        if (tryMine(level, now, far, "log", "stone")) {
+            recoverySinceTick = -1;
+            recoveryStartPos = null;
+            return true;
+        }
+        // 6) Compagno sociale: raggiungerlo e stare con lui.
+        if (companion != null && this.distanceToSqr(companion) > 6.25) {
+            navigateTo(companion.getX(), companion.getY(), companion.getZ(), 0.72, false);
+            return true;
+        }
+        if (companion != null) {
+            lookAtEntity(companion);
+            finishRecovery(now, VitalityTimer.CREDIT_BLOCK_BROKEN);
+            return true;
+        }
+        // Niente di semplice disponibile: lavoro normale, pavimento protettivo.
+        recoverySinceTick = -1;
+        recoveryStartPos = null;
+        nextRecoveryTick = now + 6000;
+        return false;
+    }
     public BlockPos bedPosition() { return bedPos; }
 
     private void tickDayWork(ServerLevel level, long now, boolean far) {
@@ -6152,6 +6465,7 @@ public class NpcEntity extends PathfinderMob {
      */
     private void finishEating() {
         if (eatFoodItem == null) return;
+        if (!this.level().isClientSide()) lastMealTick = this.level().getGameTime();
         Item food = eatFoodItem;
         Item prevHand = eatPrevHandItem;
         eatFoodItem = null;
@@ -8096,6 +8410,12 @@ public class NpcEntity extends PathfinderMob {
         tag.putLong("NpcMetricPlaces", metrics.placesLearned);
         tag.putLong("NpcMetricReturns", metrics.knownPlaceReturns);
         tag.putLong("NpcMetricRoutes", metrics.routeReuses);
+        if (vitality.initialized()) {
+            tag.putDouble("NpcVitality", vitality.remainingTicks());
+            tag.putDouble("NpcVitalityGrace", vitality.graceRemainingTicks());
+            tag.putBoolean("NpcVitalityWarnedLow", vitality.warnedLow());
+            tag.putBoolean("NpcVitalityWarnedCritical", vitality.warnedCritical());
+        }
         tag.putLong("NpcSpatialShareDay", lastSpatialShareDay);
         tag.putString("NpcObjective", objectiveFocusId);
         tag.putString("NpcObjectiveTask", objectiveTask);
@@ -8202,6 +8522,19 @@ public class NpcEntity extends PathfinderMob {
         metrics.placesLearned = Math.max(0, tag.getLong("NpcMetricPlaces"));
         metrics.knownPlaceReturns = Math.max(0, tag.getLong("NpcMetricReturns"));
         metrics.routeReuses = Math.max(0, tag.getLong("NpcMetricRoutes"));
+        // Vecchi save senza chiavi: timer pieno (restore), mai zero.
+        vitality.restore(tag.contains("NpcVitality") ? tag.getDouble("NpcVitality") : -1,
+                tag.contains("NpcVitalityGrace") ? tag.getDouble("NpcVitalityGrace") : -1,
+                tag.getBoolean("NpcVitalityWarnedLow"),
+                tag.getBoolean("NpcVitalityWarnedCritical"),
+                NpcLifeConfig.vitalitySettings());
+        vitalityBand = vitality.band(NpcLifeConfig.vitalitySettings());
+        lastVitalityTick = -1;
+        vitalitySnapshotReady = false;
+        lastVitalityPos = null;
+        movedAnchorPos = null;
+        recoverySinceTick = -1;
+        recoveryStartPos = null;
         lastSpatialShareDay = tag.contains("NpcSpatialShareDay")
                 ? tag.getLong("NpcSpatialShareDay") : -1;
         objectiveFocusId = tag.getString("NpcObjective");

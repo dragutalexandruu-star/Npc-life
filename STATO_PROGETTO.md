@@ -266,3 +266,21 @@ con motivo. Headless: avvio+riavvio Done exit 0, campo fondato, debug OK,
 solo errore Yggdrasil rete test. Da provare in gioco: uscita/rientro
 cancello, raccolta+deposito+cantiere in un giorno, posa sonno foto,
 letti per tutti entro pochi giorni.
+
+## Timer vitalita' morbido (2026-12-19 sera, scelta Alex)
+Implementato: timer 5 giorni vissuti (chunk scaricato = pausa, niente
+catch-up), ricarica proporzionale da ActionMetrics (mining/raccolta,
+costruzione, deposito/ritiro, craft, esplorazione) + aiuto/commercio +
+progressi parziali (movimento verso obiettivo, mining parziale);
+mangiare/dormire rallentano; sotto soglia 20% rallenta e cerca
+aiuto/lavoro semplice (drop, cassa, compagno, casa, raccolta) anche con
+obiettivo assegnato impossibile. Protezioni anti-bug (prova distante:
+campo congelato/incarico lana): bambini/teen/anziani/malati/viaggiatori/
+pre-scoperta/lavoro lungo pavimento alla soglia; obiettivo bloccato o
+lavoro semplice impossibile = decadimento in pausa e riprova; immobile
+= protetto come possibile congelamento. Morte solo adulto sano libero,
+capace di muoversi, lavoro semplice disponibile, avvisi log/chat/debug,
+zero + grazia 0,5 giorni; causa chiara (damage type npclife:vitality),
+lutto esistente. NBT, /npc debug camp vitalita=, config vitality*
+clampata/disattivabile. Dettaglio VITALITA.md, logica pura
+objective/VitalityTimer, test tools/vitality verde.

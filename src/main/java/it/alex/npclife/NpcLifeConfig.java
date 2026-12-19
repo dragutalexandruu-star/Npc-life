@@ -191,6 +191,27 @@ public final class NpcLifeConfig {
     /** Probabilita' di partenza a ogni controllo raro (~1/min) se c'e' un affare. */
     public static double tradeDepartureChance = 0.25; // bootstrap: copre il capitale bancarella (8), cosi' un fondatore puo' partire
 
+    // --- Timer vitalita' morbido (scelta Alex 2026-12-19, VITALITA.md) ---
+    /** Timer acceso: adulto sano fermo per giorni vissuti senza azioni si spegne. */
+    public static boolean vitalityEnabled = true;
+    /** Giorni Minecraft vissuti di inattivita' totale prima di zero (clamp 1..30). */
+    public static double vitalityDays = 5.0;
+    /** Soglia bassa (frazione del timer): sotto rallenta e cerca aiuto/lavoro semplice. */
+    public static double vitalityLowFraction = 0.20;
+    /** Morte a zero+grazia per il solo adulto sano davvero fermo; false = si ferma alla soglia. */
+    public static boolean vitalityDeathEnabled = true;
+    /** Giorni di grazia a zero prima della morte (clamp 0.25..5): un'azione salva. */
+    public static double vitalityGraceDays = 0.5;
+    /** Moltiplicatore crediti per azione completata (clamp 0.25..4). */
+    public static double vitalityCreditScale = 1.0;
+
+    /** Vista timer vitalita' della config (clamp anche in VitalityTimer). */
+    public static it.alex.npclife.objective.VitalityTimer.Settings vitalitySettings() {
+        return new it.alex.npclife.objective.VitalityTimer.Settings(
+                vitalityEnabled, vitalityDays, vitalityLowFraction,
+                vitalityDeathEnabled, vitalityGraceDays, vitalityCreditScale);
+    }
+
     /** Vista economia della config, con i default v2 per il resto. */
     public static EconomyConfig economyConfig() {
         EconomyConfig cfg = EconomyConfig.defaults();
@@ -459,6 +480,16 @@ public final class NpcLifeConfig {
                 tradeTripCooldownDays), 0, 365);
         tradeDepartureChance = clamp01(getDouble(props, "tradeDepartureChance",
                 tradeDepartureChance), tradeDepartureChance);
+        vitalityEnabled = getBool(props, "vitalityEnabled", vitalityEnabled);
+        vitalityDays = clampRange(getDouble(props, "vitalityDays", vitalityDays),
+                1.0, 30.0, vitalityDays);
+        vitalityLowFraction = clampRange(getDouble(props, "vitalityLowFraction",
+                vitalityLowFraction), 0.05, 0.5, vitalityLowFraction);
+        vitalityDeathEnabled = getBool(props, "vitalityDeathEnabled", vitalityDeathEnabled);
+        vitalityGraceDays = clampRange(getDouble(props, "vitalityGraceDays",
+                vitalityGraceDays), 0.25, 5.0, vitalityGraceDays);
+        vitalityCreditScale = clampRange(getDouble(props, "vitalityCreditScale",
+                vitalityCreditScale), 0.25, 4.0, vitalityCreditScale);
 
         // Preset hardware: se attivo vince sulle chiavi gestite (per
         // personalizzarle: hardwarePreset=manuale). Log chiaro con
@@ -540,6 +571,12 @@ public final class NpcLifeConfig {
         out.setProperty("tradeMaxDistanceBlocks", Integer.toString(tradeMaxDistanceBlocks));
         out.setProperty("tradeTripCooldownDays", Integer.toString(tradeTripCooldownDays));
         out.setProperty("tradeDepartureChance", Double.toString(tradeDepartureChance));
+        out.setProperty("vitalityEnabled", Boolean.toString(vitalityEnabled));
+        out.setProperty("vitalityDays", Double.toString(vitalityDays));
+        out.setProperty("vitalityLowFraction", Double.toString(vitalityLowFraction));
+        out.setProperty("vitalityDeathEnabled", Boolean.toString(vitalityDeathEnabled));
+        out.setProperty("vitalityGraceDays", Double.toString(vitalityGraceDays));
+        out.setProperty("vitalityCreditScale", Double.toString(vitalityCreditScale));
         if (configLoadFailed) return; // mai distruggere una config illeggibile
         // Scrittura atomica: temp + rename, un crash non tronca la config.
         try {

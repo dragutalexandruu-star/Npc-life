@@ -175,3 +175,17 @@ si riempie vivendo; nessun reset). Osserva un giorno di gioco:
    che non si trova adesso e passa ad altro lavoro/obiettivo; se trova
    pecore, il posto viene ricordato (debug: `animal:1` in bacheca).
 Se qualcosa si blocca: foto + `/npc debug camp` + ora di gioco.
+
+## Retest timer vitalita' (2026-12-19 sera)
+Sostituisci jar, riavvia, campo normale:
+1. `/npc debug camp`: ogni NPC mostra `vitalita=X.Xg(N%) banda=...`;
+   chi lavora resta alto/cresce, nessuno scende sotto soglia lavorando.
+2. Lascia un adulto sano senza lavoro possibile per piu' giorni vissuti
+   (o abbassa vitalityDays in config per provare): sotto soglia rallenta
+   e cerca drop/cassa/compagno/casa o raccolta semplice; avvisi in log.
+3. Bambini/anziani/malati/viaggiatori e NPC bloccati da un obiettivo
+   impossibile: debug mostra `protetto`/`bloccato-pausa`, mai morte.
+4. Config: vitalityEnabled=false spegne tutto; vitalityDeathEnabled=false
+   si ferma alla soglia. Riavvio mondo: vitalita' persistita in debug.
+Se qualcuno muore da timer senza essere stato davvero fermo giorni:
+foto + `/npc debug camp` + log, e' un bug da fixare subito.

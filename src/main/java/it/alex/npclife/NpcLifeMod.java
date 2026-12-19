@@ -151,7 +151,8 @@ public class NpcLifeMod implements ModInitializer {
                                           .append(" incarico=").append(npc.objectiveTask())
                                           .append(" letto=").append(npc.bedPosition() == null ? "-" : npc.bedPosition().toShortString())
                                           .append(" posa=").append(npc.getPose())
-                                          .append(" tick=").append(npc.ticksAlive).append(" azioni=").append(npc.metrics.summary())
+                                          .append(" tick=").append(npc.ticksAlive).append(" ").append(npc.vitalitySummary())
+                                          .append(" azioni=").append(npc.metrics.summary())
                                           .append(" memoria[").append(npc.spatialSummary().replace('=', ':')).append("]");
                                     }
                                     String msg = sb.toString();

@@ -10,5 +10,6 @@
   "block.npclife.medicinal_herb": "Erba medicinale",
   "item.npclife.medicinal_herb_leaves": "Foglie medicinali",
   "item.npclife.medicinal_seeds": "Semi di erba medicinale",
-  "item.npclife.backpack": "Zaino da viaggio"
+  "item.npclife.backpack": "Zaino da viaggio",
+  "death.attack.npclife.vitality": "%1$s si e' spento dopo giorni senza fare nulla"
 }
