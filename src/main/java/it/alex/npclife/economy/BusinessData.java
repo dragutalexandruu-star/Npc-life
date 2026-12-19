@@ -103,6 +103,8 @@ public final class BusinessData {
     public final Map<String, Double> priceByItemId = new HashMap<>();
     /** Domanda (pacchi richiesti/venduti) di oggi, azzerata a ogni dailyUpdate. */
     public final Map<String, Integer> demandTodayByItemId = new HashMap<>();
+    /** Giorno della domanda persistita: pausa lunga != domanda di ieri. */
+    public long demandDay = -1;
 
     public boolean isOpen() { return stage != Stage.CLOSED; }
 
@@ -159,8 +161,26 @@ public final class BusinessData {
         }
     }
 
+    public boolean removeSupplier(UUID npcId) {
+        if (npcId == null) return false;
+        boolean removed = suppliersByNpcId.remove(npcId) != null;
+        if (supplier != null && npcId.equals(supplier.npcId)) {
+            supplier = null;
+            for (SupplierRecord r : suppliersByNpcId.values()) {
+                if (supplier == null || r.lastDeliveryDay > supplier.lastDeliveryDay) supplier = r;
+            }
+            removed = true;
+        }
+        return removed;
+    }
+
     public int demandToday(String itemId) {
         return demandTodayByItemId.getOrDefault(itemId, 0);
+    }
+
+    public void addDemand(String itemId, int bundles, long day) {
+        if (demandDay < 0 || day > demandDay + 1) { demandTodayByItemId.clear(); demandDay = day; }
+        addDemand(itemId, bundles);
     }
 
     public void addDemand(String itemId, int bundles) {
@@ -182,10 +202,11 @@ public final class BusinessData {
 
     public CompoundTag save(HolderLookup.Provider registries) {
         CompoundTag tag = new CompoundTag();
-        tag.putUUID("Id", id);
+        tag.putInt("DataVersion", 1);
+        tag.putUUID("Id", id == null ? UUID.randomUUID() : id);
         tag.putString("Brand", brandName == null ? "" : brandName);
-        tag.putString("Sector", sector.name());
-        tag.putString("Stage", stage.name());
+        tag.putString("Sector", sector == null ? Sector.GENERAL.name() : sector.name());
+        tag.putString("Stage", stage == null ? Stage.STALL.name() : stage.name());
         if (founderId != null) tag.putUUID("Founder", founderId);
         if (ownerId != null) tag.putUUID("Owner", ownerId);
         if (campCenter != null) {
@@ -208,6 +229,7 @@ public final class BusinessData {
         // anti-spam dello scambio col player.
         tag.putLong("LastPlayerTradeTick", lastPlayerTradeTick);
         tag.putInt("SalesTotal", salesTotal);
+        tag.putLong("DemandDay", demandDay);
         tag.put("Stock", stock.save(registries));
 
         // Unione delle chiavi prezzo+domanda: la domanda di una merce senza
@@ -235,7 +257,7 @@ public final class BusinessData {
             if (e.npcId == null) continue;
             CompoundTag t = new CompoundTag();
             t.putUUID("Id", e.npcId);
-            t.putString("Role", e.role.name());
+            t.putString("Role", e.role == null ? Role.CLERK.name() : e.role.name());
             t.putInt("Salary", e.dailySalary);
             t.putLong("HiredDay", e.hiredDay);
             t.putLong("LastPaidDay", e.lastPaidDay);
@@ -302,6 +324,7 @@ public final class BusinessData {
         b.lastPlayerTradeTick = tag.contains("LastPlayerTradeTick")
                 ? tag.getLong("LastPlayerTradeTick") : -100000;
         b.salesTotal = clamp(tag.getInt("SalesTotal"), 0, 100000000);
+        b.demandDay = tag.contains("DemandDay") ? tag.getLong("DemandDay") : -1;
         b.stock.load(tag.getList("Stock", Tag.TAG_COMPOUND), registries);
 
         ListTag prices = tag.getList("Prices", Tag.TAG_COMPOUND);
@@ -349,8 +372,9 @@ public final class BusinessData {
         }
         if (tag.contains("Supplier", Tag.TAG_COMPOUND)) {
             SupplierRecord last = loadSupplier(tag.getCompound("Supplier"));
-            b.supplier = last;
             if (last.npcId != null) b.suppliersByNpcId.putIfAbsent(last.npcId, last);
+            // Stessa istanza della mappa: niente doppia verita' fornitore.
+            b.supplier = last.npcId == null ? last : b.suppliersByNpcId.get(last.npcId);
         } else if (!b.suppliersByNpcId.isEmpty()) {
             // Ultimo fornitore derivato: consegna piu' recente in mappa.
             for (SupplierRecord record : b.suppliersByNpcId.values()) {

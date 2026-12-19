@@ -203,16 +203,19 @@ public final class EconomyService {
                                               long day, EconomyConfig cfg) {
         List<UUID> quit = new ArrayList<>();
         if (b == null || cfg == null || !b.isOpen() || dataById == null) return quit;
+        java.util.Set<UUID> paidThisCall = new java.util.HashSet<>();
         for (BusinessData.EmployeeRecord e : new ArrayList<>(b.employees)) {
+            if (e.npcId == null || !paidThisCall.add(e.npcId)) continue; // record duplicato: mai doppio stipendio
             if (day <= e.lastPaidDay) continue;
             NpcEconomyData data = dataById.get(e.npcId);
             if (data == null) continue; // non caricato: in pausa, nessuna penalita'
+            if (!b.id.equals(data.employerBusinessId)) continue; // record orfano in altra impresa: non paga
             e.lastPaidDay = day;        // questo giorno e' deciso, pagato o no
             if (e.dailySalary <= 0 && e.owedEmeralds <= 0) continue;
             // Dovuto totale: salario di oggi + arretrati (portafoglio pieno
             // ieri non deve far perdere il salario: resta dovuto).
             long dueLong = (long) Math.max(0, e.owedEmeralds) + Math.max(0, e.dailySalary);
-            int due = (int) Math.min(dueLong, 100000);
+            int due = (int) Math.min(dueLong, 101000); // arretrato al tetto + salario: niente troncamento silenzioso
             int payable = Math.min(due, Math.max(0, b.capitalEmeralds));
             int room = data.walletRoom(cfg);
             int paid = Math.min(payable, room);
@@ -313,6 +316,7 @@ public final class EconomyService {
                                          PriceCatalog.Offer offer, long dayTime, EconomyConfig cfg) {
         if (b == null || cfg == null || customerData == null || offer == null || !offer.sellable) return false;
         if (!cfg.economyEnabled || !b.isOpen() || !isOpenHours(b, dayTime, cfg)) return false;
+        if (b.id.equals(customerData.ownedBusinessId)) return false; // niente auto-acquisti
         int price = retailBundlePrice(b, offer);
         if (b.stock.count(offer.item) < offer.bundleSize) return false;
         if (!customerData.canSpend(price)) return false;
@@ -321,12 +325,16 @@ public final class EconomyService {
         if (!b.stock.take(offer.item, offer.bundleSize)) return false;
         customerData.spend(price);
         b.capitalEmeralds += price;
-        registerSale(b, offer);
+        registerSale(b, offer, dayTime / 24000L);
         return true;
     }
 
     private static void registerSale(BusinessData b, PriceCatalog.Offer offer) {
-        b.addDemand(offer.itemId(), 1);
+        registerSale(b, offer, b.demandDay);
+    }
+
+    private static void registerSale(BusinessData b, PriceCatalog.Offer offer, long day) {
+        b.addDemand(offer.itemId(), 1, day);
         b.salesTotal++;
         if (b.salesTotal % 10 == 0) b.reputation = Math.min(100, b.reputation + 1);
     }
@@ -380,7 +388,7 @@ public final class EconomyService {
                 held.shrink(price);
                 b.capitalEmeralds += price;
                 b.lastPlayerTradeTick = nowTick;
-                registerSale(b, offer);
+                registerSale(b, offer, day);
                 ItemStack goods = new ItemStack(offer.item, offer.bundleSize);
                 if (!player.getInventory().add(goods)) player.drop(goods, false);
                 return b.brandName + ": affare fatto! " + offer.bundleSize + "x "
@@ -476,6 +484,8 @@ public final class EconomyService {
      */
     public static boolean dailyUpdate(BusinessData b, long day, EconomyConfig cfg) {
         if (b == null || cfg == null || !cfg.economyEnabled || !b.isOpen() || day <= b.lastPriceUpdateDay) return false;
+        // Domanda vecchia dopo pausa lunga: non e' domanda di ieri, niente prezzi mossi dal passato.
+        if (b.demandDay >= 0 && day - b.demandDay > 1) b.demandTodayByItemId.clear();
         processStock(b, cfg);
 
         int totalDemand = 0;
@@ -490,6 +500,7 @@ public final class EconomyService {
             b.priceByItemId.put(offer.itemId(), next);
         }
         b.demandTodayByItemId.clear();
+        b.demandDay = day;
 
         if (totalDemand > 0) b.reputation = Math.min(100, b.reputation + 1);
         else if (!anySellableStock) b.reputation = Math.max(-100, b.reputation - 2);
@@ -568,6 +579,7 @@ public final class EconomyService {
     public static List<UUID> closeBusiness(BusinessData b, NpcEconomyData ownerData, EconomyConfig cfg) {
         List<UUID> exEmployees = new ArrayList<>();
         if (b == null || cfg == null || !b.isOpen()) return exEmployees;
+        b.capitalEmeralds = Math.max(0, b.capitalEmeralds);
         b.stage = BusinessData.Stage.CLOSED;
         for (BusinessData.EmployeeRecord e : b.employees) exEmployees.add(e.npcId);
         b.employees.clear();

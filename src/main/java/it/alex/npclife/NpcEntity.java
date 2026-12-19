@@ -52,6 +52,7 @@ import it.alex.npclife.family.FamilyData;
 import it.alex.npclife.family.FamilyRules;
 import it.alex.npclife.family.Genealogy;
 import it.alex.npclife.family.LifeStage;
+import it.alex.npclife.brain.GoalKind;
 import it.alex.npclife.trade.TradeService;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerPlayer;
@@ -143,6 +144,8 @@ public class NpcEntity extends PathfinderMob {
     private BlockPos caravanDest = null;    // campo di destinazione corrente
     private BlockPos caravanHome = null;    // campo di partenza
     private String caravanCargoItemId = ""; // merce nello zaino (solo capo gruppo)
+    private UUID caravanGroupId = null;     // identita' gruppo viaggio (persistita)
+    private boolean caravanLeader = false;  // solo il capo scambia/conta la rotta
     private long caravanStartTick = -1;     // timeout viaggio (persistito)
     private long migrateStartTick = -1;     // persistito: il timeout sopravvive al reload
     private double migrateAngle = Double.NaN; // direzione di partenza (persistita)
@@ -150,6 +153,7 @@ public class NpcEntity extends PathfinderMob {
     // --- Famiglia: eta'/relazioni/geni/interessi (design_famiglia.md) ---
     private final FamilyData family = new FamilyData();
     private final Affinity affinity = new Affinity();
+    private final NpcBrainComponent brain = new NpcBrainComponent();
     private LifeStage appliedStage = null;   // scala gia' applicata (transiente)
     private long lastAgeTick = -1;           // ultimo tick di invecchiamento (transiente)
     private long nextFamilyDayTick = -1;     // controllo sociale giornaliero sfalsato
@@ -380,14 +384,25 @@ public class NpcEntity extends PathfinderMob {
     /** Zaino sulle spalle (sincronizzato al client per il rendering). */
     public boolean hasBackpack() { return this.entityData.get(DATA_BACKPACK); }
 
-    public void startCaravan(BlockPos destination, BlockPos homeCamp, String cargoItemId) {
+    public boolean caravanLeader() { return caravanLeader; }
+    public UUID caravanGroupId() { return caravanGroupId; }
+    public GoalKind brainGoal() { return brain.lastGoal(); }
+
+    /** Avvia viaggio solo se libero: mai due gruppi/viaggi insieme. */
+    public boolean startCaravan(BlockPos destination, BlockPos homeCamp, String cargoItemId,
+                                UUID groupId, boolean leader) {
+        if (destination == null || homeCamp == null || destination.equals(homeCamp)
+                || migrating || caravanPhase != CARAVAN_NONE) return false;
         caravanPhase = CARAVAN_OUT;
         caravanDest = destination.immutable();
         caravanHome = homeCamp.immutable();
         caravanCargoItemId = cargoItemId == null ? "" : cargoItemId;
+        caravanGroupId = groupId == null ? UUID.randomUUID() : groupId;
+        caravanLeader = leader;
         caravanStartTick = this.level().getGameTime();
         this.entityData.set(DATA_BACKPACK, true);
         stopNavigation();
+        return true;
     }
 
     /** Arrivo all'altro villaggio: si torna a casa con la specialita' di li'. */
@@ -405,6 +420,8 @@ public class NpcEntity extends PathfinderMob {
         caravanDest = null;
         caravanHome = null;
         caravanCargoItemId = "";
+        caravanGroupId = null;
+        caravanLeader = false;
         caravanStartTick = -1;
         this.entityData.set(DATA_BACKPACK, false);
         stopNavigation();
@@ -533,6 +550,8 @@ public class NpcEntity extends PathfinderMob {
                 if (!consumeItem(food, 1)) continue;
                 other.foodLevel = Math.min(20, other.foodLevel + 6);
                 other.heal(1.0f);
+                brain.recordHelp(other.getUUID(), false, 35);
+                other.brain.recordHelp(this.getUUID(), true, 35);
                 // Si guardano e il donatore porge il cibo (posa lavoro breve).
                 lookAtEntity(other);
                 other.lookAtEntity(this);
@@ -956,6 +975,29 @@ public class NpcEntity extends PathfinderMob {
         return total;
     }
 
+    private GoalKind decideBrain(ServerLevel level, long now, boolean far, boolean night, boolean evening) {
+        boolean hasFamily = family.hasPartner() || !family.childIds.isEmpty()
+                || family.parentIds[0] != null || family.parentIds[1] != null;
+        boolean childHungry = false;
+        for (UUID childId : family.childIds) {
+            NpcEntity child = findNpc(level, childId);
+            if (child != null && child.family.stage().isMinor() && child.foodLevel < 10) {
+                childHungry = true; break;
+            }
+        }
+        boolean hasFood = countItem(Items.BREAD) + countItem(Items.APPLE)
+                + countItem(Items.COOKED_BEEF) + countItem(Items.COOKED_PORKCHOP)
+                + countItem(Items.SWEET_BERRIES) + countItem(Items.CARROT)
+                + countItem(Items.BAKED_POTATO) > 0;
+        double distanceHome = home == null ? 999 : Math.sqrt(this.blockPosition().distSqr(home));
+        return brain.decide(new NpcBrainComponent.Snapshot(
+                foodLevel, this.getMaxHealth() <= 0 ? 1 : this.getHealth() / this.getMaxHealth(),
+                night, evening, far, isCaravanTravelling(), migrating, hasFamily, childHungry,
+                hasFood, economyData.ownedBusinessId != null || economyData.isEmployed(),
+                distanceHome, brain.dangerAt(this.blockPosition()),
+                family.intelligence, family.creativity, this.getUUID().getMostSignificantBits()), now);
+    }
+
     @Override
     public void tick() {
         boolean serverSide = !this.level().isClientSide();
@@ -1004,6 +1046,10 @@ public class NpcEntity extends PathfinderMob {
         }
         familyTick(level, now);
         ensureEconomyIdentity(); // v1/adulti: tratto+dotazione una tantum (minori esclusi)
+        long brainDayTime = level.getDayTime() % 24000L;
+        GoalKind brainGoal = decideBrain(level, now, far,
+                brainDayTime >= 13000 && brainDayTime < 23000,
+                brainDayTime >= 11000 && brainDayTime < 13000);
 
         if (migrating) {
             if (tryEat(now)) return;
@@ -1057,6 +1103,19 @@ public class NpcEntity extends PathfinderMob {
         // Pre-scoperta niente economia: imprese solo nei campi scoperti
         // (CampManager.tickEconomy li salta gia'), niente clienti a vuoto.
         if (!isPreDiscoverySlow()) tickEconomyCustomer(level, now);
+        if (brainGoal == GoalKind.FAMILY) {
+            // Decisione centrale: figlio affamato/famiglia critica interrompe
+            // lavoro/mining; il mining resta checkpoint e riprende dopo.
+            feedMinorChildren(level);
+            if (tryEat(now)) return;
+            moveHome(level, 0.85);
+            return;
+        }
+        if (brainGoal == GoalKind.SEEK_FOOD && foodLevel <= 8 && !far) {
+            // Cerca cibo vero raccogliendo/minando secondo mestiere sotto;
+            // niente cibo dal nulla, la cascata resta esecutore.
+            collectNearbyDrops(level);
+        }
 
         // Bisogni player-like prima del lavoro: mangiare, difendersi, craftare.
         if (!far) {
@@ -1446,6 +1505,7 @@ public class NpcEntity extends PathfinderMob {
         boolean watched = watcher != null
                 && (this.distanceToSqr(watcher) < 24 * 24 || this.hasLineOfSight(watcher));
         if ((distSqr > 96 * 96 || now - migrateStartTick > 12000) && !watched) {
+            CampRegistry.get(level).recordDeadNpc(this.getUUID(), level.getDayTime() / 24000L);
             this.discard(); // lontano e non a vista: il viaggio continua fuori scena
             return;
         }
@@ -1459,7 +1519,10 @@ public class NpcEntity extends PathfinderMob {
         int midZ = (int) Math.floor(this.getZ() + Math.sin(migrateAngle) * 7);
         if (!chunkLoaded(level, stepX, stepZ) || !chunkLoaded(level, midX, midZ)) {
             stopNavigation(); // confine terreno generato: fermo, non genera chunk
-            if (!watched) this.discard();
+            if (!watched) {
+                CampRegistry.get(level).recordDeadNpc(this.getUUID(), level.getDayTime() / 24000L);
+                this.discard();
+            }
             return;
         }
         int y = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, stepX, stepZ);
@@ -1561,6 +1624,7 @@ public class NpcEntity extends PathfinderMob {
             if (m instanceof Creeper c && d < bestCreeper) { bestCreeper = d; creeper = c; }
         }
         if (hostile == null) return false;
+        brain.recordDanger(this.blockPosition(), creeper != null ? 0.95 : 0.7);
         if (creeper != null) { fleeFrom(level, creeper); return true; }
         ItemStack weapon = this.getMainHandItem();
         boolean armed = weapon.is(Items.WOODEN_SWORD) || weapon.is(Items.STONE_SWORD)
@@ -1686,9 +1750,13 @@ public class NpcEntity extends PathfinderMob {
         // Timeout: pensiero lento pre-scoperta (fino a 400 tick) non deve
         // far scadere il target prima di arrivare al blocco.
         if (now - mineStartTick > (isPreDiscoverySlow() ? 6000 : 600)) {
+            brain.recordResource(mineTarget, mineKind, false);
             clearMineTarget(); return;
         }
-        if (!isValidMineTarget(level, mineTarget, mineKind)) { clearMineTarget(); return; }
+        if (!isValidMineTarget(level, mineTarget, mineKind)) {
+            brain.recordResource(mineTarget, mineKind, false);
+            clearMineTarget(); return;
+        }
         BlockState state = level.getBlockState(mineTarget);
         if (mineKind.equals("stone")) {
             // Pietra/minerali solo col piccone giusto in mano, altrimenti niente.
@@ -1727,6 +1795,7 @@ public class NpcEntity extends PathfinderMob {
             clearMineTarget();
             if (isValidMineTarget(level, target, kind)) {
                 level.destroyBlock(target, true, this); // drop veri a terra
+                brain.recordResource(target, kind, true);
                 damageToolInHand();
                 foodLevel = Math.max(0, foodLevel - 1);
                 pendingCollectUntilTick = now + 40; // aspetta il pickup delay, poi raccoglie
@@ -2113,6 +2182,18 @@ public class NpcEntity extends PathfinderMob {
 
     /** Controllo giornaliero sfalsato: decadimento, cibo ai figli, vicinanza, coppia/nascita. */
     private void dailyFamilyCheck(ServerLevel level, long now) {
+        CampRegistry registry = CampRegistry.get(level);
+        if (family.partnerId != null && registry.isDeadNpc(family.partnerId)) {
+            family.clearPartner();
+            family.griefUntilTick = now + (long) (FamilyConfig.griefDays * FamilyRules.TICKS_PER_DAY);
+        }
+        if (family.courtshipPartnerId != null && registry.isDeadNpc(family.courtshipPartnerId)) {
+            family.clearCourtship();
+        }
+        if (family.adoptiveParentId != null && registry.isDeadNpc(family.adoptiveParentId)) {
+            family.adoptiveParentId = null;
+            family.adoptiveParentName = "";
+        }
         affinity.decayDaily();
         feedMinorChildren(level);
         List<NpcEntity> camp = campNpcs(level, 48);
@@ -2149,6 +2230,8 @@ public class NpcEntity extends PathfinderMob {
                 if (consumeItem(food, 1)) {
                     child.foodLevel = Math.min(20, child.foodLevel + 6);
                     child.heal(1.0f);
+                    brain.recordHelp(child.getUUID(), false, 45);
+                    child.brain.recordHelp(this.getUUID(), true, 45);
                     hearts(level, child);
                     break;
                 }
@@ -2788,6 +2871,8 @@ public class NpcEntity extends PathfinderMob {
     @Override
     public void addAdditionalSaveData(CompoundTag tag) {
         super.addAdditionalSaveData(tag);
+        tag.putInt("NpcDataVersion", 1);
+        brain.save(tag);
         tag.putString("NpcJob", job == null ? "" : job);
         tag.putInt("NpcBuilds", buildsDone);
         tag.putInt("NpcHouses", housesBuilt);
@@ -2804,6 +2889,8 @@ public class NpcEntity extends PathfinderMob {
             tag.putInt("NpcCaravanHomeZ", caravanHome.getZ());
         }
         tag.putString("NpcCaravanCargo", caravanCargoItemId == null ? "" : caravanCargoItemId);
+        if (caravanGroupId != null) tag.putUUID("NpcCaravanGroup", caravanGroupId);
+        tag.putBoolean("NpcCaravanLeader", caravanLeader);
         tag.putLong("NpcCaravanStart", caravanStartTick);
         tag.putLong("NpcMigrateStart", migrateStartTick);
         tag.putDouble("NpcMigrateAngle", migrateAngle);
@@ -2814,9 +2901,25 @@ public class NpcEntity extends PathfinderMob {
         ListTag inv = new ListTag();
         for (int i = 0; i < inventory.getContainerSize(); i++) {
             ItemStack stack = inventory.getItem(i);
-            if (!stack.isEmpty()) inv.add(stack.save(this.level().registryAccess()));
+            if (!stack.isEmpty()) {
+                CompoundTag slot = new CompoundTag();
+                slot.putByte("Slot", (byte) i);
+                slot.put("Stack", stack.save(this.level().registryAccess()));
+                inv.add(slot);
+            }
         }
         tag.put("NpcInventory", inv);
+        if (eatFoodItem != null) {
+            var foodId = BuiltInRegistries.ITEM.getKey(eatFoodItem);
+            if (foodId != null) tag.putString("NpcEatFood", foodId.toString());
+            if (eatPrevHandItem != null) {
+                var prevId = BuiltInRegistries.ITEM.getKey(eatPrevHandItem);
+                if (prevId != null) tag.putString("NpcEatPrevHand", prevId.toString());
+            }
+            long remaining = Math.max(1, Math.min(34,
+                    eatRestoreTick - this.level().getGameTime()));
+            tag.putLong("NpcEatRemaining", remaining);
+        }
         family.save(tag);    // compound NpcFamily (eta', partner, figli, tratti, interessi)
         affinity.save(tag);  // lista NpcAffinity (max 24 voci)
         if (home != null) {
@@ -2829,12 +2932,23 @@ public class NpcEntity extends PathfinderMob {
     @Override
     public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
+        brain.load(tag);
+        job = null;
+        home = null;
+        foodLevel = 16;
+        mineTarget = null;
+        mineKind = null;
+        mineProgress = 0;
+        deathDropped = false;
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            inventory.setItem(i, ItemStack.EMPTY);
+        }
         if (tag.contains("NpcJob")) {
             String savedJob = tag.getString("NpcJob");
             job = savedJob.isBlank() ? null : savedJob; // null: ensureIdentity assegna a caso
         }
-        buildsDone = tag.getInt("NpcBuilds");
-        housesBuilt = tag.getInt("NpcHouses");
+        buildsDone = Math.max(0, Math.min(100000, tag.getInt("NpcBuilds")));
+        housesBuilt = Math.max(0, Math.min(100000, tag.getInt("NpcHouses")));
         migrating = tag.getBoolean("NpcMigrating");
         caravanPhase = Math.max(CARAVAN_NONE,
                 Math.min(CARAVAN_RETURN, tag.getInt("NpcCaravanPhase")));
@@ -2845,10 +2959,19 @@ public class NpcEntity extends PathfinderMob {
                 ? new BlockPos(tag.getInt("NpcCaravanHomeX"), tag.getInt("NpcCaravanHomeY"),
                         tag.getInt("NpcCaravanHomeZ")) : null;
         caravanCargoItemId = tag.getString("NpcCaravanCargo");
+        caravanGroupId = tag.hasUUID("NpcCaravanGroup") ? tag.getUUID("NpcCaravanGroup") : null;
+        caravanLeader = tag.getBoolean("NpcCaravanLeader");
         caravanStartTick = tag.contains("NpcCaravanStart") ? tag.getLong("NpcCaravanStart") : -1;
-        if (caravanPhase != CARAVAN_NONE && (caravanDest == null || caravanHome == null)) {
-            caravanPhase = CARAVAN_NONE; // stato incoerente: niente viaggio fantasma
+        if (caravanPhase != CARAVAN_NONE && (caravanDest == null || caravanHome == null
+                || caravanDest.equals(caravanHome) || migrating)) {
+            caravanPhase = CARAVAN_NONE; // stato incoerente: niente viaggio fantasma/doppio
             caravanCargoItemId = "";
+            caravanGroupId = null;
+            caravanLeader = false;
+        }
+        if (caravanPhase != CARAVAN_NONE && caravanGroupId == null) {
+            caravanGroupId = UUID.randomUUID(); // salvataggi precedenti: gruppo singolo
+            caravanLeader = true;
         }
         this.entityData.set(DATA_BACKPACK, caravanPhase != CARAVAN_NONE);
         migrateStartTick = tag.contains("NpcMigrateStart") ? tag.getLong("NpcMigrateStart") : -1;
@@ -2860,9 +2983,17 @@ public class NpcEntity extends PathfinderMob {
         kitGiven = tag.getBoolean("NpcKit");
         economyData.loadFrom(tag); // tag v1 senza chiavi Eco*: default, tratto -1
         ListTag inv = tag.getList("NpcInventory", Tag.TAG_COMPOUND);
-        for (int i = 0; i < inv.size() && i < inventory.getContainerSize(); i++) {
-            ItemStack.parse(this.level().registryAccess(), inv.getCompound(i))
-                    .ifPresent(stack -> inventory.addItem(stack));
+        for (int i = 0; i < inv.size() && i < 64; i++) {
+            CompoundTag entry = inv.getCompound(i);
+            if (entry.contains("Stack", Tag.TAG_COMPOUND)) {
+                int slot = entry.getByte("Slot") & 0xFF;
+                if (slot >= inventory.getContainerSize()) continue;
+                ItemStack.parse(this.level().registryAccess(), entry.getCompound("Stack"))
+                        .ifPresent(stack -> inventory.setItem(slot, stack));
+            } else {
+                ItemStack.parse(this.level().registryAccess(), entry)
+                        .ifPresent(stack -> inventory.addItem(stack));
+            }
         }
         family.load(tag);    // chiave assente (mondo v1) = adulto single da inizializzare
         affinity.load(tag);
@@ -2871,6 +3002,20 @@ public class NpcEntity extends PathfinderMob {
         animAction = ANIM_NONE; // pose transienti: mai riprese da NBT
         eatFoodItem = null;
         eatPrevHandItem = null;
+        if (tag.contains("NpcEatFood")) {
+            var foodId = net.minecraft.resources.ResourceLocation.tryParse(tag.getString("NpcEatFood"));
+            Item food = foodId == null ? null : BuiltInRegistries.ITEM.get(foodId);
+            if (food != null && food != Items.AIR) {
+                eatFoodItem = food;
+                var prevId = net.minecraft.resources.ResourceLocation.tryParse(
+                        tag.getString("NpcEatPrevHand"));
+                Item prev = prevId == null ? null : BuiltInRegistries.ITEM.get(prevId);
+                eatPrevHandItem = prev == Items.AIR ? null : prev;
+                long remaining = Math.max(1, Math.min(34, tag.getLong("NpcEatRemaining")));
+                eatRestoreTick = this.level().getGameTime() + remaining;
+                animAction = ANIM_EAT;
+            }
+        }
         lastAgeTick = -1;
         nextFamilyDayTick = -1;
         if (tag.contains("HomeX")) {
@@ -2884,6 +3029,9 @@ public class NpcEntity extends PathfinderMob {
         if (level != null) {
             finishEating(); // cibo consumato, attrezzo rimesso: drop coerenti sotto
             setAnimAction(ANIM_NONE, 1); // niente posa sul corpo che cade
+        }
+        if (level != null) {
+            CampRegistry.get(level).recordDeadNpc(this.getUUID(), level.getDayTime() / 24000L);
         }
         if (level != null && !deathDropped) {
             deathDropped = true;
@@ -2998,10 +3146,7 @@ public class NpcEntity extends PathfinderMob {
             economyData.clearEmployment();
         }
         for (BusinessData business : registry.businesses()) {
-            if (business.supplier != null && this.getUUID().equals(business.supplier.npcId)) {
-                business.supplier = null;
-                changed = true;
-            }
+            if (business.removeSupplier(this.getUUID())) changed = true;
         }
         if (changed) registry.businessChanged();
     }

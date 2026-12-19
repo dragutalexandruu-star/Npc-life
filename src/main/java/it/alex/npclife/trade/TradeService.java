@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Commercio tra biomi, forma semplice (Alex): niente carovana grande.
@@ -207,8 +208,13 @@ public final class TradeService {
         boolean scouting = !trade.knows(origin.center, destination.center);
         if (cargoId == null && !scouting) return false; // rotta nota senza merce: niente viaggio a vuoto
 
-        leader.startCaravan(destination.center, origin.center, cargoId == null ? "" : cargoId);
-        companion.startCaravan(destination.center, origin.center, "");
+        UUID groupId = UUID.randomUUID();
+        if (!leader.startCaravan(destination.center, origin.center,
+                cargoId == null ? "" : cargoId, groupId, true)) return false;
+        if (!companion.startCaravan(destination.center, origin.center, "", groupId, false)) {
+            leader.finishCaravan();
+            return false;
+        }
         TradeRegistry.Route route = trade.routeBetween(origin.center, destination.center);
         if (route != null) { route.lastTripDay = day; trade.routeChanged(); }
 
@@ -279,6 +285,7 @@ public final class TradeService {
 
     /** Chiamato da NpcEntity quando un viaggiatore arriva a destinazione. */
     public static void onArrived(ServerLevel level, NpcEntity npc) {
+        if (level.dimension() != Level.OVERWORLD) { npc.finishCaravan(); return; }
         CampRegistry registry = CampRegistry.get(level);
         TradeRegistry trade = TradeRegistry.get(level);
         long day = level.getDayTime() / 24000L;
@@ -287,6 +294,19 @@ public final class TradeService {
         if (here == null || home == null) { npc.finishCaravan(); return; }
         CampRegistry.Camp hereCamp = registry.campNear(here, 16);
         CampRegistry.Camp homeCamp = registry.campNear(home, 16);
+        if (!npc.caravanLeader()) {
+            if (npc.caravanPhase() == NpcEntity.CARAVAN_OUT) npc.turnCaravanHome();
+            else npc.finishCaravan();
+            return;
+        }
+        if (hereCamp == null || homeCamp == null
+                || hereCamp.center.distSqr(homeCamp.center)
+                        > (double) NpcLifeConfig.tradeMaxDistanceBlocks
+                                * NpcLifeConfig.tradeMaxDistanceBlocks) {
+            if (npc.caravanPhase() == NpcEntity.CARAVAN_OUT) npc.turnCaravanHome();
+            else npc.finishCaravan();
+            return;
+        }
 
         if (npc.caravanPhase() == NpcEntity.CARAVAN_OUT) {
             boolean firstMeeting = !trade.knows(home, here);
@@ -379,7 +399,7 @@ public final class TradeService {
             }
             b.capitalEmeralds -= price;
             leader.getEconomyData().earn(price, cfg);
-            b.addDemand(cargoId, sellBundles);
+            b.addDemand(cargoId, sellBundles, level.getDayTime() / 24000L);
             registry.businessChanged();
             traded = true;
             announce(level.getServer(), hereCamp.center,
@@ -425,7 +445,8 @@ public final class TradeService {
      */
     public static String playerSpecialtyTrade(ServerLevel level, Player player, NpcEntity npc,
                                               ItemStack held) {
-        if (!NpcLifeConfig.tradeEnabled || npc.getHome() == null) return null;
+        if (!NpcLifeConfig.tradeEnabled || npc.getHome() == null
+                || level.dimension() != Level.OVERWORLD) return null;
         CampRegistry registry = CampRegistry.get(level);
         CampRegistry.Camp camp = registry.campNear(npc.getHome(), 32);
         if (camp == null) return null;
@@ -479,7 +500,8 @@ public final class TradeService {
 
     /** Riga di dialogo: cosa abbonda e cosa manca qui. */
     public static String dialogueLine(ServerLevel level, NpcEntity npc) {
-        if (!NpcLifeConfig.tradeEnabled || npc.getHome() == null) return "";
+        if (!NpcLifeConfig.tradeEnabled || npc.getHome() == null
+                || level.dimension() != Level.OVERWORLD) return "";
         CampRegistry.Camp camp = CampRegistry.get(level).campNear(npc.getHome(), 32);
         if (camp == null) return "";
         BiomeSpecialty.Profile profile = profileAt(level, camp);
