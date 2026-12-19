@@ -360,6 +360,7 @@ public class NpcEntity extends PathfinderMob {
     private UUID brawlTargetId = null;
     private long brawlStartTick = -1;
     private long nextBrawlCheckTick = 0;
+    public long ticksAlive = 0;
     private String objectiveTask = "";
     private long nextObjectiveTick = 0;
 
@@ -2642,6 +2643,7 @@ public class NpcEntity extends PathfinderMob {
         float pitchBefore = this.getXRot();
         super.tick();
         if (!serverSide) return;
+        ticksAlive++;
         // Dopo AI/movimento vanilla, prima del prossimo spostamento:
         // rotazioni limitate e controllo incastro, ogni tick (non solo think).
         smoothRotations(yawBefore, bodyYawBefore, headYawBefore, pitchBefore);

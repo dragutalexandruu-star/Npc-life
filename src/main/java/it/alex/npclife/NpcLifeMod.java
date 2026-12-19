@@ -150,7 +150,7 @@ public class NpcLifeMod implements ModInitializer {
                                           .append(" incarico=").append(npc.objectiveTask())
                                           .append(" letto=").append(npc.bedPosition() == null ? "-" : npc.bedPosition().toShortString())
                                           .append(" posa=").append(npc.getPose())
-                                          .append(" azioni=").append(npc.metrics.summary());
+                                          .append(" tick=").append(npc.ticksAlive).append(" azioni=").append(npc.metrics.summary());
                                     }
                                     String msg = sb.toString();
                                     context.getSource().sendSuccess(() -> Component.literal(msg), false);
