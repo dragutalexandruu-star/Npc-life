@@ -52,6 +52,7 @@ public enum LifeStage {
 
     /** Fase dall'eta' in giorni. Soglie da FamilyConfig (tarabili). */
     public static LifeStage fromAgeDays(double ageDays) {
+        if (!Double.isFinite(ageDays)) return ADULT;
         if (ageDays < FamilyConfig.babyDays) return BABY;
         if (ageDays < FamilyConfig.childDays) return CHILD;
         if (ageDays < FamilyConfig.teenDays) return TEEN;
