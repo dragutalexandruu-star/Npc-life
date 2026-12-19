@@ -1855,7 +1855,7 @@ public final class CampManager {
      */
     private static boolean executeCampPlan(ServerLevel level, CampPlan plan, BlockPos center) {
         List<BlockPos> clear = new ArrayList<>(plan.clearCells);
-        clear.sort(Comparator.comparingInt(BlockPos::getY).reversed());
+        clear.sort(Comparator.<BlockPos>comparingInt(p -> p.getY()).reversed());
         for (BlockPos pos : clear) {
             if (!level.getBlockState(pos).isAir()
                     && !level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3)) {
@@ -1888,11 +1888,11 @@ public final class CampManager {
                 "NPC Life: costruzione campo a {} annullata e ripristinata ({})",
                 center.toShortString(), why);
         List<BlockPos> touched = new ArrayList<>(plan.originals.keySet());
-        touched.sort(Comparator.comparingInt(BlockPos::getY).reversed());
+        touched.sort(Comparator.<BlockPos>comparingInt(p -> p.getY()).reversed());
         for (BlockPos pos : touched) {
             if (level.hasChunkAt(pos)) level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
         }
-        touched.sort(Comparator.comparingInt(BlockPos::getY));
+        touched.sort(Comparator.<BlockPos>comparingInt(p -> p.getY()));
         for (BlockPos pos : touched) {
             BlockState original = plan.originals.get(pos);
             if (!original.isAir() && level.hasChunkAt(pos)) {
