@@ -64,6 +64,10 @@ public class CampRegistry extends SavedData {
          *  assente nei mondi precedenti = profilo da derivare, nessun
          *  dato vecchio toccato; un downgrade ignora il tag. */
         public CultureProfile culture = new CultureProfile();
+        /** Cancello recinto (ingresso noto campo); null mondi vecchi, derivato/backfill. */
+        public BlockPos gatePos = null;
+        /** Claim letti persistenti: UUID NPC -> testa letto. Capacita' 2 (coppia). */
+        public final java.util.Map<UUID, BlockPos> bedClaims = new java.util.LinkedHashMap<>();
 
         Camp(BlockPos center, boolean discovered, boolean forced, boolean pregenerated,
              long createdGameTime, long lastDiscoveredGameTime) {
@@ -338,6 +342,24 @@ public class CampRegistry extends SavedData {
         markDiscovered(camp, Math.max(camp.lastDiscoveredGameTime, camp.createdGameTime));
     }
 
+    public void setGate(Camp camp, BlockPos gate) {
+        BlockPos imm = gate == null ? null : gate.immutable();
+        if (imm == null ? camp.gatePos != null : !imm.equals(camp.gatePos)) {
+            camp.gatePos = imm; setDirty();
+        }
+    }
+    public boolean claimBed(Camp camp, UUID npc, BlockPos head) {
+        if (camp == null || npc == null || head == null) return false;
+        long holders = camp.bedClaims.entrySet().stream()
+            .filter(e -> e.getValue().equals(head) && !e.getKey().equals(npc)).count();
+        if (holders >= 2) return false;
+        BlockPos prev = camp.bedClaims.put(npc, head.immutable());
+        if (!head.equals(prev)) setDirty();
+        return true;
+    }
+    public void releaseBed(Camp camp, UUID npc) {
+        if (camp != null && npc != null && camp.bedClaims.remove(npc) != null) setDirty();
+    }
     public void markForced(Camp camp, boolean forced) {
         if (camp.forced != forced) {
             camp.forced = forced;
@@ -383,6 +405,21 @@ public class CampRegistry extends SavedData {
             c.putLong("Created", camp.createdGameTime);
             c.putLong("LastDiscovered", camp.lastDiscoveredGameTime);
             c.put("Culture", camp.culture.save());
+            if (camp.gatePos != null) {
+                c.putInt("GateX", camp.gatePos.getX());
+                c.putInt("GateY", camp.gatePos.getY());
+                c.putInt("GateZ", camp.gatePos.getZ());
+            }
+            ListTag claims = new ListTag();
+            for (var e : camp.bedClaims.entrySet()) {
+                CompoundTag cl = new CompoundTag();
+                cl.putUUID("Npc", e.getKey());
+                cl.putInt("X", e.getValue().getX());
+                cl.putInt("Y", e.getValue().getY());
+                cl.putInt("Z", e.getValue().getZ());
+                claims.add(cl);
+            }
+            c.put("BedClaims", claims);
             list.add(c);
         }
         tag.put("Camps", list);
@@ -428,6 +465,14 @@ public class CampRegistry extends SavedData {
             if (c.contains("Culture", Tag.TAG_COMPOUND)) {
                 camp.culture = CultureProfile.load(c.getCompound("Culture"));
             }
+            if (c.contains("GateX")) camp.gatePos = new BlockPos(
+                    c.getInt("GateX"), c.getInt("GateY"), c.getInt("GateZ"));
+            ListTag claims = c.getList("BedClaims", Tag.TAG_COMPOUND);
+            for (int j = 0; j < Math.min(claims.size(), 128); j++) {
+                CompoundTag cl = claims.getCompound(j);
+                if (cl.hasUUID("Npc")) camp.bedClaims.putIfAbsent(cl.getUUID("Npc"),
+                        new BlockPos(cl.getInt("X"), cl.getInt("Y"), cl.getInt("Z")));
+            }
             // Dedupe per centro (salvataggi vecchi/manomessi): fonde i flag.
             Camp duplicate = null;
             for (Camp existing : registry.camps) {
@@ -445,6 +490,8 @@ public class CampRegistry extends SavedData {
                 if (!duplicate.culture.initialized && camp.culture.initialized) {
                     duplicate.culture = camp.culture;
                 }
+                if (duplicate.gatePos == null) duplicate.gatePos = camp.gatePos;
+                camp.bedClaims.forEach(duplicate.bedClaims::putIfAbsent);
             }
         }
         registry.pregenAttempts = Math.max(0, tag.getInt("PregenAttempts")); // assente v1/v2: 0
