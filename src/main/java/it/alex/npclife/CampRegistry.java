@@ -94,6 +94,9 @@ public class CampRegistry extends SavedData {
     /** Chunk (packed ChunkPos) forzati da NOI per l'area attiva. Persistiti:
      *  al riavvio sappiamo cosa rilasciare senza toccare i /forceload del player. */
     private final Set<Long> ownedForcedChunks = new LinkedHashSet<>();
+    /** Tombstone morti/spariti: distingue morto da chunk scaricato. */
+    private final java.util.Map<UUID, Long> deadNpcDays = new java.util.LinkedHashMap<>();
+    public static final int MAX_DEAD_NPCS = 256;
     /** Tentativi di candidato pre-generazione iniziati in questo mondo
      *  (persistito: un mondo tutto oceano non deve generare chunk a ogni
      *  riavvio cercando terreno che non c'e'). */
@@ -169,8 +172,23 @@ public class CampRegistry extends SavedData {
     public void cultureChanged() { setDirty(); }
 
     public static CampRegistry get(ServerLevel level) {
-        return level.getDataStorage().computeIfAbsent(FACTORY, "npclife_camps");
+        // Registro unico overworld: NPC in Nether/End non creano registri vuoti.
+        return level.getServer().overworld().getDataStorage().computeIfAbsent(FACTORY, "npclife_camps");
     }
+
+    public void recordDeadNpc(UUID id, long day) {
+        if (id == null) return;
+        deadNpcDays.put(id, Math.max(0, day));
+        while (deadNpcDays.size() > MAX_DEAD_NPCS) {
+            UUID oldest = deadNpcDays.entrySet().stream()
+                    .min(java.util.Map.Entry.comparingByValue()).map(java.util.Map.Entry::getKey).orElse(null);
+            if (oldest == null) break;
+            deadNpcDays.remove(oldest);
+        }
+        setDirty();
+    }
+
+    public boolean isDeadNpc(UUID id) { return id != null && deadNpcDays.containsKey(id); }
 
     public List<Camp> camps() { return camps; }
 
@@ -335,6 +353,7 @@ public class CampRegistry extends SavedData {
     }
 
     public boolean addOwnedForcedChunk(long packedChunkPos) {
+        if (!ownedForcedChunks.contains(packedChunkPos) && ownedForcedChunks.size() >= 64) return false;
         boolean added = ownedForcedChunks.add(packedChunkPos);
         if (added) setDirty();
         return added;
@@ -348,6 +367,10 @@ public class CampRegistry extends SavedData {
 
     @Override
     public CompoundTag save(CompoundTag tag, HolderLookup.Provider registries) {
+        tag.putInt("DataVersion", 1);
+        ListTag dead = new ListTag();
+        for (var e : deadNpcDays.entrySet()) { CompoundTag d = new CompoundTag(); d.putUUID("Id", e.getKey()); d.putLong("Day", e.getValue()); dead.add(d); }
+        tag.put("DeadNpcs", dead);
         ListTag list = new ListTag();
         for (Camp camp : camps) {
             CompoundTag c = new CompoundTag();
@@ -472,6 +495,11 @@ public class CampRegistry extends SavedData {
                     }
                 }
             }
+        }
+        ListTag dead = tag.getList("DeadNpcs", Tag.TAG_COMPOUND);
+        for (int i = 0; i < Math.min(dead.size(), MAX_DEAD_NPCS); i++) {
+            CompoundTag d = dead.getCompound(i);
+            if (d.hasUUID("Id")) registry.deadNpcDays.putIfAbsent(d.getUUID("Id"), Math.max(0, d.getLong("Day")));
         }
         ListTag biz = tag.getList("Businesses", Tag.TAG_COMPOUND);
         Set<UUID> seenBusinessIds = new HashSet<>();
