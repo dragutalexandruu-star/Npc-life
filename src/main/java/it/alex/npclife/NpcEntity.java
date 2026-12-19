@@ -1783,8 +1783,8 @@ public class NpcEntity extends PathfinderMob {
         threatWasDrawing = drawing;
         if (drawing && hasShieldReady()) {
             faceToward(threat.getX(), threat.getZ());
-            if (!this.isUsingItem()) this.startUsingItem(InteractionHand.OFFHAND);
-        } else if (this.isUsingItem() && this.getUsedItemHand() == InteractionHand.OFFHAND) {
+            if (!this.isUsingItem()) this.startUsingItem(InteractionHand.OFF_HAND);
+        } else if (this.isUsingItem() && this.getUsedItemHand() == InteractionHand.OFF_HAND) {
             this.stopUsingItem();
         }
         if (now >= nextStrafeFlipTick) {
