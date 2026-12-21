@@ -189,3 +189,21 @@ Sostituisci jar, riavvia, campo normale:
    si ferma alla soglia. Riavvio mondo: vitalita' persistita in debug.
 Se qualcuno muore da timer senza essere stato davvero fermo giorni:
 foto + `/npc debug camp` + log, e' un bug da fixare subito.
+
+## Retest prova distante (2026-12-19 sera)
+Campo nuovo con /npc camp (anche lontano, con forceload): gli NPC devono
+muoversi/lavorare subito, senza riavvio. Se mancano pecore/ferro, dopo
+pochi minuti l'obiettivo in /npc debug camp deve cambiare (non restare
+camp_beds/lana tutto il giorno) e devono fare altro lavoro (legno/cava
+terra/deposito in cassa). Notte: tutti sdraiati (letto o giaciglio),
+nessuno in piedi in capanna tutta la notte.
+
+## Retest giro 5 (quando jar #172 scaricato)
+Sostituisci jar, riavvia, /npc camp nuovo:
+1. Giorno: uscita cancello, raccolta fuori, niente avanti-indietro;
+   due NPC non vanno insieme alla stessa cassa/banco.
+2. Sera: deposito in cassa (controlla contenuto), rientro, porta chiusa.
+3. Notte: foto sonno sdraiati testa sul cuscino, letto a testa.
+4. /npc debug camp mattina/sera: contatori salgono, vitalita' alta,
+   memoria/bacheca si riempiono.
+5. Cibo campo: scorta obiettivo cresce con popolazione (3 giorni/testa).

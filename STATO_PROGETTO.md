@@ -284,3 +284,59 @@ zero + grazia 0,5 giorni; causa chiara (damage type npclife:vitality),
 lutto esistente. NBT, /npc debug camp vitalita=, config vitality*
 clampata/disattivabile. Dettaglio VITALITA.md, logica pura
 objective/VitalityTimer, test tools/vitality verde.
+Commit 58aaedf, build Actions verde, jar 558.361 byte (md5
+47be1e4ea390386b87ed971afd2b8a3b) in your_files/npc-life/. Headless
+(server_test/vitality_headless.py, log vitality_headless_log.txt): avvio
++ riavvio mondo normale Done exit 0, superflat campo fondato e NPC in
+tick, /npc debug camp mostra vitalita=5.0g(100%) banda=OK, chiavi
+vitality* scritte in config; unico errore Yggdrasil rete ambiente test.
+Da provare in gioco: taratura crediti su qualche giorno e recupero
+sotto soglia (vedi TEST_IN_GIOCO_INSIEME.md).
+
+## Prova distante: congelamento post-fondazione risolto (2026-12-19 sera)
+Causa esatta: ensureFootprintChunksLoaded usava TicketType.FORCED (stesso
+ticket di /forceload vanilla e area attiva setChunkForced) e lo rilasciava
+a fine costruzione, cancellando il forceload altrui mentre forcedChunks
+restava convinto fosse attivo: campo appena fondato da console congelato
+(delta 0, posizioni identiche) fino a riavvio, che riapplica i forced.
+Fix (commit ec1acdf): ticket footprint proprio npclife_footprint raggio 2,
+tenuto fino a spawn fondatori; campo manuale/at = scoperto subito (area
+attiva senza player se config lo permette); applyActiveAreas riasserisce
+i ticket FORCED del set persistito (ripara mondi gia' colpiti, idempotente).
+Incarico impossibile: timeout senza progresso stock (6000 tick; lana senza
+cesoie ne' ferro 2400), memoria negativa campo 12000 tick, obiettivo
+successivo (camp_beds -> camp_wood -> camp_food osservato), ricerca pecore
+raggio 48. Sonno: timeout percorso 600 tick vicino al posto -> sdraiato
+comunque (notte 4/4 SLEEPING, prima 1/4; letti claim 2/2 piazzati).
+Mining raggio 48 solo chunk caricati + cava terra superficiale fallback
+(commit 79c82d8, locale con vitalita' da ricaricare: build 170 rossa per
+race con upload vitalita' 58aaedf, merge in attesa approvazione GitHub).
+Prova --strict --no-warmup-restart jar 168: warmup gia' attivi 4/4
+craftati 6 piazzati 2 (prima 0/0), delta 24000 tick piazzati +5,
+rotti/depositati/craftati delta 0, entity_tick_delta 25008, persistenza
+riavvio OK, verdetto PARZIALE (strict exit 1): manca rotti+depositati,
+cava terra da verificare col jar merge.
+
+## Giro 5 fondazione (2026-12-21 sera, Alex presente)
+Divisioni: A fondazione, B prenotazioni/bacheca, C interazioni/blueprint,
+D QA/checklist (fix_giro5/A..D), un integratore, un proprietario per file.
+- Merge finale caricato: commit 53803ba (vitalita' + cava terra insieme),
+  Actions #171 verde. Poi giro5 commit a2e860e, Actions #172 verde.
+- Fasce rigide vere: Commitment puro (53 test) collegato a
+  NpcBrainComponent: fascia decide, utility ordina dentro; impegno
+  persistito NpcCommitment, orologio vissuto anti catch-up.
+- Prenotazioni: ReservationBoard (70 test) collegata a cassa/banco
+  (slot esclusivo con scadenza, rilascio a fine routine); letti restano
+  claim registry. StandingOrders (34 test): scorte-obiettivo unificate,
+  cibo 3 giorni/persona (non piu' 12 fissi).
+- Blueprint puro (304 test): work order/claim cella/audit pronti;
+  integrazione cantiere graduale esistente NON ancora riscritta su
+  blueprint (prossimo passo dichiarato, non fingere finito).
+- Invariants riparati e verdi: 228 passate (BrainNbt/BrainCodec/
+  SpatialMemory in runner + stub CompoundTag get/getAllKeys).
+- Jar finale: artifact Actions #172 esiste (990.627 byte zip) ma
+  nightly.link risponde 500 al download in questo giro; jar locale in
+  your_files resta 558.361 byte (pre-giro5). NON consegnare come finale
+  finche' download+distant proof strict non sono rieseguiti sul jar #172.
+- Parcheggiato dichiarato: citta'/guerre/mafia/valuta/Nether tappe
+  successive (checklist fix_giro5/D_checklist.md).
