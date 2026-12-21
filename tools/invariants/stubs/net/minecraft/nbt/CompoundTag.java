@@ -2,6 +2,7 @@ package net.minecraft.nbt;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -26,6 +27,14 @@ public class CompoundTag implements Tag {
     @Override public byte getId() { return TAG_COMPOUND; }
 
     public boolean isEmpty() { return map.isEmpty(); }
+    public Set<String> getAllKeys() { return map.keySet(); }
+    public Tag get(String key) {
+        Object v = map.get(key);
+        if (v == null) return null;
+        if (v instanceof Tag t) return t;
+        byte id = typeOf(v);
+        return () -> id;
+    }
     public boolean contains(String key) { return map.containsKey(key); }
 
     public boolean contains(String key, int type) {

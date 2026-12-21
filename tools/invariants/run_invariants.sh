@@ -43,7 +43,10 @@ trap 'rm -rf "$OUT"' EXIT
 # (tools/invariants/stubs), non le classi vere.
 "$JAVAC" -encoding UTF-8 -d "$OUT" \
   $(find tools/invariants/stubs tools/invariants/tests -name '*.java' | sort) \
+  src/main/java/it/alex/npclife/BrainNbt.java \
   src/main/java/it/alex/npclife/CampRegistry.java \
+  src/main/java/it/alex/npclife/brain/BrainCodec.java \
+  src/main/java/it/alex/npclife/brain/SpatialMemory.java \
   src/main/java/it/alex/npclife/culture/CultureConfig.java \
   src/main/java/it/alex/npclife/culture/CultureProfile.java \
   src/main/java/it/alex/npclife/economy/BusinessData.java \

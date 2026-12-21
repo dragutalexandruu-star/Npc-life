@@ -69,6 +69,8 @@ import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
 import it.alex.npclife.brain.SpatialMemory;
 import it.alex.npclife.brain.WaterNavigation;
+import it.alex.npclife.objective.ReservationBoard;
+import it.alex.npclife.objective.StandingOrders;
 import it.alex.npclife.objective.VitalityTimer;
 import it.alex.npclife.trade.TradeService;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -4165,6 +4167,14 @@ public class NpcEntity extends PathfinderMob {
     }
 
     private void endRoutine() {
+        if (routineTarget != null && home != null) {
+            if (routinePhase == ROUTINE_CHEST) board().release(
+                    ReservationBoard.ResourceKey.chest(routineTarget.getX(),
+                            routineTarget.getY(), routineTarget.getZ()), getUUID());
+            else if (routinePhase == ROUTINE_BENCH) board().release(
+                    ReservationBoard.ResourceKey.bench(routineTarget.getX(),
+                            routineTarget.getY(), routineTarget.getZ()), getUUID());
+        }
         routinePhase = ROUTINE_NONE;
         routineTarget = null;
         routineStandPos = null;
@@ -4303,12 +4313,20 @@ public class NpcEntity extends PathfinderMob {
 
     private boolean startChestRoutine(ServerLevel level, long now) {
         BlockPos chest = findCampChest(level);
-        return chest != null && startRoutine(level, ROUTINE_CHEST, chest, now, 2400);
+        if (chest == null) return false;
+        var claim = board().claim(ReservationBoard.ResourceKey.chest(
+                chest.getX(), chest.getY(), chest.getZ()), getUUID(), now);
+        if (claim == ReservationBoard.ClaimResult.DENIED_FULL) return false;
+        return startRoutine(level, ROUTINE_CHEST, chest, now, 2400);
     }
 
     private boolean startBenchRoutine(ServerLevel level, long now) {
         BlockPos bench = findCampBench(level);
-        return bench != null && startRoutine(level, ROUTINE_BENCH, bench, now, 2400);
+        if (bench == null) return false;
+        var claim = board().claim(ReservationBoard.ResourceKey.bench(
+                bench.getX(), bench.getY(), bench.getZ()), getUUID(), now);
+        if (claim == ReservationBoard.ClaimResult.DENIED_FULL) return false;
+        return startRoutine(level, ROUTINE_BENCH, bench, now, 2400);
     }
 
     /**
@@ -6041,6 +6059,16 @@ public class NpcEntity extends PathfinderMob {
      *  del singolo NPC e' anche in NBT, cosi' sopravvive al reload. */
     private static final Map<String, Map<String, CampNeed>> CAMP_NEEDS = new HashMap<>();
 
+    /** Bacheca prenotazioni/incarichi per campo (STRUTTURA_INTELLIGENZA):
+     *  slot esclusivi con scadenza per cassa/banco/bersaglio, cosi' due
+     *  NPC non partono insieme sullo stesso posto. In memoria: le lease
+     *  scadono da sole, al reload si ricreano (letti restano in registry). */
+    private static final Map<String, ReservationBoard> BOARDS = new HashMap<>();
+
+    private ReservationBoard board() {
+        return BOARDS.computeIfAbsent(campNeedKey(), k -> new ReservationBoard());
+    }
+
     private String campNeedKey() {
         return home == null ? "" : this.level().dimension().location()
                 + "@" + home.getX() + "," + home.getY() + "," + home.getZ();
@@ -6050,15 +6078,17 @@ public class NpcEntity extends PathfinderMob {
         return CAMP_NEEDS.computeIfAbsent(campNeedKey(), k -> new HashMap<>());
     }
 
-    private static int campNeedTarget(String kind) {
-        return switch (kind) {
-            case "legno" -> 48;
-            case "pietra" -> 24;
-            case "cibo" -> 12;
-            case "ferro" -> 6;
-            case "lana" -> 6;
-            default -> 0;
-        };
+    private int campNeedTarget(String kind) {
+        // Scorte-obiettivo unificate (StandingOrders): cibo = 3 giorni
+        // per persona, non piu' 12 fissi per campi di ogni taglia.
+        int pop = 1;
+        if (level() instanceof ServerLevel sl && home != null) {
+            pop = Math.max(1, (int) campNpcs(sl, 40).stream()
+                    .filter(o -> o.isAlive() && o.home != null
+                            && o.home.distSqr(home) <= 16).count());
+        }
+        return StandingOrders.legacyCampNeedTarget(kind, pop,
+                StandingOrders.Config.defaults());
     }
 
     private static String campNeedLabel(String kind) {

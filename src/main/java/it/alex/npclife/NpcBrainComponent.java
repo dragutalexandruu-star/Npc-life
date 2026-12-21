@@ -6,6 +6,7 @@ import it.alex.npclife.brain.DecisionEngine;
 import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
 import it.alex.npclife.brain.SpatialMemory;
+import it.alex.npclife.objective.Commitment;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 
@@ -28,6 +29,9 @@ final class NpcBrainComponent {
      *  (mining, legno, cibo, acqua, deposito, letto, pericolo,
      *  commercio, portali). Vedi brain/SpatialMemory. */
     private SpatialMemory spatial = new SpatialMemory();
+    /** Arbitro fascia/impegno (STRUTTURA_INTELLIGENZA): fascia decide,
+     *  utility ordina solo dentro la fascia. */
+    private Commitment commitment = new Commitment();
     private long lastLivedTick = -1;
     private GoalKind lastGoal = GoalKind.WORK;
     private String lastGoalId = "work";
@@ -36,6 +40,7 @@ final class NpcBrainComponent {
     String lastGoalId() { return lastGoalId; }
     ExperienceMemory memory() { return memory; }
     SpatialMemory spatial() { return spatial; }
+    Commitment commitment() { return commitment; }
 
     /** Snapshot onesto dello stato reale al momento del pensiero. */
     record Snapshot(int foodLevel, double healthFraction, boolean night, boolean evening,
@@ -50,6 +55,7 @@ final class NpcBrainComponent {
             engine.advanceLivedTicks(delta);
             memory.advanceLivedDays(delta / 24000.0);
             spatial.advanceLivedDays(delta / 24000.0);
+            commitment.advanceLived(delta);
         }
         lastLivedTick = nowTick;
 
@@ -110,12 +116,38 @@ final class NpcBrainComponent {
         candidates.add(DecisionCandidate.builder("social", GoalKind.SOCIAL)
                 .socialGain(0.75).routine(s.evening() ? 0.8 : 0.25).build());
 
+        // Fasce rigide: tieni solo la fascia piu' urgente tra le eleggibili;
+        // l'utility dell'engine ordina dentro quella fascia, mai sopra.
+        java.util.Map<String, Commitment.Band> bands = new java.util.HashMap<>();
+        for (DecisionCandidate c : candidates) bands.put(c.id(), bandFor(c.id(), s));
+        int minRank = candidates.stream()
+                .filter(c -> c.vetoFactor() > 0.0 && !c.hardVeto())
+                .mapToInt(c -> bands.get(c.id()).rank()).min().orElse(10);
+        candidates.removeIf(c -> bands.get(c.id()).rank() > minRank);
         DecisionEngine.Decision decision = engine.decide(ctx, candidates);
+        if (decision != null && decision.chosen() != null) {
+            commitment.offer(Commitment.Candidate.of(decision.chosen().id(),
+                    bands.getOrDefault(decision.chosen().id(), Commitment.Band.IDLE), 0.0));
+        }
         if (decision != null && decision.chosen() != null) {
             lastGoal = decision.chosen().kind();
             lastGoalId = decision.chosen().id();
         }
         return lastGoal;
+    }
+
+    private static Commitment.Band bandFor(String id, Snapshot s) {
+        return switch (id) {
+            case "eat", "seek-food" -> s.foodLevel() <= 6
+                    ? Commitment.Band.CRITICAL_NEED : Commitment.Band.SUPPLY;
+            case "safety-home", "rest" -> s.night()
+                    ? Commitment.Band.NIGHT : Commitment.Band.IDLE;
+            case "family-care" -> s.childHungry()
+                    ? Commitment.Band.FAMILY : Commitment.Band.SOCIAL;
+            case "travel", "work" -> Commitment.Band.ROLE_WORK;
+            case "social" -> Commitment.Band.SOCIAL;
+            default -> Commitment.Band.IDLE;
+        };
     }
 
     /**
@@ -199,6 +231,7 @@ final class NpcBrainComponent {
         tag.put("NpcBrainDecision", BrainNbt.toTag(engine.toMap()));
         tag.put("NpcBrainMemory", BrainNbt.toTag(memory.toMap()));
         tag.put("NpcSpatialMemory", BrainNbt.toTag(spatial.toMap()));
+        tag.put("NpcCommitment", BrainNbt.toTag(commitment.toMap()));
         tag.putString("NpcBrainGoal", lastGoal.name());
         tag.putString("NpcBrainGoalId", lastGoalId);
     }
@@ -214,6 +247,9 @@ final class NpcBrainComponent {
         spatial = tag.contains("NpcSpatialMemory")
                 ? SpatialMemory.fromMap(BrainNbt.fromTag(tag.getCompound("NpcSpatialMemory")))
                 : new SpatialMemory();
+        commitment = tag.contains("NpcCommitment")
+                ? Commitment.fromMap(BrainNbt.fromTag(tag.getCompound("NpcCommitment")))
+                : new Commitment();
         lastLivedTick = -1;
         try {
             lastGoal = GoalKind.valueOf(tag.getString("NpcBrainGoal"));
