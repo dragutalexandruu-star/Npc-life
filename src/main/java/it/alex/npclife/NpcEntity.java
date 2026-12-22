@@ -4058,6 +4058,12 @@ public class NpcEntity extends PathfinderMob {
         // assegna, controlla). Lavora lui solo se il piano lo ha
         // assegnato in emergenza o come unica opzione (campNeedKind).
         if (leaderActing) {
+            // Leader incaricato in emergenza: prima l'utensile al banco
+            // se gli manca (es. piccone), poi l'incarico vero.
+            if (!campNeedKind.isEmpty() && now >= benchCooldownTick
+                    && needsBenchCraft() && startBenchRoutine(level, now)) {
+                tickRoutine(level, now, far); return;
+            }
             if (!campNeedKind.isEmpty() && tickCampNeed(level, now, far)) return;
             tickLeaderDuty(level, now);
             return;
@@ -7505,9 +7511,18 @@ public class NpcEntity extends PathfinderMob {
         if (mineStandPos == null) mineStandPos = findStandPos(level, mineTarget);
         lookAtPoint(mineTarget.getX() + 0.5, mineTarget.getY() + 0.5, mineTarget.getZ() + 0.5);
         double eyeDistSqr = this.getEyePosition().distanceToSqr(Vec3.atCenterOf(mineTarget));
+        // LOS verso il blocco: il clip al centro colpisce sempre il
+        // target solido, quindi libero = MISS oppure primo hit = target
+        // (come findStandPos). Prima losClear chiedeva MISS: inReach
+        // sempre falso, nessuno rompeva mai niente (prova 22/12).
+        BlockHitResult mineHit = level.clip(new ClipContext(
+                this.getEyePosition(), Vec3.atCenterOf(mineTarget),
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
+        boolean mineLos = mineHit.getType() == BlockHitResult.Type.MISS
+                || mineHit.getBlockPos().equals(mineTarget);
         boolean inReach = eyeDistSqr <= 4.2 * 4.2
                 && Math.abs(mineTarget.getY() - this.blockPosition().getY()) <= 3
-                && losClear(level, this.getEyePosition(), Vec3.atCenterOf(mineTarget));
+                && mineLos;
         if (!inReach) {
             lastMineTick = -1;
             if (mineStandPos != null) {

@@ -363,3 +363,28 @@ D QA/checklist (fix_giro5/A..D), un integratore, un proprietario per file.
   Build locale Gradle bloccata (daemon si chiude), verifica javac
   manuale: nessun errore nelle righe modificate. Prossimo: upload
   GitHub con Alex presente -> build verde -> jar -> prova strict.
+
+## Leader del campo + bug LOS mining (2026-12-22, richiesta Alex)
+Alex: in ogni squadra c'e' un leader, unico lavoro evoluzione villaggio
+e sopravvivenza cittadini delegando i lavori. Implementato: LeaderBoard
+puro (73 test) elezione per tratti/esperienza/successi con isteresi,
+vice e successione automatica (morte/assenza/anziano), assegnazioni
+diverse per ruolo/abilita'/vicinanza, riassegnazione falliti con
+memoria, ordini brevi in chat solo a cambio incarico, routine
+ispezione visibile cassa/letti/cantiere/centro, mangia/dorme/si
+difende come tutti, in emergenza o senza altri disponibili lavora
+anche lui (campo da 4 non perde il lavoratore quando serve).
+Persistenza in CampRegistry tag LeaderBoard + nomi cache; debug
+/npc debug camp mostra leader/vice e leader=si/no per NPC.
+Upload: correzioni distribuzione f9f9f6f build #174 verde; leader
+189daf8 build #175 verde, jar 679.772 byte da artifact.
+Prova distante strict --require-leader --with-superflat jar #175:
+leader Valentina vice Andrea, 4 incarichi diversi cibo/ferro/legno/
+pietra senza duplicati, attivi 3/4, dormienti max 4, persistenza
+leader dopo riavvio OK, superflat OK, zero errori mod (solo Yggdrasil
+rete test) MA rotti/depositati/piazzati 0, craftati +4: PARZIALE.
+Diagnosi (fix_giro6/D): bug LOS in tickMining, inReach sempre falso
+(clip al centro del blocco solido mai MISS) -> nessuno colpiva mai;
+spiega anche prove precedenti. Fix: hit accettato se primo blocco =
+target (come findStandPos) + leader al banco per utensile mancante.
+Da riprovare strict dopo fix: attesi rotti>0 e depositati>0.

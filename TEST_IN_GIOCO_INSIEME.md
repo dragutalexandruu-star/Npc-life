@@ -207,3 +207,14 @@ Sostituisci jar, riavvia, /npc camp nuovo:
 4. /npc debug camp mattina/sera: contatori salgono, vitalita' alta,
    memoria/bacheca si riempiono.
 5. Cibo campo: scorta obiettivo cresce con popolazione (3 giorni/testa).
+
+## Retest leader (jar dopo fix LOS, 2026-12-22)
+Sostituisci jar in mods, riavvia, /npc camp nuovo. Atteso: un NPC
+annuncia "Guidero' io il campo, X e' il mio vice"; il leader gira a
+ispezionare cassa/letti/cantiere e da' ordini brevi ("Marco, tu:
+legno, poi tutto in cassa."); gli altri partono con lavori diversi;
+il leader non raccoglie di routine, ma se manca cibo o nessuno puo'
+lavora anche lui. Sera: rientro e deposito; notte sonno letti.
+Controlla /npc debug camp: leader=<nome> vice=<nome>, leader=si su
+uno solo, incarichi diversi, contatori rotti/depositati che salgono.
+Se il leader muore/parte: il vice subentra e lo annuncia.
