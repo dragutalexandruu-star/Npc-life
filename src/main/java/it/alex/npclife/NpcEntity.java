@@ -69,6 +69,7 @@ import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
 import it.alex.npclife.brain.SpatialMemory;
 import it.alex.npclife.brain.WaterNavigation;
+import it.alex.npclife.objective.LeaderBoard;
 import it.alex.npclife.objective.ReservationBoard;
 import it.alex.npclife.objective.StandingOrders;
 import it.alex.npclife.objective.VitalityTimer;
@@ -408,6 +409,15 @@ public class NpcEntity extends PathfinderMob {
     public long ticksAlive = 0;
     private String objectiveTask = "";
     private long nextObjectiveTick = 0;
+    // Leader campo (Alex 2026-12-22): coordina e delega, non lavora di
+    // routine; emergenza/nessun altro disponibile = lavora anche lui.
+    private long nextLeaderTick = 0;
+    private boolean leaderActing = false;
+    private String leaderNameCache = "";
+    private long leaderAssignedUntilTick = 0;
+    private BlockPos leaderDutyTarget = null;
+    private long leaderDutyUntilTick = 0;
+    private int leaderDutyStep = 0;
 
     public NpcEntity(EntityType<? extends PathfinderMob> type, Level level) {
         super(type, level);
@@ -3490,10 +3500,225 @@ public class NpcEntity extends PathfinderMob {
         return false;
     }
 
+
+    // ================= Leader del campo (Alex 2026-12-22) =================
+    // In ogni squadra c'e' un leader: unico lavoro evoluzione del
+    // villaggio e sopravvivenza dei cittadini delegando i lavori.
+    // Protezioni: vice/successione (niente punto unico di guasto), in
+    // emergenza o senza altri disponibili lavora anche lui (campo da 4
+    // non perde un lavoratore quando serve), routine di ispezione
+    // visibile (mai fermo a sembrare rotto). Mangia/dorme/si difende
+    // come tutti: quelle fasce stanno sopra tickDayWork nella cascata.
+
+    private java.util.List<NpcEntity> campResidents(ServerLevel level) {
+        java.util.List<NpcEntity> out = new java.util.ArrayList<>();
+        if (home == null) return out;
+        for (NpcEntity other : campNpcs(level, 48)) {
+            if (!other.isAlive() || other.home == null
+                    || other.home.distSqr(home) > 16) continue;
+            if (other.migrating || other.isCaravanTravelling()) continue;
+            out.add(other);
+        }
+        return out;
+    }
+
+    private void reviewLeader(ServerLevel level, long now) {
+        if (home == null || family.stage().isMinor() || now < nextLeaderTick) return;
+        nextLeaderTick = now + 600 + this.random.nextInt(120);
+        CampRegistry.Camp camp = homeCamp(level);
+        if (camp == null) { leaderActing = false; return; }
+        CampRegistry registry = CampRegistry.get(level);
+        LeaderBoard board = camp.leaderBoard;
+        // Orologio vissuto: avanza solo a campo caricato, delta cappato.
+        if (camp.leaderLastAdvanceTick < 0) {
+            camp.leaderLastAdvanceTick = now;
+        } else {
+            board.advanceLived(now - camp.leaderLastAdvanceTick);
+            camp.leaderLastAdvanceTick = now;
+        }
+        java.util.List<NpcEntity> residents = campResidents(level);
+        if (residents.isEmpty()) { leaderActing = false; return; }
+        java.util.List<LeaderBoard.Candidate> candidates = new java.util.ArrayList<>();
+        java.util.Map<UUID, NpcEntity> byId = new java.util.HashMap<>();
+        for (NpcEntity r : residents) {
+            byId.put(r.getUUID(), r);
+            var stage = r.family.stage();
+            candidates.add(LeaderBoard.Candidate.builder(r.getUUID())
+                    .adult(!stage.isMinor())
+                    .elder(stage == it.alex.npclife.family.LifeStage.ELDER)
+                    .ageDays(r.family.ageDays)
+                    .health01(r.getMaxHealth() > 0
+                            ? r.getHealth() / r.getMaxHealth() : 1.0)
+                    .intelligence(r.family.intelligence)
+                    .creativity(r.family.creativity)
+                    .experience((int) Math.min(60, r.metrics.total() / 4))
+                    .present(true)
+                    .build());
+        }
+        java.util.Set<UUID> gone = new java.util.HashSet<>();
+        if (board.leaderId() != null && registry.isDeadNpc(board.leaderId())) {
+            gone.add(board.leaderId());
+        }
+        if (board.viceId() != null && registry.isDeadNpc(board.viceId())) {
+            gone.add(board.viceId());
+        }
+        LeaderBoard.Election election = board.elect(candidates, gone);
+        leaderActing = getUUID().equals(election.actingId());
+        NpcEntity leaderNpc = election.leaderId() == null ? null
+                : byId.get(election.leaderId());
+        NpcEntity viceNpc = election.viceId() == null ? null
+                : byId.get(election.viceId());
+        if (leaderNpc != null) camp.leaderName = leaderNpc.family.fullName();
+        if (viceNpc != null) camp.viceName = viceNpc.family.fullName();
+        leaderNameCache = camp.leaderName == null ? "" : camp.leaderName;
+        if (election.changed()) {
+            registry.leaderChanged();
+            if (leaderActing && leaderNpc != null) {
+                announceNearby(level, "<" + family.fullName()
+                        + "> Guidero' io il campo"
+                        + (viceNpc != null ? ", " + viceNpc.family.fullName()
+                                + " e' il mio vice." : ".")
+                        + " Lavori assegnati da me, nessuno fermo.", 40);
+                setAnimAction(ANIM_WAVE, 40);
+            }
+        }
+        if (!leaderActing) return;
+        assignLeaderWork(level, now, camp, residents, byId);
+    }
+
+    /** Il leader assegna i bisogni scoperti ai cittadini liberi. */
+    private void assignLeaderWork(ServerLevel level, long now,
+            CampRegistry.Camp camp, java.util.List<NpcEntity> residents,
+            java.util.Map<UUID, NpcEntity> byId) {
+        String[][] kinds = {{"cibo", "90", "cacciatore"}, {"lana", "85", "curatore"},
+                {"legno", "70", "taglialegna"}, {"pietra", "60", "minatore"},
+                {"ferro", "50", "minatore"}};
+        java.util.List<LeaderBoard.Need> needs = new java.util.ArrayList<>();
+        int pop = residents.size();
+        boolean emergency = campStock(level, "cibo") < pop;
+        for (String[] k : kinds) {
+            String kind = k[0];
+            if (campStock(level, kind) >= campNeedTarget(kind)) continue;
+            CampNeed existing = campNeeds().get(kind);
+            if (existing != null && existing.retryAfterTick > now) continue;
+            if (existing != null && existing.assignee != null) {
+                NpcEntity a = byId.get(existing.assignee);
+                if (a != null && kind.equals(a.campNeedKind)) continue; // gia' coperto
+            }
+            LeaderBoard.Need need = LeaderBoard.Need.of(kind,
+                    Integer.parseInt(k[1]), k[2]);
+            if (emergency && kind.equals("cibo")) need = need.asEmergency();
+            needs.add(need);
+        }
+        if (needs.isEmpty()) return;
+        java.util.List<LeaderBoard.Worker> workers = new java.util.ArrayList<>();
+        for (NpcEntity r : residents) {
+            if (r.family.stage().isMinor()) continue;
+            workers.add(LeaderBoard.Worker.builder(r.getUUID())
+                    .role(r.effectiveRole())
+                    .compatibleRoles(new java.util.HashSet<>(r.compatibleRoles()))
+                    .skill01(Math.min(1.0, r.metrics.total() / 80.0))
+                    .distanceBlocks(Math.sqrt(r.distanceToSqr(this)))
+                    .load(r.campNeedKind.isEmpty() ? 0 : 1)
+                    .available(r.campNeedKind.isEmpty())
+                    .canWork(true)
+                    .health01(r.getMaxHealth() > 0
+                            ? r.getHealth() / r.getMaxHealth() : 1.0)
+                    .build());
+        }
+        LeaderBoard.Plan plan = camp.leaderBoard.assign(needs, workers,
+                getUUID(), emergency);
+        boolean changedAny = false;
+        for (LeaderBoard.Assignment a : plan.assignments()) {
+            NpcEntity worker = byId.get(a.workerId());
+            if (worker == null) continue;
+            CampNeed existing = campNeeds().get(a.kind());
+            boolean already = existing != null
+                    && a.workerId().equals(existing.assignee)
+                    && a.kind().equals(worker.campNeedKind);
+            campNeeds().put(a.kind(), new CampNeed(a.workerId(), now));
+            worker.campNeedKind = a.kind();
+            worker.objectiveTask = a.kind();
+            worker.objectiveFocusId = switch (a.kind()) {
+                case "lana" -> "camp_beds";
+                case "cibo" -> "camp_food";
+                case "legno" -> "camp_wood";
+                case "pietra" -> "camp_stone";
+                default -> "standing_" + a.kind();
+            };
+            worker.leaderAssignedUntilTick = now + 12000;
+            if (!already && worker != this) {
+                lookAtEntity(worker);
+                setAnimAction(ANIM_WAVE, 36);
+                announceNearby(level, "<" + family.fullName() + "> "
+                        + worker.family.fullName() + ", " + a.orderTextIt(), 36);
+                changedAny = true;
+            }
+        }
+        if (changedAny) CampRegistry.get(level).leaderChanged();
+    }
+
+    /** Routine visibile del leader: ispeziona a rotazione, mai fermo. */
+    private void tickLeaderDuty(ServerLevel level, long now) {
+        if (leaderDutyTarget == null || now >= leaderDutyUntilTick) {
+            leaderDutyStep++;
+            leaderDutyUntilTick = now + 240 + this.random.nextInt(120);
+            leaderDutyTarget = switch (leaderDutyStep % 4) {
+                case 0 -> { // cassa comune: scorte
+                    BlockPos chest = findCampChest(level);
+                    yield chest != null ? chest : home;
+                }
+                case 1 -> home.offset(2, 0, -5); // letti/capanna
+                case 2 -> { // cantiere del costruttore, se c'e'
+                    BlockPos lot = null;
+                    for (NpcEntity r : campResidents(level)) {
+                        if (r.buildLot != null) { lot = r.buildLot; break; }
+                    }
+                    yield lot != null ? lot : home.offset(-3, 0, 3);
+                }
+                default -> home; // centro campo: piano e ordini
+            };
+        }
+        double distSqr = distanceToSqr(leaderDutyTarget.getX() + 0.5,
+                leaderDutyTarget.getY(), leaderDutyTarget.getZ() + 0.5);
+        if (distSqr > 6.25) {
+            navigateTo(leaderDutyTarget.getX() + 0.5, leaderDutyTarget.getY(),
+                    leaderDutyTarget.getZ() + 0.5, 0.72, false);
+        } else {
+            faceToward(leaderDutyTarget.getX() + 0.5,
+                    leaderDutyTarget.getZ() + 0.5);
+            if (now % 40 == 0) setAnimAction(ANIM_WORK, 30);
+        }
+    }
+
+    public boolean isLeaderActing() { return leaderActing; }
+
+    /** Debug leader per /npc debug camp. */
+    public String leaderSummary(ServerLevel level) {
+        CampRegistry.Camp camp = home == null ? null : homeCamp(level);
+        if (camp == null) return "leader=nessuno";
+        return "leader=" + (camp.leaderName == null || camp.leaderName.isEmpty()
+                ? "?" : camp.leaderName)
+                + " vice=" + (camp.viceName == null || camp.viceName.isEmpty()
+                ? "-" : camp.viceName)
+                + " " + camp.leaderBoard.summary();
+    }
+
     /** Obiettivo principale campo (nucleo generale): uno alla volta,
      *  sotto-incarico concreto, mai idle confuso di giorno. */
     private void reviewObjectiveFocus(ServerLevel level, long now) {
         if (now < nextObjectiveTick || home == null) return;
+        // Incarico assegnato dal leader: non riscrivere obiettivo finche'
+        // e' vivo (il leader controlla e riassegna lui).
+        if (now < leaderAssignedUntilTick && !campNeedKind.isEmpty()) {
+            nextObjectiveTick = now + 600;
+            return;
+        }
+        // Leader: niente auto-assegnazione ordinaria, coordina lui.
+        if (leaderActing && campNeedKind.isEmpty()) {
+            nextObjectiveTick = now + 600;
+            return;
+        }
         nextObjectiveTick = now + 600;
         var audit = auditSettlement(level);
         int pop = audit.population();
@@ -3818,6 +4043,7 @@ public class NpcEntity extends PathfinderMob {
 
     private void tickDayWork(ServerLevel level, long now, boolean far) {
         reviewRole(level, now);
+        reviewLeader(level, now);
         reviewObjectiveFocus(level, now);
         if (tickBrawl(level, now)) return;
         if (routinePhase != ROUTINE_NONE) { tickRoutine(level, now, far); return; }
@@ -3828,6 +4054,14 @@ public class NpcEntity extends PathfinderMob {
         // Fame senza cibo pronto ma con crudo: cuoci subito (priorita' 3/8).
         if (foodLevel <= 12 && countReadyFood() == 0 && countRawFood() > 0
                 && startCookRoutine(level, now)) { tickRoutine(level, now, far); return; }
+        // Leader in carica: il suo lavoro e' coordinare (ispeziona,
+        // assegna, controlla). Lavora lui solo se il piano lo ha
+        // assegnato in emergenza o come unica opzione (campNeedKind).
+        if (leaderActing) {
+            if (!campNeedKind.isEmpty() && tickCampNeed(level, now, far)) return;
+            tickLeaderDuty(level, now);
+            return;
+        }
         if (maybeStartRoutine(level, now)) { tickRoutine(level, now, far); return; }
         // Bisogno campo (7): sotto progetto, sopra sociale.
         if (tickCampNeed(level, now, far)) return;
@@ -6268,6 +6502,10 @@ public class NpcEntity extends PathfinderMob {
             if (stock >= target) {
                 if (need != null) {
                     needs.remove(kind);
+                    CampRegistry.Camp lc = homeCamp(level);
+                    if (lc != null && need.assignee != null) {
+                        lc.leaderBoard.reportSuccess(need.assignee, kind);
+                    }
                     if (kind.equals(campNeedKind)) {
                         campNeedKind = "";
                         announceNearby(level, "<" + family.fullName() + "> "
@@ -6305,6 +6543,11 @@ public class NpcEntity extends PathfinderMob {
                     // Impossibile adesso: fallisce, memoria negativa per il
                     // campo, incaricato libero per obiettivo successivo /
                     // lavoro semplice. Niente idle con incarico fantasma.
+                    CampRegistry.Camp lc2 = homeCamp(level);
+                    if (lc2 != null) {
+                        lc2.leaderBoard.reportFailure(assignee.getUUID(), kind,
+                                "timeout senza progresso");
+                    }
                     need.assignee = null;
                     need.retryAfterTick = now + CAMP_NEED_RETRY_COOLDOWN;
                     assignee.campNeedKind = "";
@@ -6329,6 +6572,7 @@ public class NpcEntity extends PathfinderMob {
             // progetto in corso: se sto costruendo, non mi assegno).
             if (campNeedKind.isEmpty() && routinePhase == ROUTINE_NONE
                     && mineTarget == null && buildLot == null
+                    && !leaderActing
                     && campNeedRoleFits(kind)) {
                 needs.put(kind, new CampNeed(this.getUUID(), now));
                 campNeedKind = kind;

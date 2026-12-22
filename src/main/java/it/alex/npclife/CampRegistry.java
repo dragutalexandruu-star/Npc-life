@@ -4,6 +4,7 @@ import it.alex.npclife.brain.SpatialMemory;
 import it.alex.npclife.culture.CultureProfile;
 import it.alex.npclife.economy.BusinessData;
 import it.alex.npclife.economy.EconomyService;
+import it.alex.npclife.objective.LeaderBoard;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -79,6 +80,16 @@ public class CampRegistry extends SavedData {
          *  il tempo della bacheca avanza solo mentre qualcuno del campo
          *  vive a chunk caricati, con delta cappato: niente catch-up. */
         public long spatialBoardLastAdvanceTick = -1;
+        /** Leader del campo (richiesta Alex 2026-12-22): unico lavoro
+         *  evoluzione villaggio + sopravvivenza cittadini delegando.
+         *  Stato in LeaderBoard puro (elezione/vice/successione/
+         *  assegnazioni), persistito tag "LeaderBoard"; nomi cache per
+         *  debug/dialogo a leader scaricato. Tag assente = elezione lazy. */
+        public LeaderBoard leaderBoard = new LeaderBoard();
+        public String leaderName = "";
+        public String viceName = "";
+        /** Transiente: ultimo tick avanzamento orologio vissuto leader. */
+        public long leaderLastAdvanceTick = -1;
 
         Camp(BlockPos center, boolean discovered, boolean forced, boolean pregenerated,
              long createdGameTime, long lastDiscoveredGameTime) {
@@ -188,6 +199,9 @@ public class CampRegistry extends SavedData {
 
     /** Da chiamare dopo ogni mutazione della bacheca spaziale di un campo. */
     public void spatialBoardChanged() { setDirty(); }
+
+    /** Da chiamare dopo elezione/assegnazioni leader (persistenza). */
+    public void leaderChanged() { setDirty(); }
 
     /**
      * Avanza il decadimento della bacheca col tempo vissuto del campo:
@@ -457,6 +471,11 @@ public class CampRegistry extends SavedData {
             if (camp.spatialBoard.placeCount() > 0 || camp.spatialBoard.routeCount() > 0) {
                 c.put("SpatialBoard", BrainNbt.toTag(camp.spatialBoard.toMap()));
             }
+            if (camp.leaderBoard.leaderId() != null) {
+                c.put("LeaderBoard", BrainNbt.toTag(camp.leaderBoard.toMap()));
+                c.putString("LeaderName", camp.leaderName == null ? "" : camp.leaderName);
+                c.putString("ViceName", camp.viceName == null ? "" : camp.viceName);
+            }
             list.add(c);
         }
         tag.put("Camps", list);
@@ -510,6 +529,12 @@ public class CampRegistry extends SavedData {
                         BrainNbt.fromTag(c.getCompound("SpatialBoard")),
                         SpatialMemory.Caps.campBoard());
             }
+            if (c.contains("LeaderBoard", Tag.TAG_COMPOUND)) {
+                camp.leaderBoard = LeaderBoard.fromMap(
+                        BrainNbt.fromTag(c.getCompound("LeaderBoard")));
+                camp.leaderName = c.getString("LeaderName");
+                camp.viceName = c.getString("ViceName");
+            }
             ListTag claims = c.getList("BedClaims", Tag.TAG_COMPOUND);
             for (int j = 0; j < Math.min(claims.size(), 128); j++) {
                 CompoundTag cl = claims.getCompound(j);
@@ -539,6 +564,12 @@ public class CampRegistry extends SavedData {
                     duplicate.spatialBoard = camp.spatialBoard;
                 }
                 camp.bedClaims.forEach(duplicate.bedClaims::putIfAbsent);
+                if (duplicate.leaderBoard.leaderId() == null
+                        && camp.leaderBoard.leaderId() != null) {
+                    duplicate.leaderBoard = camp.leaderBoard;
+                    duplicate.leaderName = camp.leaderName;
+                    duplicate.viceName = camp.viceName;
+                }
             }
         }
         registry.pregenAttempts = Math.max(0, tag.getInt("PregenAttempts")); // assente v1/v2: 0

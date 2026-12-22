@@ -137,6 +137,8 @@ public class NpcLifeMod implements ModInitializer {
                                         sb.append(" | centro=").append(camp.center.toShortString())
                                           .append(" gate=").append(camp.gatePos == null ? "?" : camp.gatePos.toShortString())
                                           .append(" lettiClaim=").append(camp.bedClaims.size())
+                                          .append(" leader=").append(camp.leaderName == null || camp.leaderName.isEmpty() ? "?" : camp.leaderName)
+                                          .append(" vice=").append(camp.viceName == null || camp.viceName.isEmpty() ? "-" : camp.viceName)
                                           .append(" bacheca[").append(camp.spatialBoard.summary().replace('=', ':')).append("]");
                                     }
                                     boolean auditShown = false;
@@ -151,6 +153,7 @@ public class NpcLifeMod implements ModInitializer {
                                           .append(" incarico=").append(npc.objectiveTask())
                                           .append(" esecutore=").append(npc.campNeedKind().isEmpty() ? "-" : npc.campNeedKind())
                                           .append(" ruolo=").append(npc.jobName())
+                                          .append(" leader=").append(npc.isLeaderActing() ? "si" : "no")
                                           .append(" surplus=").append(npc.chestSurplusNow() ? "si" : "no")
                                           .append(" letto=").append(npc.bedPosition() == null ? "-" : npc.bedPosition().toShortString())
                                           .append(" posa=").append(npc.getPose())
