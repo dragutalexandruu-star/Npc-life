@@ -218,3 +218,13 @@ lavora anche lui. Sera: rientro e deposito; notte sonno letti.
 Controlla /npc debug camp: leader=<nome> vice=<nome>, leader=si su
 uno solo, incarichi diversi, contatori rotti/depositati che salgono.
 Se il leader muore/parte: il vice subentra e lo annuncia.
+
+## Retest jar #176 fix mining (2026-12-22 sera)
+Jar 679.869 byte build #176: raccolta ora vera (prova distante
+rotti +35 in un giorno, prima 0), leader Sofia/Fabio vice, incarichi
+diversi, sonno 4/4, persistenza e superflat OK. Deposito cassa ancora
+0 nella prova: routine cassa avviata e mai completata blocca gli
+altri con prenotazione esclusiva nella finestra serale; correzione
+prossimo upload con Alex presente. In gioco: /npc camp, osserva
+raccolta fuori cancello e sera rientro; deposito da riverificare
+dopo fix deposito.

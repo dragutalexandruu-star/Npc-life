@@ -69,6 +69,7 @@ import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
 import it.alex.npclife.brain.SpatialMemory;
 import it.alex.npclife.brain.WaterNavigation;
+import it.alex.npclife.objective.ChestRoutineRules;
 import it.alex.npclife.objective.LeaderBoard;
 import it.alex.npclife.objective.ReservationBoard;
 import it.alex.npclife.objective.StandingOrders;
@@ -305,6 +306,14 @@ public class NpcEntity extends PathfinderMob {
     private long routineUntilTick = 0;          // timeout routine (anti-incastro)
     private long routineWorkUntilTick = 0;      // fine fase lavoro sul posto (0 = in viaggio)
     private int routineQuota = 0;               // blocchi restanti nella sessione cantiere
+    // Fix deposito (prova strict #176): progresso routine cassa per il
+    // fail-fast e tappa porta->corridoio capanna (ChestRoutineRules).
+    private double routineBestDist = Double.MAX_VALUE; // miglior distanza dalla cassa
+    private long routineLastProgressTick = 0;   // ultimo progresso vero (o cambio fase)
+    private int routineDoorPhase = ChestRoutineRules.DOOR_NONE;
+    private BlockPos routineDoorPos = null;     // porta capanna della tappa
+    private BlockPos routineApproachPos = null; // sosta fuori porta
+    private BlockPos routineCorridorPos = null; // sosta corridoio dentro
     private long chestCooldownTick = 0;         // anti ping-pong cassa
     private long benchCooldownTick = 0;         // anti ping-pong banco
     private long lastEveningDepositDay = -1;    // deposito serale una volta al giorno
@@ -3323,7 +3332,8 @@ public class NpcEntity extends PathfinderMob {
             if (!family.stage().isMinor() && today != lastEveningDepositDay
                     && now >= chestCooldownTick && hasChestSurplus()
                     && startChestRoutine(level, now)) {
-                lastEveningDepositDay = today;
+                // Giorno segnato solo a deposito reale avvenuto
+                // (tickChestRoutine): se fallisce, si riprova in serata.
                 tickRoutine(level, now, far);
                 return;
             }
@@ -4427,6 +4437,12 @@ public class NpcEntity extends PathfinderMob {
         routineStandPos = null;
         routineWorkUntilTick = 0;
         routineQuota = 0;
+        routineBestDist = Double.MAX_VALUE;
+        routineLastProgressTick = 0;
+        routineDoorPhase = ChestRoutineRules.DOOR_NONE;
+        routineDoorPos = null;
+        routineApproachPos = null;
+        routineCorridorPos = null;
     }
 
     private boolean startRoutine(ServerLevel level, int phase, BlockPos target,
@@ -4563,8 +4579,21 @@ public class NpcEntity extends PathfinderMob {
         if (chest == null) return false;
         var claim = board().claim(ReservationBoard.ResourceKey.chest(
                 chest.getX(), chest.getY(), chest.getZ()), getUUID(), now);
-        if (claim == ReservationBoard.ClaimResult.DENIED_FULL) return false;
-        return startRoutine(level, ROUTINE_CHEST, chest, now, 2400);
+        // Solo GRANTED/RENEWED: ogni DENIED_* (piena, limite owner,
+        // invalida) significa niente slot, la routine non parte.
+        if (claim != ReservationBoard.ClaimResult.GRANTED
+                && claim != ReservationBoard.ClaimResult.RENEWED) return false;
+        if (!startRoutine(level, ROUTINE_CHEST, chest, now, 2400)) {
+            // Prenotazione presa ma routine non partita: libera subito,
+            // mai slot fantasma fino a scadenza lease.
+            board().release(ReservationBoard.ResourceKey.chest(
+                    chest.getX(), chest.getY(), chest.getZ()), getUUID());
+            return false;
+        }
+        routineBestDist = Math.sqrt(this.distanceToSqr(chest.getX() + 0.5,
+                chest.getY() + 0.5, chest.getZ() + 0.5));
+        routineLastProgressTick = now;
+        return true;
     }
 
     private boolean startBenchRoutine(ServerLevel level, long now) {
@@ -4572,8 +4601,14 @@ public class NpcEntity extends PathfinderMob {
         if (bench == null) return false;
         var claim = board().claim(ReservationBoard.ResourceKey.bench(
                 bench.getX(), bench.getY(), bench.getZ()), getUUID(), now);
-        if (claim == ReservationBoard.ClaimResult.DENIED_FULL) return false;
-        return startRoutine(level, ROUTINE_BENCH, bench, now, 2400);
+        if (claim != ReservationBoard.ClaimResult.GRANTED
+                && claim != ReservationBoard.ClaimResult.RENEWED) return false;
+        if (!startRoutine(level, ROUTINE_BENCH, bench, now, 2400)) {
+            board().release(ReservationBoard.ResourceKey.bench(
+                    bench.getX(), bench.getY(), bench.getZ()), getUUID());
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -4641,9 +4676,26 @@ public class NpcEntity extends PathfinderMob {
         }
         double distSqr = this.distanceToSqr(chestPos.getX() + 0.5,
                 chestPos.getY() + 0.5, chestPos.getZ() + 0.5);
-        if (routineWorkUntilTick == 0 && distSqr > 2.8 * 2.8) {
-            BlockPos stand = routineStandPos != null ? routineStandPos : chestPos;
-            navigateTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5, 0.82, false);
+        // Cassa di layout: dentro il raggio ma ancora fuori dalla
+        // capanna (mezzo passo oltre la porta chiusa = ~2.5) NON e'
+        // arrivo: si passa dalla tappa porta, mai trasferimento
+        // attraverso porta/muro. Spinto fuori raggio durante il
+        // lavoro: si ricomincia il viaggio, niente trasferimento
+        // incondizionato allo scadere del timer.
+        boolean hutChestOutside = home != null
+                && ChestRoutineRules.isHutLayoutChest(
+                        chestPos.getX() - home.getX(),
+                        chestPos.getZ() - home.getZ())
+                && Math.abs(chestPos.getY() - home.getY()) <= 2
+                && !(Math.abs(this.blockPosition().getY() - chestPos.getY()) <= 1
+                        && ChestRoutineRules.insideHutInterior(
+                                this.blockPosition().getX() - home.getX(),
+                                this.blockPosition().getZ() - home.getZ()));
+        if (distSqr > ChestRoutineRules.CHEST_REACH
+                        * ChestRoutineRules.CHEST_REACH
+                || (routineWorkUntilTick == 0 && hutChestOutside)) {
+            routineWorkUntilTick = 0;
+            travelToChest(level, now, chestPos, Math.sqrt(distSqr));
             return;
         }
         stopNavigation();
@@ -4661,11 +4713,149 @@ public class NpcEntity extends PathfinderMob {
             setAnimAction(ANIM_WORK, 30);
             return;
         }
-        doChestTransfers(level, chest);
+        int deposited = doChestTransfers(level, chest);
+        // Giorno serale segnato solo ora, a deposito reale avvenuto:
+        // un fallimento (o deposito 0) resta riprovabile la stessa sera.
+        lastEveningDepositDay = ChestRoutineRules.eveningDayAfterTransfer(
+                lastEveningDepositDay, level.getDayTime() / 24000L,
+                level.getDayTime() % 24000L, deposited);
         level.blockEvent(chestPos, Blocks.CHEST, 1, 0); // coperchio chiuso
         this.playSound(SoundEvents.CHEST_CLOSE, 0.8f, 1.0f);
         chestCooldownTick = now + 900 + this.random.nextInt(600);
         endRoutine();
+    }
+
+    /**
+     * Viaggio verso la cassa con tappa porta e fail-fast (fix deposito
+     * #176). Cassa di layout dentro la capanna: sosta fuori porta,
+     * apertura esplicita, corridoio centrale, poi stand cassa — come
+     * la rotta cancello, senza allargare il raggio attraverso il muro.
+     * Senza progresso da ~300 tick a navigazione finita e fuori
+     * raggio: routine chiusa, prenotazione liberata nella stessa sera
+     * (un compagno puo' tentare), pausa breve solo per chi ha fallito.
+     */
+    private void travelToChest(ServerLevel level, long now, BlockPos chestPos,
+                               double distToChest) {
+        if (ChestRoutineRules.isProgress(routineBestDist, distToChest)) {
+            routineBestDist = distToChest;
+            routineLastProgressTick = now;
+        }
+        if (routineDoorPhase == ChestRoutineRules.DOOR_NONE) {
+            resolveChestDoorRoute(level, chestPos);
+        }
+        if (routineDoorPhase != ChestRoutineRules.DOOR_DONE
+                && routineCorridorPos != null) {
+            boolean inside = home != null
+                    && Math.abs(this.blockPosition().getY() - chestPos.getY()) <= 1
+                    && ChestRoutineRules.insideHutInterior(
+                            this.blockPosition().getX() - home.getX(),
+                            this.blockPosition().getZ() - home.getZ());
+            double distApproach = routineApproachPos == null ? Double.MAX_VALUE
+                    : Math.sqrt(this.distanceToSqr(routineApproachPos.getX() + 0.5,
+                            routineApproachPos.getY(), routineApproachPos.getZ() + 0.5));
+            double distCorridor = Math.sqrt(this.distanceToSqr(
+                    routineCorridorPos.getX() + 0.5, routineCorridorPos.getY(),
+                    routineCorridorPos.getZ() + 0.5));
+            double doorDistSqr = routineDoorPos == null ? Double.MAX_VALUE
+                    : this.blockPosition().distSqr(routineDoorPos);
+            int next = ChestRoutineRules.doorPhaseAfter(routineDoorPhase,
+                    distApproach, doorDistSqr, distCorridor, inside);
+            if (next != routineDoorPhase) {
+                routineDoorPhase = next;
+                // Cambio fase = progresso: il fail-fast riparte da qui.
+                routineBestDist = distToChest;
+                routineLastProgressTick = now;
+            }
+            if (routineDoorPhase == ChestRoutineRules.DOOR_TO_APPROACH
+                    && routineApproachPos != null) {
+                if (failChestRoutineIfStuck(level, now, chestPos, distToChest)) return;
+                navigateTo(routineApproachPos.getX() + 0.5, routineApproachPos.getY(),
+                        routineApproachPos.getZ() + 0.5, 0.82, false);
+                return;
+            }
+            if (routineDoorPhase == ChestRoutineRules.DOOR_THROUGH) {
+                // Apertura esplicita come al cancello: il solo
+                // canOpenDoors pianifica ma non apre (causa #176).
+                setDoorOpen(level, routineDoorPos, true);
+                if (failChestRoutineIfStuck(level, now, chestPos, distToChest)) return;
+                navigateTo(routineCorridorPos.getX() + 0.5, routineCorridorPos.getY(),
+                        routineCorridorPos.getZ() + 0.5, 0.85, false);
+                return;
+            }
+        }
+        if (failChestRoutineIfStuck(level, now, chestPos, distToChest)) return;
+        if (routineStandPos == null) {
+            // Nessuna cella stand valida (corridoio occupato/spostato):
+            // fallisci e libera lo slot, mai navigare dentro il
+            // blocco solido cassa ne' trasferire a raggio.
+            failSpatialJourney(level);
+            chestCooldownTick = now + ChestRoutineRules.FAIL_COOLDOWN_TICKS;
+            endRoutine();
+            return;
+        }
+        navigateTo(routineStandPos.getX() + 0.5, routineStandPos.getY(),
+                routineStandPos.getZ() + 0.5, 0.82, false);
+    }
+
+    /** Fail-fast senza progresso: libera la prenotazione (endRoutine). */
+    private boolean failChestRoutineIfStuck(ServerLevel level, long now,
+                                            BlockPos chestPos, double distToChest) {
+        // Non arrivato = fuori raggio, oppure dentro il raggio ma
+        // ancora fuori dalla capanna (porta chiusa a ~2.5 blocchi).
+        boolean hutOutside = home != null
+                && ChestRoutineRules.isHutLayoutChest(
+                        chestPos.getX() - home.getX(),
+                        chestPos.getZ() - home.getZ())
+                && Math.abs(chestPos.getY() - home.getY()) <= 2
+                && !(Math.abs(this.blockPosition().getY() - chestPos.getY()) <= 1
+                        && ChestRoutineRules.insideHutInterior(
+                                this.blockPosition().getX() - home.getX(),
+                                this.blockPosition().getZ() - home.getZ()));
+        if (!ChestRoutineRules.shouldFailFast(now, routineLastProgressTick,
+                this.getNavigation().isDone(), distToChest,
+                distToChest > ChestRoutineRules.CHEST_REACH || hutOutside)) return false;
+        failSpatialJourney(level);
+        chestCooldownTick = now + ChestRoutineRules.FAIL_COOLDOWN_TICKS;
+        endRoutine(); // rilascia lo slot cassa: un compagno puo' tentare
+        return true;
+    }
+
+    /**
+     * Tappa porta solo per la cassa di layout capanna con porta e
+     * corridoio veri e calpestabili; altrimenti DOOR_DONE (viaggio
+     * diretto come prima, col solo fail-fast a proteggere lo slot).
+     */
+    private void resolveChestDoorRoute(ServerLevel level, BlockPos chestPos) {
+        routineDoorPhase = ChestRoutineRules.DOOR_DONE;
+        if (home == null || !ChestRoutineRules.isHutLayoutChest(
+                chestPos.getX() - home.getX(), chestPos.getZ() - home.getZ())
+                || Math.abs(chestPos.getY() - home.getY()) > 2) return;
+        int y = chestPos.getY();
+        BlockPos door = new BlockPos(home.getX() + ChestRoutineRules.HUT_DOOR_DX,
+                y, home.getZ() + ChestRoutineRules.HUT_DOOR_DZ);
+        BlockPos corridor = new BlockPos(
+                home.getX() + ChestRoutineRules.HUT_CORRIDOR_DX, y,
+                home.getZ() + ChestRoutineRules.HUT_CORRIDOR_DZ);
+        if (!chunkLoaded(level, door) || !chunkLoaded(level, corridor)
+                || !(level.getBlockState(door).getBlock() instanceof DoorBlock)
+                || level.getBlockState(door).getValue(DoorBlock.HALF)
+                        != net.minecraft.world.level.block.state.properties
+                                .DoubleBlockHalf.LOWER
+                || !standableCell(level, corridor)) return;
+        BlockPos approach = null;
+        for (int[] cand : new int[][]{
+                {ChestRoutineRules.HUT_APPROACH_DX, ChestRoutineRules.HUT_APPROACH_DZ},
+                {-1, ChestRoutineRules.HUT_APPROACH_DZ},
+                {1, ChestRoutineRules.HUT_APPROACH_DZ},
+                {ChestRoutineRules.HUT_APPROACH_DX, -1}}) {
+            BlockPos pos = new BlockPos(home.getX() + cand[0], y, home.getZ() + cand[1]);
+            if (standableCell(level, pos)) { approach = pos; break; }
+        }
+        if (approach == null) return;
+        routineDoorPos = door.immutable();
+        routineCorridorPos = corridor.immutable();
+        routineApproachPos = approach.immutable();
+        routineDoorPhase = ChestRoutineRules.DOOR_NONE; // valuta la fase adesso
     }
 
     /** Vai al banco, lavora visibile, prodotto in mano/equipaggiato. */
@@ -4900,17 +5090,19 @@ public class NpcEntity extends PathfinderMob {
         return remaining;
     }
 
-    /** Alla cassa aperta: prima ritira il necessario, poi deposita il surplus. */
-    private void doChestTransfers(ServerLevel level,
+    /** Alla cassa aperta: prima ritira il necessario, poi deposita il
+     *  surplus. Ritorna quanti item sono stati depositati davvero. */
+    private int doChestTransfers(ServerLevel level,
                                   net.minecraft.world.level.block.entity.ChestBlockEntity chest) {
         int moved = 0;
+        int deposited = 0;
         for (StockRule want : chestWithdrawWants(chest)) {
             int w = withdrawFromChest(chest, want.item(), want.amount());
             metrics.itemsWithdrawn += w; moved += w;
         }
         for (StockRule surplus : chestDepositSurplus()) {
             int d = depositToChest(chest, surplus.item(), surplus.amount());
-            metrics.itemsDeposited += d; moved += d;
+            metrics.itemsDeposited += d; moved += d; deposited += d;
         }
         if (moved > 0) {
             this.swing(InteractionHand.MAIN_HAND);
@@ -4921,6 +5113,7 @@ public class NpcEntity extends PathfinderMob {
                         routineStandPos, SpatialMemory.DETAIL_CHEST, moved, true);
             }
         }
+        return deposited;
     }
 
     // --- Banco da lavoro: craft visibile, batch, upgrade equipaggiati ---

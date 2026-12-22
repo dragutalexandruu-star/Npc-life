@@ -65,6 +65,9 @@ trap 'rm -rf "$OUT"' EXIT
   src/main/java/it/alex/npclife/family/FamilyRules.java \
   src/main/java/it/alex/npclife/family/Genealogy.java \
   src/main/java/it/alex/npclife/family/LifeStage.java \
+  src/main/java/it/alex/npclife/objective/ChestRoutineRules.java \
+  src/main/java/it/alex/npclife/objective/LeaderBoard.java \
+  src/main/java/it/alex/npclife/objective/ReservationBoard.java \
   src/main/java/it/alex/npclife/trade/TradeRegistry.java
 
 "$JAVA" -cp "$OUT" invariants.InvariantMain

@@ -388,3 +388,63 @@ Diagnosi (fix_giro6/D): bug LOS in tickMining, inReach sempre falso
 spiega anche prove precedenti. Fix: hit accettato se primo blocco =
 target (come findStandPos) + leader al banco per utensile mancante.
 Da riprovare strict dopo fix: attesi rotti>0 e depositati>0.
+
+## Fix mining LOS caricato + prova strict jar #176 (2026-12-22 sera)
+Alex presente ha approvato la card: fix LOS caricato commit 60ffb9b,
+Actions #176 verde, jar artifact 679.869 byte verificato (LeaderBoard
++ NpcEntity + fabric.mod.json) in your_files/npc-life e server_test/mods.
+Prova distante strict --require-leader --with-superflat: leader Sofia
+vice Fabio, incarichi cibo/ferro/lana/legno senza duplicati, attivi
+4/4, dormienti max 4, persistenza OK, superflat OK, delta rotti +35
+craftati +6 MA depositati 0 piazzati 0: PARZIALE. Mining ora rompe
+davvero (prima rotti 0); resta deposito in cassa da chiudere:
+diagnosi in corso (flusso deposito + scenario), correzione e nuovo
+upload richiedono Alex presente per la card.
+
+## Fix deposito preparato LOCALMENTE, non caricato (2026-12-22 sera, Alex assente)
+Diagnosi chiusa (2 agent): Fabio inizia il deposito serale ma resta
+fuori dalla porta capanna, mai entro 2.8 blocchi dalla cassa, e la
+routine rinaviga senza controllo progresso fino a notte; la
+prenotazione cassa (capacita' 1, lease 2400 > sera 2000) blocca Sofia
+che pure ha surplus; il giorno serale era segnato all'inizio, non al
+successo, quindi fallimento invisibile e nessun retry. Banco fuori
+capanna OK (craftati +6), problema isolato a routine cassa/ingresso.
+Fix pronto solo in locale (2 agent: implementazione + QA sola
+lettura, integrazione coordinatore), NESSUN upload/card, jar
+consegnato #176 (679.869 byte) intatto in your_files/npc-life:
+- Nuovo objective/ChestRoutineRules.java (puro): fail-fast 300 tick
+  senza progresso (miglioramento >=0.5 blocchi o cambio fase porta)
+  a navigazione finita e non arrivato -> endRoutine libera subito
+  la prenotazione nella stessa sera, cooldown 200 solo al fallito;
+  raggio 2.8 invariato, mai attraverso il muro; anche "dentro il
+  raggio ma fuori capanna" (~2.5 oltre porta chiusa) conta come non
+  arrivato, niente trasferimento attraverso porta/muro.
+- NpcEntity: tappa porta come cancello (sosta fuori porta (0,-2) ->
+  apertura esplicita setDoorOpen -> corridoio (0,-4) -> stand cassa),
+  chi e' gia' dentro salta la tappa; giorno serale segnato solo a
+  deposito reale >0 in finestra serale (doChestTransfers ritorna i
+  depositati); claim cassa/banco solo GRANTED/RENEWED (ogni DENIED_*
+  blocca la partenza) e rilascio immediato se startRoutine fallisce;
+  stand null = fallimento con rilascio, mai navigare dentro la
+  cassa; spinto fuori raggio durante il lavoro = viaggio rifatto.
+- QA: tools/chest/ (45 check: confini 299/300, progresso, giorno
+  serale, geometria stand/distanza, fasi porta, claim Fabio->Sofia
+  stessa sera); runner invariants riparato (mancavano LeaderBoard/
+  ReservationBoard/ChestRoutineRules dalla lista sorgenti).
+Verifica locale: chest 45 OK, reservations 70+34 OK, leader 73 OK,
+invariants 228 OK, spatial 31 OK, blueprint 304 OK, brain 132 OK;
+javac JDK21 manuale su tutti i 59 sorgenti src/main/java (classpath
+Loom named+AW + remapped + server_test/libraries) exit 0, 183
+classi. Gradle locale resta bloccato dal daemon VM (noto, non e'
+un errore del codice): compile CI e prova in gioco NON ancora fatte.
+Verdetto resta PARZIALE finche' la strict distant proof sul nuovo
+jar non mostra depositati>0 (piazzati 0 e' un altro ramo, non
+toccato). Limiti noti: tappa porta solo per cassa di layout (0,-5),
+altre casse = viaggio diretto + fail-fast; fail-fast richiede
+navigazione finita, altrimenti resta il timeout routine 2400.
+PROSSIMO PASSO (serve Alex presente): approvare subito la card
+GitHub quando viene mostrata -> upload unico (fix deposito + questi
+docs STATO_PROGETTO.md/TEST_IN_GIOCO_INSIEME.md gia' aggiornati in
+locale) -> build Actions verde -> jar nuovo verificato (dimensione
+diversa da 679.869) -> strict proof --require-leader
+--with-superflat, atteso depositati>0.
