@@ -3501,15 +3501,17 @@ public class NpcEntity extends PathfinderMob {
         // Incarico fallito di recente (memoria negativa): l'obiettivo che
         // lo richiede si salta e si passa al successivo eseguibile, invece
         // di restare fermi su camp_beds/lana senza pecore (prova 19/12).
+        // Distribuzione vera (prova distante 22/12): le metriche sono di
+        // campo e identiche per tutti, quindi senza questo filtro i 4 NPC
+        // scelgono lo stesso obiettivo ma uno solo diventa esecutore.
+        // Un obiettivo il cui incarico ha gia' un altro assegnatario si
+        // salta: il prossimo NPC cade sul bisogno successivo.
         var objectives = it.alex.npclife.objective.ObjectiveEngine
                 .campStarterObjectives(pop).stream()
                 .filter(o -> o.requirements().stream()
-                        .noneMatch(r -> campNeedOnCooldown(r.taskKind(), now)))
+                        .noneMatch(r -> campNeedOnCooldown(r.taskKind(), now)
+                                || campNeedTakenByOther(r.taskKind())))
                 .toList();
-        if (objectives.isEmpty()) {
-            objectives = it.alex.npclife.objective.ObjectiveEngine
-                    .campStarterObjectives(pop);
-        }
         var focus = it.alex.npclife.objective.ObjectiveEngine.chooseFocus(
                 objectives, metrics, objectiveFocusId, 15);
         objectiveFocusId = focus.objectiveId();
@@ -3528,6 +3530,11 @@ public class NpcEntity extends PathfinderMob {
 
     public String objectiveFocusId() { return objectiveFocusId; }
     public String objectiveTask() { return objectiveTask; }
+    /** Esecutore vero dell'incarico campo ("" se nessuno): il QA lo
+     *  distingue dall'incarico obiettivo, che puo' essere solo dichiarato. */
+    public String campNeedKind() { return campNeedKind; }
+    public String jobName() { return job == null ? "-" : job; }
+    public boolean chestSurplusNow() { return hasChestSurplus(); }
 
     /** Riassunto debug timer vitalita' (/npc debug camp). */
     public String vitalitySummary() {
@@ -6055,6 +6062,12 @@ public class NpcEntity extends PathfinderMob {
         return need != null && need.retryAfterTick > now;
     }
 
+    /** Incarico campo gia' assegnato a un compagno (non a me). */
+    private boolean campNeedTakenByOther(String kind) {
+        CampNeed need = campNeeds().get(kind);
+        return need != null && !this.getUUID().equals(need.assignee);
+    }
+
     /** Registro in memoria per campo (chiave: dimensione+centro). L'incarico
      *  del singolo NPC e' anche in NBT, cosi' sopravvive al reload. */
     private static final Map<String, Map<String, CampNeed>> CAMP_NEEDS = new HashMap<>();
@@ -6230,8 +6243,11 @@ public class NpcEntity extends PathfinderMob {
                     plantSomething(level);
                     return true;
                 }
-                wanderNear(home, 20, 0.68);
-                return true;
+                // Niente prede/colture ora: non vagare monopolizzando il
+                // think fino al timeout (prova 22/12, rotti=0). Ricadi nel
+                // lavoro di ruolo/mestiere, che raccoglie materiali veri;
+                // caccia e raccolta riprovano coi loro throttle.
+                return false;
             }
             case "lana" -> {
                 if (tickShearSheep(level, now)) return true;

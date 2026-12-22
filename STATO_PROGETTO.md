@@ -340,3 +340,26 @@ D QA/checklist (fix_giro5/A..D), un integratore, un proprietario per file.
   finche' download+distant proof strict non sono rieseguiti sul jar #172.
 - Parcheggiato dichiarato: citta'/guerre/mafia/valuta/Nether tappe
   successive (checklist fix_giro5/D_checklist.md).
+
+## Prova strict jar giro5 + correzione distribuzione (2026-12-22 mattina)
+- Jar locale 641.811 byte (stesse sorgenti build #172) in
+  your_files/npc-life e server_test/mods. Prima corsa: script prova
+  non leggeva i nuovi campi QA (vitalita/banda/memoria) -> parser
+  distant_proof.py corretto e verificato sulle righe log (12/12).
+- Prova --strict --no-warmup-restart rieseguita: PARZIALE, attivi 4/4,
+  sonno 4/4, letti 2/2, delta piazzati +8 craftati +4, rotti 0,
+  depositati 0, persistenza OK, nessun errore mod.
+- Diagnosi 3 agent paralleli (obiettivi/deposito/scenario): causa
+  strutturale = metriche campo identiche -> tutti stesso obiettivo,
+  ma un solo esecutore vero per bisogno (gli altri solo dichiarati
+  nel QA); ramo cibo senza prede/colture vagava monopolizzando il
+  think; deposito a valle (nessun surplus senza raccolta); scenario
+  sfavorisce (niente pecore/spawn off, notte meta' prova) ma non
+  assolve.
+- Correzioni locali NON ancora caricate: reviewObjectiveFocus salta
+  obiettivi con incarico gia' assegnato a un compagno (distribuzione
+  4 lavori diversi); ramo cibo senza prede/colture ricade nel lavoro
+  di ruolo invece di vagare; QA stampa esecutore/ruolo/surplus.
+  Build locale Gradle bloccata (daemon si chiude), verifica javac
+  manuale: nessun errore nelle righe modificate. Prossimo: upload
+  GitHub con Alex presente -> build verde -> jar -> prova strict.
