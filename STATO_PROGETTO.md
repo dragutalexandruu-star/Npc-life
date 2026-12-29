@@ -448,3 +448,92 @@ docs STATO_PROGETTO.md/TEST_IN_GIOCO_INSIEME.md gia' aggiornati in
 locale) -> build Actions verde -> jar nuovo verificato (dimensione
 diversa da 679.869) -> strict proof --require-leader
 --with-superflat, atteso depositati>0.
+
+## Fix deposito serale + prova distante PASS (2026-12-22 sera)
+Fix deposito caricato su GitHub commit `1d61d8b` (card approvata da Alex presente), Actions **#177 verde**. Jar artifact scaricato e verificato: **683.416 byte**, md5 `6cfd44c9f069f2b31e7cde54fc9aae96`, classi `ChestRoutineRules`/`LeaderBoard`/`NpcEntity` e `fabric.mod.json` presenti; in `your_files/npc-life/npc-life-1.0.0.jar` e `server_test/mods/`. Cambiamenti: fail-fast senza progresso (~300 tick) libera la prenotazione cassa nella stessa sera, giorno serale segnato solo a trasferimento avvenuto, tappa porta capanna (sosta fuori, apertura, corridoio, stand cassa), raggio cassa invariato (niente depositi attraverso il muro).
+Prova distante strict `--strict --require-leader --with-superflat` sul jar #177: **VERDETTO PASS** (exit 0). Delta 24.000 tick: **rotti +38, depositati +9, craftati +5, piazzati 0, ritirati 0**; attivi 4/4, dormienti max 4, letti 2/2, leader Matteo vice Elena, incarichi finali cibo/ferro/lana/legno zero duplicati, persistenza dopo riavvio OK, superflat OK, zero errori mod (solo Yggdrasil rete ambiente test). Limite onesto: piazzati resta 0 in questa finestra (costruzione non ancora dimostrata nella prova distante; incarico costruzione duplicato in alcuni snapshot notturni), deposito dimostrato da Elena (+9) ma da riverificare visivamente in gioco da Alex.
+
+## Fix costruzione piazzati=0 preparato LOCALMENTE, non caricato (2026-12-22 notte, Alex assente)
+Diagnosi 3 agent paralleli (A assegnazione, B esecuzione builder, C QA/prova),
+convergenti e provate su snapshot/log #177 + codice: "costruzione" era un
+incarico orfano — esclusa esplicitamente dal registro campNeeds
+(NpcEntity reviewObjectiveFocus), mai assegnata dal leader (solo
+cibo/lana/legno/pietra/ferro), camp_house priorita' minima 40 emergeva solo
+a pomeriggio inoltrato in duplicato dichiarato (Andrea+Elena SLEEPING,
+esecutori duplicati zero) e moriva alla riassegnazione mattutina. La posa
+vera e' solo la routine di mestiere del costruttore (blocksPlaced in un
+solo punto, tickBuildRoutine) e in giro5 fece +8: il cantiere non e'
+rotto, e' diventato irraggiungibile dopo distribuzione+leader, che
+assegnano al costruttore "legno" tutto il giorno; le 8 assi del kit =
+soglia esatta lotto, spendibili al banco/piccole cose (savingForHouse da
+16), tronchi depositati in cassa invece che convertiti, ritiro cassa
+prima del check cantiere. Non dimostrabile dai log #177 quale micro-evento
+ha fatto perdere la prima sessione (mai idle / lotto mai trovato /
+dirottamento cassa): chiusa con strumentazione QA, non con ipotesi.
+Fix pronto solo in locale, NESSUN upload/card, jar consegnato #177
+(683.416 byte, md5 6cfd44c9f069f2b31e7cde54fc9aae96) intatto:
+- Nuovo objective/BuildRules.java (puro): soglie 8/4 assi, riserva
+  cantiere, bisogno costruzione aperto solo con costruttore presente,
+  case sotto tetto e niente emergenza cibo; claim solo costruttore.
+- Leader assegna "costruzione" (priorita' 65, sotto legno sopra pietra,
+  ruolo costruttore, obiettivo camp_house); reviewObjectiveFocus: solo
+  il costruttore dichiara camp_house e il claim entra in campNeeds
+  (dedup vero, niente duplicato notturno); reviewCampNeeds include
+  costruzione (target 1 casa, progresso timeout = blocchi piazzati, non
+  case, altrimenti il timeout ucciderebbe il cantiere a meta' piano);
+  tickCampNeed costruzione: banco coi tronchi o legna per se', niente
+  deposito totale.
+- maybeStartRoutine: check cantiere PRIMA del ritiro cassa; riserva assi
+  protetta al banco (bastoni/utensili legno/scudo) e in savingForHouse
+  dalla soglia 8; QA npc= aggiunge id breve + assi/tronchi/lotto/fase/
+  case/routine (due "Matteo" in #177 rendevano il parser ambiguo).
+- distant_proof.py: flag opt-in --require-build, FAIL_BUILD se delta
+  piazzati < 4 (sessione vera, non 1 blocco e stallo); semantica PASS
+  esistente invariata senza flag.
+Verifica locale: build 23 check OK (nuovi, tools/build), chest 45,
+leader 73, reservations 70+34, blueprint 304, brain 132, spatial 31,
+invariants 228/228 (BuildRules aggiunta al runner); javac JDK21 manuale
+su tutti i 60 sorgenti src/main/java (classpath Loom named + remapped +
+server_test/libraries) exit 0, 184 classi. Gradle locale bloccato dal
+daemon VM (noto). Compile CI, prova distante e gioco NON ancora fatti:
+costruzione NON dimostrata finche' la strict proof sul nuovo jar non
+mostra piazzati >= 4 tenendo rotti>0 e depositati>0. Limiti noti:
+stand/path del cantiere (centro cella, niente fail-fast) non toccati —
+non esercitati in #177, da valutare dopo la prima prova con piazzati>0;
+Blueprint resta non collegato al cantiere hardcoded.
+PROSSIMO PASSO (serve Alex presente): approvare subito la card GitHub
+quando viene mostrata -> upload unico (fix costruzione + docs) -> build
+Actions verde -> jar nuovo verificato (dimensione diversa da 683.416) ->
+strict proof --strict --require-leader --require-build --with-superflat,
+attesi piazzati >= 4, rotti>0, depositati>0, zero duplicati diurni.
+
+## Reward/punishment P0-P2 + audit JSON (2026-12-29, locale NON caricato)
+Alex autorizza implementazione da RICERCA_REWARD_PUNISHMENT.md, linguaggio
+lasciato per ora. Lavoro locale, nessun upload/card, jar #177 intatto;
+fix costruzione locale precedente resta anch'esso non caricato.
+- P0: bug segno corretto (fallimenti reward negativo, anche forzato in
+  ExperienceMemory), preferenze reali lette in decisione con bias clampato
+  dentro fascia (mai sopra fasce/bisogni/veti), skill per dominio invece
+  di tutto "survival", alpha pavimento 0,035 + trials efficaci decadenti
+  anti-fossilizzazione, consolidamento sonno collegato in wakeUp (qualita'
+  da durata vissuta, fieno 0,7, una volta per sonno).
+- Anti-farm/esplorazione: nuovo brain/RewardRules puro (reward da effetto
+  verificato clamp [-1,1], delta netto scorte saturato al target, tetti
+  giornalieri per chiave, fallimento informativo quasi non punito, UCB
+  mascherato cap 3,5 zero emergenza/notte/rischio, drive con sazieta',
+  punizione mai cibo/letto/sicurezza/corporea); ActionMetrics con effetti
+  verificati/inversi/netti, VitalityTimer creditForVerified anti loop
+  rompi-piazza/chest shuffle/craft spazzatura. Integrazione completa dei
+  crediti verificati in NpcEntity resta passo successivo dichiarato:
+  oggi i moduli sono pronti/testati e P0/sonno sono collegati.
+- JSON: gia' presenti 38 JSON vanilla resources validi; nessun loader
+  contenuti custom. Snapshot cultura/nomi/blueprint + validatore in
+  tools/content/ (non collegati, fuori dal jar); prossimo passo sicuro
+  loader datapack solo cultura con fallback hardcoded, quando Alex decide.
+- Test locali verdi: learning P0 62, reward, vitality, brain 132,
+  invariants 228/228, content validator OK; compilazione completa javac
+  JDK21 su 61 sorgenti exit 0, 199 classi. Gradle/CI/prova distante/gioco
+  NON ancora fatti su questo codice.
+PROSSIMO PASSO (Alex presente): approvare card GitHub -> upload unico
+(costruzione + reward + docs) -> build verde -> jar -> strict proof
+--require-leader --require-build --with-superflat.

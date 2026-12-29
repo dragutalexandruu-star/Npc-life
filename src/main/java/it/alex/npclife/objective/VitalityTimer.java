@@ -262,9 +262,335 @@ public final class VitalityTimer {
     }
 
     /**
+     * Addebito anti-farm (inverso di un effetto gia' accreditato:
+     * rompi-piazza, chest shuffle): riduce il timer ma mai sotto la
+     * soglia bassa. L'addebito non e' una punizione corporea e non puo'
+     * uccidere: al massimo riporta in banda LOW, da cui il lavoro vero
+     * ricarica. Ritorna l'addebito effettivamente applicato. L'integratore
+     * dovrebbe prima compensare l'addebito col credito pendente dello
+     * stesso intervallo (vedi {@link CreditResult#netTicks()}).
+     */
+    public double debitCredit(double debitTicks, Settings settings) {
+        if (!initialized() || !settings.enabled
+                || !Double.isFinite(debitTicks) || debitTicks <= 0) {
+            return 0.0;
+        }
+        double floor = settings.lowTicks();
+        double applied = Math.min(debitTicks, Math.max(0.0, remainingTicks - floor));
+        remainingTicks -= applied;
+        return applied;
+    }
+
+    /**
+     * Fattore di rendimento decrescente per unita' gia' accreditate
+     * oggi sulla stessa sorgente (research_reward/02 R1.2): x1, x0.6,
+     * x0.3, x0.1, poi 0. Stessa scala di RewardRules.unitFactor
+     * (moduli indipendenti: tenere allineate).
+     */
+    public static double unitFactor(double unitsAlreadyToday, double fullUnits) {
+        if (!Double.isFinite(unitsAlreadyToday) || !Double.isFinite(fullUnits)
+                || fullUnits <= 0.0) {
+            return 0.0;
+        }
+        double u = Math.max(0.0, unitsAlreadyToday);
+        if (u < fullUnits) return 1.0;
+        if (u < 2.0 * fullUnits) return 0.6;
+        if (u < 4.0 * fullUnits) return 0.3;
+        if (u < 8.0 * fullUnits) return 0.1;
+        return 0.0;
+    }
+
+    /**
+     * Unita' efficaci di un lotto, integrando le fasce di rendimento
+     * decrescente: un burst enorme in un solo intervallo non aggira le
+     * fasce applicando il fattore iniziale a tutto il lotto.
+     */
+    public static double effectiveUnits(double unitsAlreadyToday, double units,
+                                        double fullUnits) {
+        if (!Double.isFinite(units) || units <= 0.0
+                || !Double.isFinite(fullUnits) || fullUnits <= 0.0) {
+            return 0.0;
+        }
+        double already = Double.isFinite(unitsAlreadyToday)
+                ? Math.max(0.0, unitsAlreadyToday) : 0.0;
+        double[] bounds = {fullUnits, 2.0 * fullUnits, 4.0 * fullUnits,
+                8.0 * fullUnits, Double.POSITIVE_INFINITY};
+        double[] factors = {1.0, 0.6, 0.3, 0.1, 0.0};
+        double effective = 0.0;
+        double cursor = already;
+        double left = units;
+        for (int i = 0; i < bounds.length && left > 0; i++) {
+            if (cursor >= bounds[i]) continue;
+            double inTier = Math.min(left, bounds[i] - cursor);
+            effective += inTier * factors[i];
+            cursor += inTier;
+            left -= inTier;
+        }
+        return effective;
+    }
+
+    /** Sorgenti di credito vitalita' con unita' piene giornaliere (R1.2/R1.5). */
+    public enum CreditSource {
+        BLOCK_BROKEN(24), BLOCK_PLACED(24), DEPOSIT(64), WITHDRAW(64),
+        CRAFT(32), EXPLORE(4), RETURN(8), ROUTE(16), MOVE(384),
+        MINE_PROGRESS(24), HELP(8), TRADE(4);
+
+        /** Unita' al giorno vissuto accreditate a pieno; oltre, decrescente. */
+        public final double fullUnitsPerDay;
+
+        CreditSource(double fullUnitsPerDay) {
+            this.fullUnitsPerDay = fullUnitsPerDay;
+        }
+    }
+
+    /**
+     * Ledger giornaliero dei crediti vitalita' per sorgente: rendimento
+     * decrescente sulle ripetizioni del giorno vissuto e addebito
+     * dell'inverso fino a concorrenza del concesso oggi. Chiude i loop
+     * rompi-piazza / chest shuffle / craft spazzatura / pacing anche
+     * se il gesto viene ripetuto lentamente tutto il giorno (il tetto
+     * per intervallo da solo fermava solo il burst, R1.5).
+     *
+     * <p>Un'istanza per NPC. Il giorno e' quello vissuto: se non avanza
+     * niente si resetta (niente catch-up), se regredisce (reload) i
+     * tetti restano. Persistenza encode/decode tolleranti.</p>
+     */
+    public static final class CreditLedger {
+        private final double[] unitsToday = new double[CreditSource.values().length];
+        private final double[] grantedToday = new double[CreditSource.values().length];
+        private long livedDay = Long.MIN_VALUE;
+
+        public long livedDay() { return livedDay; }
+
+        private void rollover(long day) {
+            if (livedDay == Long.MIN_VALUE) {
+                livedDay = day;
+            } else if (day > livedDay) {
+                java.util.Arrays.fill(unitsToday, 0.0);
+                java.util.Arrays.fill(grantedToday, 0.0);
+                livedDay = day;
+            }
+        }
+
+        public double unitsToday(CreditSource source, long day) {
+            rollover(day);
+            return source == null ? 0.0 : unitsToday[source.ordinal()];
+        }
+
+        public double grantedToday(CreditSource source, long day) {
+            rollover(day);
+            return source == null ? 0.0 : grantedToday[source.ordinal()];
+        }
+
+        /** Fattore marginale corrente della sorgente (debug). */
+        public double peekFactor(CreditSource source, long day) {
+            rollover(day);
+            return source == null ? 0.0
+                    : unitFactor(unitsToday[source.ordinal()], source.fullUnitsPerDay);
+        }
+
+        /**
+         * Accredita {@code units} unita' della sorgente a
+         * {@code creditPerUnit} tick ciascuna, con rendimento
+         * decrescente giornaliero. Ritorna i tick concessi (&gt;=0).
+         */
+        public double apply(CreditSource source, double units,
+                            double creditPerUnit, long day) {
+            rollover(day);
+            if (source == null || !Double.isFinite(units) || units <= 0
+                    || !Double.isFinite(creditPerUnit) || creditPerUnit <= 0) {
+                return 0.0;
+            }
+            int i = source.ordinal();
+            double granted = effectiveUnits(unitsToday[i], units,
+                    source.fullUnitsPerDay) * creditPerUnit;
+            unitsToday[i] += units;
+            grantedToday[i] += granted;
+            return granted;
+        }
+
+        /**
+         * Addebita l'inverso di un effetto accreditato oggi sulla
+         * sorgente (ritirare il deposito, rompere il proprio piazzato,
+         * allontanarsi dalla meta): ritorna la magnitudine da sottrarre,
+         * al massimo quanto concesso oggi. Le unita' si liberano, cosi'
+         * rifare il lavoro vero riaccredita: il ciclo resta a somma
+         * zero, il lavoro nuovo paga.
+         */
+        public double chargeInverse(CreditSource source, double units,
+                                    double creditPerUnit, long day) {
+            rollover(day);
+            if (source == null || !Double.isFinite(units) || units <= 0
+                    || !Double.isFinite(creditPerUnit) || creditPerUnit <= 0) {
+                return 0.0;
+            }
+            int i = source.ordinal();
+            double debit = Math.min(units * creditPerUnit, grantedToday[i]);
+            grantedToday[i] -= debit;
+            unitsToday[i] = Math.max(0.0, unitsToday[i] - units);
+            return debit;
+        }
+
+        /** Formato: {@code giorno;unita,concesso;...} in ordine enum. */
+        public String encode() {
+            StringBuilder sb = new StringBuilder();
+            sb.append(livedDay == Long.MIN_VALUE ? -1L : livedDay);
+            for (int i = 0; i < unitsToday.length; i++) {
+                sb.append(';').append(unitsToday[i]).append(',').append(grantedToday[i]);
+            }
+            return sb.toString();
+        }
+
+        public static CreditLedger decode(String encoded) {
+            CreditLedger ledger = new CreditLedger();
+            if (encoded == null || encoded.isBlank()) return ledger;
+            String[] parts = encoded.split(";", -1);
+            try {
+                long day = Long.parseLong(parts[0].trim());
+                if (day >= 0) ledger.livedDay = day;
+            } catch (NumberFormatException ignored) {
+                return ledger;
+            }
+            for (int i = 1; i < parts.length
+                    && i - 1 < ledger.unitsToday.length; i++) {
+                String[] pair = parts[i].split(",", -1);
+                if (pair.length != 2) continue;
+                try {
+                    double units = Double.parseDouble(pair[0].trim());
+                    double granted = Double.parseDouble(pair[1].trim());
+                    if (Double.isFinite(units) && units > 0) {
+                        ledger.unitsToday[i - 1] = Math.min(units, 1_000_000.0);
+                    }
+                    if (Double.isFinite(granted) && granted > 0) {
+                        ledger.grantedToday[i - 1] = Math.min(granted, 10_000_000.0);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // sorgente sporca: resta a zero
+                }
+            }
+            return ledger;
+        }
+    }
+
+    /**
+     * Lavoro verificato di un intervallo (delta netti, non gesti),
+     * costruito dall'entita' dai contatori verificati di ActionMetrics
+     * e dallo stato del mondo. Campi con segno dove l'inverso deve
+     * addebitare: deposito netto negativo = ritiro che annulla,
+     * movimento netto negativo = allontanamento dalla meta impegnata
+     * (potenziale R7.1, non pacing).
+     */
+    public static final class VerifiedWork {
+        /** Blocchi rotti con materiale nuovo (escluso proprio piazzato recente). */
+        public long blocksBrokenNet;
+        /** Blocchi piazzati in cella blueprint/lotto. */
+        public long blocksPlacedBlueprint;
+        /** Blocchi propri/del campo piazzati di recente e rotti: inverso. */
+        public long ownBlocksBrokenRecent;
+        /** Delta netto scorte cassa verso deficit, con segno (item). */
+        public long itemsDepositedNet;
+        /** Item ritirati per un uso impegnato (non shuffle). */
+        public long itemsWithdrawnForUse;
+        /** Craft che colma un deficit dichiarato. */
+        public long itemsCraftedUseful;
+        /** Craft fuori deficit: credito minimo decrescente. */
+        public long itemsCraftedJunk;
+        /** Fatti nuovi verificati (non coordinate nuove: anti noisy-TV). */
+        public long placesLearnedNewFacts;
+        /** Ritorni a posti noti che chiudono un viaggio con scopo. */
+        public long knownReturnsPurposeful;
+        /** Rotte riusate che chiudono un viaggio con scopo. */
+        public long routeReusesPurposeful;
+        /** Diminuzione netta distanza lungo il path alla meta, con segno. */
+        public double netBlocksTowardGoal;
+        /** Progresso mining parziale, in frazioni di blocco. */
+        public double mineProgressDelta;
+        public long helpCount;
+        public long tradesCompleted;
+    }
+
+    /** Esito credito verificato: credito e addebito separati. */
+    public static final class CreditResult {
+        public double creditTicks;
+        public double debitTicks;
+
+        /** Netto da sommare al credito pendente (puo' essere negativo:
+         *  l'eccesso va a {@link #debitCredit(double, Settings)}). */
+        public double netTicks() {
+            return creditTicks - debitTicks;
+        }
+    }
+
+    /**
+     * Credito vitalita' da lavoro verificato con ledger anti-farm:
+     * delta netti, inversi addebitati, saturazione giornaliera per
+     * sorgente, craft spazzatura a credito minimo. E' la via da usare
+     * al posto di {@link #creditFor} quando l'entita' puo' fornire i
+     * delta verificati; {@code creditFor} resta per compatibilita'.
+     */
+    public static CreditResult creditForVerified(VerifiedWork work,
+                                                 CreditLedger ledger, long livedDay) {
+        CreditResult result = new CreditResult();
+        if (work == null || ledger == null) return result;
+        result.creditTicks += ledger.apply(CreditSource.BLOCK_BROKEN,
+                Math.max(0, work.blocksBrokenNet), CREDIT_BLOCK_BROKEN, livedDay);
+        result.creditTicks += ledger.apply(CreditSource.BLOCK_PLACED,
+                Math.max(0, work.blocksPlacedBlueprint), CREDIT_BLOCK_PLACED, livedDay);
+        result.debitTicks += ledger.chargeInverse(CreditSource.BLOCK_PLACED,
+                Math.max(0, work.ownBlocksBrokenRecent), CREDIT_BLOCK_PLACED, livedDay);
+        if (work.itemsDepositedNet > 0) {
+            result.creditTicks += ledger.apply(CreditSource.DEPOSIT,
+                    work.itemsDepositedNet, CREDIT_ITEM_DEPOSITED, livedDay);
+        } else if (work.itemsDepositedNet < 0) {
+            result.debitTicks += ledger.chargeInverse(CreditSource.DEPOSIT,
+                    -work.itemsDepositedNet, CREDIT_ITEM_DEPOSITED, livedDay);
+        }
+        result.creditTicks += ledger.apply(CreditSource.WITHDRAW,
+                Math.max(0, work.itemsWithdrawnForUse), CREDIT_ITEM_WITHDRAWN, livedDay);
+        result.creditTicks += ledger.apply(CreditSource.CRAFT,
+                Math.max(0, work.itemsCraftedUseful), CREDIT_ITEM_CRAFTED, livedDay);
+        // Craft spazzatura: un decimo, e consuma lo stesso budget CRAFT
+        // giornaliero, cosi' inondare di bottoni satura anche se stesso.
+        result.creditTicks += ledger.apply(CreditSource.CRAFT,
+                Math.max(0, work.itemsCraftedJunk), CREDIT_ITEM_CRAFTED * 0.1, livedDay);
+        result.creditTicks += ledger.apply(CreditSource.EXPLORE,
+                Math.max(0, work.placesLearnedNewFacts), CREDIT_PLACE_LEARNED, livedDay);
+        result.creditTicks += ledger.apply(CreditSource.RETURN,
+                Math.max(0, work.knownReturnsPurposeful), CREDIT_KNOWN_RETURN, livedDay);
+        result.creditTicks += ledger.apply(CreditSource.ROUTE,
+                Math.max(0, work.routeReusesPurposeful), CREDIT_ROUTE_REUSE, livedDay);
+        if (Double.isFinite(work.netBlocksTowardGoal)) {
+            if (work.netBlocksTowardGoal > 0) {
+                result.creditTicks += ledger.apply(CreditSource.MOVE,
+                        Math.min(work.netBlocksTowardGoal, 128.0),
+                        CREDIT_PER_BLOCK_MOVED, livedDay);
+            } else if (work.netBlocksTowardGoal < 0) {
+                result.debitTicks += ledger.chargeInverse(CreditSource.MOVE,
+                        Math.min(-work.netBlocksTowardGoal, 128.0),
+                        CREDIT_PER_BLOCK_MOVED, livedDay);
+            }
+        }
+        if (Double.isFinite(work.mineProgressDelta) && work.mineProgressDelta > 0) {
+            result.creditTicks += ledger.apply(CreditSource.MINE_PROGRESS,
+                    Math.min(work.mineProgressDelta, 4.0),
+                    CREDIT_MINE_PROGRESS_FULL, livedDay);
+        }
+        result.creditTicks += ledger.apply(CreditSource.HELP,
+                Math.max(0, work.helpCount), CREDIT_HELP, livedDay);
+        result.creditTicks += ledger.apply(CreditSource.TRADE,
+                Math.max(0, work.tradesCompleted), CREDIT_TRADE, livedDay);
+        return result;
+    }
+
+    /**
      * Credito totale da delta dei contatori ActionMetrics + progressi
-     * parziali. I conteggi item sono cappati per intervallo: un deposito
-     * da 64 item e' un'azione, non sessantaquattro.
+     * parziali (via storica a gesti, per compatibilita': preferire
+     * {@link #creditForVerified} con delta netti verificati).
+     * Anti-burst per intervallo (R1.5): oltre le prime unita' il
+     * credito marginale dimezza e oltre il doppio si azzera, cosi' un
+     * intervallo con centinaia di gesti non riempie giorni di timer.
+     * I conteggi item restano cappati: un deposito da 64 item e'
+     * un'azione, non sessantaquattro.
      */
     public static double creditFor(long blocksBroken, long blocksPlaced,
                                    long itemsDeposited, long itemsWithdrawn,
@@ -273,14 +599,14 @@ public final class VitalityTimer {
                                    double blocksMovedTowardGoal,
                                    double mineProgressDelta) {
         double credit = 0.0;
-        credit += Math.max(0, blocksBroken) * CREDIT_BLOCK_BROKEN;
-        credit += Math.max(0, blocksPlaced) * CREDIT_BLOCK_PLACED;
+        credit += burstUnits(Math.max(0, blocksBroken), 12) * CREDIT_BLOCK_BROKEN;
+        credit += burstUnits(Math.max(0, blocksPlaced), 12) * CREDIT_BLOCK_PLACED;
         credit += Math.min(Math.max(0, itemsDeposited), 16) * CREDIT_ITEM_DEPOSITED;
         credit += Math.min(Math.max(0, itemsWithdrawn), 16) * CREDIT_ITEM_WITHDRAWN;
         credit += Math.min(Math.max(0, itemsCrafted), 8) * CREDIT_ITEM_CRAFTED;
-        credit += Math.max(0, placesLearned) * CREDIT_PLACE_LEARNED;
-        credit += Math.max(0, knownReturns) * CREDIT_KNOWN_RETURN;
-        credit += Math.max(0, routeReuses) * CREDIT_ROUTE_REUSE;
+        credit += burstUnits(Math.max(0, placesLearned), 2) * CREDIT_PLACE_LEARNED;
+        credit += burstUnits(Math.max(0, knownReturns), 2) * CREDIT_KNOWN_RETURN;
+        credit += burstUnits(Math.max(0, routeReuses), 4) * CREDIT_ROUTE_REUSE;
         if (Double.isFinite(blocksMovedTowardGoal) && blocksMovedTowardGoal > 0) {
             credit += Math.min(blocksMovedTowardGoal, 64.0) * CREDIT_PER_BLOCK_MOVED;
         }
@@ -288,6 +614,15 @@ public final class VitalityTimer {
             credit += Math.min(mineProgressDelta, 1.0) * CREDIT_MINE_PROGRESS_FULL;
         }
         return credit;
+    }
+
+    /** Unita' efficaci anti-burst: pieno, x0.5, poi zero. */
+    private static double burstUnits(double units, double fullUnits) {
+        if (units <= 0) return 0.0;
+        double effective = Math.min(units, fullUnits);
+        double rest = units - fullUnits;
+        if (rest > 0) effective += Math.min(rest, fullUnits) * 0.5;
+        return effective;
     }
 
     private static double clampFinite(double v, double min, double max, double def) {

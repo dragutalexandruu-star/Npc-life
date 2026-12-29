@@ -69,6 +69,7 @@ import it.alex.npclife.brain.ExperienceMemory;
 import it.alex.npclife.brain.GoalKind;
 import it.alex.npclife.brain.SpatialMemory;
 import it.alex.npclife.brain.WaterNavigation;
+import it.alex.npclife.objective.BuildRules;
 import it.alex.npclife.objective.ChestRoutineRules;
 import it.alex.npclife.objective.LeaderBoard;
 import it.alex.npclife.objective.ReservationBoard;
@@ -3600,15 +3601,26 @@ public class NpcEntity extends PathfinderMob {
     private void assignLeaderWork(ServerLevel level, long now,
             CampRegistry.Camp camp, java.util.List<NpcEntity> residents,
             java.util.Map<UUID, NpcEntity> byId) {
+        // Costruzione (fix piazzati=0 #177): prima non era assegnabile,
+        // il costruttore restava su legno e la casa emergeva solo di
+        // notte come obiettivo dichiarato duplicato. Ora bisogno vero
+        // del leader, priorita' sotto legno e sopra pietra.
         String[][] kinds = {{"cibo", "90", "cacciatore"}, {"lana", "85", "curatore"},
-                {"legno", "70", "taglialegna"}, {"pietra", "60", "minatore"},
-                {"ferro", "50", "minatore"}};
+                {"legno", "70", "taglialegna"},
+                {"costruzione", String.valueOf(BuildRules.LEADER_PRIORITY), "costruttore"},
+                {"pietra", "60", "minatore"}, {"ferro", "50", "minatore"}};
         java.util.List<LeaderBoard.Need> needs = new java.util.ArrayList<>();
         int pop = residents.size();
         boolean emergency = campStock(level, "cibo") < pop;
+        boolean hasBuilder = residents.stream()
+                .anyMatch(r -> BuildRules.isBuilder(r.job) && !r.family.stage().isMinor());
+        int houses = residents.stream().mapToInt(r -> r.housesBuilt).max().orElse(0);
         for (String[] k : kinds) {
             String kind = k[0];
-            if (campStock(level, kind) >= campNeedTarget(kind)) continue;
+            if (kind.equals("costruzione")) {
+                if (!BuildRules.constructionNeedOpen(hasBuilder, houses,
+                        effectiveHouseCap(), emergency)) continue;
+            } else if (campStock(level, kind) >= campNeedTarget(kind)) continue;
             CampNeed existing = campNeeds().get(kind);
             if (existing != null && existing.retryAfterTick > now) continue;
             if (existing != null && existing.assignee != null) {
@@ -3653,6 +3665,7 @@ public class NpcEntity extends PathfinderMob {
                 case "lana" -> "camp_beds";
                 case "cibo" -> "camp_food";
                 case "legno" -> "camp_wood";
+                case "costruzione" -> "camp_house";
                 case "pietra" -> "camp_stone";
                 default -> "standing_" + a.kind();
             };
@@ -3745,15 +3758,20 @@ public class NpcEntity extends PathfinderMob {
                 .campStarterObjectives(pop).stream()
                 .filter(o -> o.requirements().stream()
                         .noneMatch(r -> campNeedOnCooldown(r.taskKind(), now)
-                                || campNeedTakenByOther(r.taskKind())))
+                                || campNeedTakenByOther(r.taskKind())
+                                // Solo il costruttore dichiara costruzione:
+                                // prima ci cadevano in due di notte (#177).
+                                || (r.taskKind().equals("costruzione")
+                                        && !BuildRules.canClaimConstruction(job))))
                 .toList();
         var focus = it.alex.npclife.objective.ObjectiveEngine.chooseFocus(
                 objectives, metrics, objectiveFocusId, 15);
         objectiveFocusId = focus.objectiveId();
         objectiveTask = focus.taskKind();
         // Incarico obiettivo -> bisogno campo assegnato (se libero).
+        // Costruzione inclusa (solo costruttore, filtro sopra): il claim
+        // in campNeeds la rende unica e deduplicabile come gli altri.
         if (focus.hasTask() && campNeedKind.isEmpty()
-                && !"costruzione".equals(objectiveTask)
                 && campNeedTarget(objectiveTask) > 0) {
             CampNeed need = campNeeds().get(objectiveTask);
             if (need == null && !campNeedOnCooldown(objectiveTask, now)) {
@@ -3769,6 +3787,17 @@ public class NpcEntity extends PathfinderMob {
      *  distingue dall'incarico obiettivo, che puo' essere solo dichiarato. */
     public String campNeedKind() { return campNeedKind; }
     public String jobName() { return job == null ? "-" : job; }
+
+    /** Debug cantiere per QA: distingue lotto mai scelto / assi sotto
+     *  soglia / sessione in corso quando piazzati resta 0. */
+    public String buildSummary() {
+        return "assi=" + countItem(Items.OAK_PLANKS)
+                + " tronchi=" + countLogs()
+                + " lotto=" + (buildLot == null ? "no" : buildLot.toShortString())
+                + " fase=" + buildStage
+                + " case=" + housesBuilt
+                + " routine=" + routinePhase;
+    }
     public boolean chestSurplusNow() { return hasChestSurplus(); }
 
     /** Riassunto debug timer vitalita' (/npc debug camp). */
@@ -4194,6 +4223,12 @@ public class NpcEntity extends PathfinderMob {
     /** Impegno cantiere o accumulo assi: non sprecarle in piccole cose. */
     private boolean savingForHouse() {
         if (housesBuilt >= effectiveHouseCap()) return false;
+        // Costruttore: riserva dalla soglia lotto (8 assi kit), non da
+        // 16: prima le piccole cose potevano spenderle sotto soglia.
+        if (BuildRules.isBuilder(job)) {
+            return buildLot != null || countItem(Items.OAK_PLANKS)
+                    >= BuildRules.PLANKS_FOR_NEW_LOT;
+        }
         return buildLot != null || countItem(Items.OAK_PLANKS) >= 16;
     }
 
@@ -4620,20 +4655,19 @@ public class NpcEntity extends PathfinderMob {
     private boolean maybeStartRoutine(ServerLevel level, long now) {
         if (routinePhase != ROUTINE_NONE || mineTarget != null) return false;
         if (family.stage().isMinor()) return false;
+        // Cantiere prima del ritiro cassa: con le assi alla soglia il
+        // costruttore costruisce, non viene dirottato in cassa (#177).
+        if (BuildRules.canStartBuild(job, countItem(Items.OAK_PLANKS),
+                buildLot != null, housesBuilt, effectiveHouseCap(),
+                now, nextBuildSessionTick)) {
+            if (buildLot != null) return startBuildRoutine(level, now);
+            if (chooseBuildLot(level)) return startBuildRoutine(level, now);
+            // Lotto non trovato adesso: si riprova al prossimo think,
+            // intanto banco/ritiro possono comunque partire sotto.
+        }
         // Ritiro: il costruttore senza assi va in cassa prima di minare.
         if (now >= chestCooldownTick && needsChestWithdraw(level)
                 && startChestRoutine(level, now)) return true;
-        // Progetto in corso da finire (impegno): sessione cantiere.
-        if ("costruttore".equals(job) && now >= nextBuildSessionTick
-                && housesBuilt < effectiveHouseCap()) {
-            if (buildLot != null && countItem(Items.OAK_PLANKS) >= 4) {
-                return startBuildRoutine(level, now);
-            }
-            if (buildLot == null && countItem(Items.OAK_PLANKS) >= 8
-                    && chooseBuildLot(level)) {
-                return startBuildRoutine(level, now);
-            }
-        }
         // Banco: craft visibile quando ha materiali veri.
         if (now >= benchCooldownTick && needsBenchCraft()
                 && startBenchRoutine(level, now)) return true;
@@ -5180,6 +5214,8 @@ public class NpcEntity extends PathfinderMob {
             }
         }
         if (countItem(Items.STICK) < 4 && hasInventorySpaceFor(Items.STICK, 4)
+                && BuildRules.canSpendPlanks(job, countItem(Items.OAK_PLANKS), 2,
+                        buildLot != null, housesBuilt, effectiveHouseCap())
                 && consumeItem(Items.OAK_PLANKS, 2)) {
             addOrDrop(new ItemStack(Items.STICK, 4));
             crafted++;
@@ -5202,6 +5238,8 @@ public class NpcEntity extends PathfinderMob {
         if (countItem(Items.SHIELD) == 0
                 && !this.getItemBySlot(EquipmentSlot.OFFHAND).is(Items.SHIELD)
                 && countItem(Items.OAK_PLANKS) >= 6 && countItem(Items.IRON_INGOT) >= 1
+                && BuildRules.canSpendPlanks(job, countItem(Items.OAK_PLANKS), 6,
+                        buildLot != null, housesBuilt, effectiveHouseCap())
                 && hasInventorySpaceFor(Items.SHIELD, 1)
                 && consumeItem(Items.OAK_PLANKS, 6) && consumeItem(Items.IRON_INGOT, 1)) {
             addOrDrop(new ItemStack(Items.SHIELD, 1));
@@ -5772,6 +5810,13 @@ public class NpcEntity extends PathfinderMob {
 
     private void wakeUp(ServerLevel level, long now) {
         if (!sleepingInBed) return;
+        // Consolidamento memoria nel sonno (reward/punishment P2):
+        // una volta per sonno vero, qualita' da durata vissuta e giaciglio.
+        if (sleepSinceTick >= 0 && now > sleepSinceTick) {
+            double quality = Math.min(1.0, (now - sleepSinceTick) / 6000.0)
+                    * (sleepingOnHay ? 0.7 : 1.0);
+            brain.consolidateAfterSleep(quality, sleepSinceTick);
+        }
         sleepingInBed = false;
         sleepingOnHay = false;
         sleepSinceTick = -1;
@@ -6525,6 +6570,7 @@ public class NpcEntity extends PathfinderMob {
     }
 
     private int campNeedTarget(String kind) {
+        if ("costruzione".equals(kind)) return 1; // una casa finita chiude il bisogno
         // Scorte-obiettivo unificate (StandingOrders): cibo = 3 giorni
         // per persona, non piu' 12 fissi per campi di ogni taglia.
         int pop = 1;
@@ -6544,6 +6590,7 @@ public class NpcEntity extends PathfinderMob {
             case "cibo" -> "cibo";
             case "ferro" -> "ferro";
             case "lana" -> "lana per i letti";
+            case "costruzione" -> "la casa";
             default -> kind;
         };
     }
@@ -6565,7 +6612,7 @@ public class NpcEntity extends PathfinderMob {
                         + chestCount(chest, Items.RAW_IRON);
                 case "lana" -> chestCount(chest, Items.WHITE_WOOL)
                         + chestCount(chest, Items.WHITE_BED) * 3;
-                default -> 0;
+                default -> 0; // costruzione: stock = case, sotto
             };
         }
         for (NpcEntity other : campNpcs(level, 40)) {
@@ -6579,10 +6626,29 @@ public class NpcEntity extends PathfinderMob {
                         + other.countItem(Items.RAW_IRON);
                 case "lana" -> other.countItem(Items.WHITE_WOOL)
                         + other.countItem(Items.WHITE_BED) * 3;
+                case "costruzione" -> 0; // max case calcolato a parte sotto
                 default -> 0;
             };
+            if ("costruzione".equals(kind)) {
+                total = Math.max(total, other.housesBuilt);
+            }
         }
         return total;
+    }
+
+    /** Progresso vero dell'incarico per il timeout: per costruzione i
+     *  blocchi piazzati (la casa finita arriva dopo ~96 step, lo stock
+     *  case resterebbe 0 e il timeout ucciderebbe il cantiere). */
+    private int campNeedProgress(ServerLevel level, String kind) {
+        if (!"costruzione".equals(kind)) return campStock(level, kind);
+        int placed = 0;
+        for (NpcEntity other : campNpcs(level, 40)) {
+            if (other.isAlive() && other.home != null
+                    && other.home.distSqr(home) <= 16) {
+                placed += (int) Math.min(Integer.MAX_VALUE, other.metrics.blocksPlaced);
+            }
+        }
+        return placed;
     }
 
     private boolean campNeedRoleFits(String kind) {
@@ -6596,6 +6662,7 @@ public class NpcEntity extends PathfinderMob {
                     || r.equals("cuoco") || r.equals("raccoglitore") || r.equals("mercante");
             case "lana" -> r.equals("curatore") || r.equals("contadino")
                     || r.equals("raccoglitore") || r.equals("mercante");
+            case "costruzione" -> BuildRules.canClaimConstruction(job);
             default -> false;
         };
     }
@@ -6685,6 +6752,20 @@ public class NpcEntity extends PathfinderMob {
             case "lana" -> {
                 if (tickShearSheep(level, now)) return true;
             }
+            case "costruzione" -> {
+                // Sessione cantiere: gia' tentata in maybeStartRoutine
+                // prima di qui. Se mancano assi: banco coi tronchi, o
+                // legna per se' (niente deposito totale: i tronchi del
+                // costruttore diventano assi, keep cassa 4).
+                if (countLogs() >= 1 && countItem(Items.OAK_PLANKS) < benchPlankGoal()
+                        && now >= benchCooldownTick
+                        && startBenchRoutine(level, now)) {
+                    tickRoutine(level, now, far);
+                    return true;
+                }
+                if (tryMine(level, now, far, "log", "stone")) return true;
+                return false; // ricadi nel lavoro di mestiere
+            }
             default -> { campNeedKind = ""; return false; }
         }
         return false;
@@ -6693,7 +6774,7 @@ public class NpcEntity extends PathfinderMob {
     /** Apre/chiude bisogni e si assegna se libero e adatto (uno per bisogno). */
     private void reviewCampNeeds(ServerLevel level, long now) {
         Map<String, CampNeed> needs = campNeeds();
-        String[] kinds = {"legno", "pietra", "cibo", "ferro", "lana"};
+        String[] kinds = {"legno", "pietra", "cibo", "ferro", "lana", "costruzione"};
         for (String kind : kinds) {
             int stock = campStock(level, kind);
             int target = campNeedTarget(kind);
@@ -6713,7 +6794,12 @@ public class NpcEntity extends PathfinderMob {
                 }
                 continue;
             }
-            if (stock >= target / 2 && need == null) continue; // nasce solo se manca davvero
+            // Costruzione nasce anche a case=0 (target 1: target/2=0 la
+            // bloccherebbe per sempre), ma solo se c'e' un costruttore.
+            if (kind.equals("costruzione") && need == null
+                    && !BuildRules.canClaimConstruction(job)) continue;
+            if (!kind.equals("costruzione")
+                    && stock >= target / 2 && need == null) continue; // nasce solo se manca davvero
             if (need != null && need.retryAfterTick > now) {
                 continue; // fallito di recente: memoria negativa, si riprova dopo
             }
@@ -6726,9 +6812,11 @@ public class NpcEntity extends PathfinderMob {
                 boolean stale = assignee == null || !assignee.isAlive()
                         || !kind.equals(assignee.campNeedKind);
                 if (!stale) {
-                    // Progresso vero: stock cresciuto -> timeout riparte.
-                    if (need.startStock < 0 || stock > need.startStock) {
-                        need.startStock = stock;
+                    // Progresso vero: stock cresciuto -> timeout riparte
+                    // (costruzione: blocchi piazzati, vedi campNeedProgress).
+                    int progress = campNeedProgress(level, kind);
+                    if (need.startStock < 0 || progress > need.startStock) {
+                        need.startStock = progress;
                         need.sinceTick = now;
                         continue;
                     }
@@ -6770,7 +6858,8 @@ public class NpcEntity extends PathfinderMob {
             // Libero e ruolo adatto: prendo io l'incarico (sotto il
             // progetto in corso: se sto costruendo, non mi assegno).
             if (campNeedKind.isEmpty() && routinePhase == ROUTINE_NONE
-                    && mineTarget == null && buildLot == null
+                    && mineTarget == null
+                    && (buildLot == null || kind.equals("costruzione"))
                     && !leaderActing
                     && campNeedRoleFits(kind)) {
                 needs.put(kind, new CampNeed(this.getUUID(), now));
@@ -7896,6 +7985,10 @@ public class NpcEntity extends PathfinderMob {
                 : ownedToolTier(Items.WOODEN_SWORD, Items.STONE_SWORD, Items.IRON_SWORD);
         if (!BaseKnowledge.shouldUpgrade(owned, tier)) return;
         if (countItem(Items.STICK) < 2 || !hasInventorySpaceFor(tool, 1)) return;
+        // Utensile di legno: mai sotto la riserva cantiere del costruttore.
+        if (material == Items.OAK_PLANKS && !BuildRules.canSpendPlanks(job,
+                countItem(Items.OAK_PLANKS), materialCount, buildLot != null,
+                housesBuilt, effectiveHouseCap())) return;
         if (consumeItem(material, materialCount) && consumeItem(Items.STICK, 2)) {
             addOrDrop(new ItemStack(tool, 1));
         }

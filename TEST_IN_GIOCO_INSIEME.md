@@ -228,3 +228,21 @@ altri con prenotazione esclusiva nella finestra serale; correzione
 prossimo upload con Alex presente. In gioco: /npc camp, osserva
 raccolta fuori cancello e sera rientro; deposito da riverificare
 dopo fix deposito.
+
+## Retest fix deposito (jar #177, 683.416 byte)
+Sostituisci `npc-life-1.0.0.jar` in `mods`, riavvia Minecraft, campo nuovo con `/npc camp`. Da osservare: leader annuncia/delega lavori diversi; giorno raccolta fuori dal cancello (contatori rotti salgono in `/npc debug camp`); sera rientro e deposito in cassa — apri la cassa e controlla che il contenuto cresca, nessuno deve restare bloccato fuori dalla porta capanna tutta la sera; se uno si blocca, la cassa si libera e un compagno parte; notte sonno sdraiati, letti assegnati. Prova distante strict già PASS (rotti +38, depositati +9, craftati +5, attivi 4/4, dormienti max 4, persistenza e superflat OK); piazzati/costruzione resta il numero da dimostrare in gioco.
+
+## Retest fix costruzione (jar dopo upload, atteso piazzati>0)
+Fix preparato in locale il 2026-12-22 notte, NON ancora caricato: il jar
+#177 (683.416 byte) resta quello consegnato e in lui la costruzione puo'
+restare ferma (piazzati 0 in prova distante). Dopo upload con Alex
+presente, build verde e nuovo jar: sostituisci in mods, riavvia, campo
+nuovo con /npc camp. Da osservare: il leader assegna anche la
+costruzione al costruttore ("tu: costruzione" o simile) mentre gli altri
+raccolgono; il costruttore sceglie un lotto fuori dal recinto e piazza i
+primi blocchi del pavimento casa il primo giorno (contatore piazzati in
+/npc debug camp sale, riga QA con assi/lotto/fase); nessuno dichiara
+costruzione in due; sera deposito in cassa e notte sonno come nel jar
+#177 (rotti/depositati non devono sparire). Se piazzati resta 0: mandami
+/npc debug camp diurno (assi/tronchi/lotto/fase del costruttore dicono
+dove si ferma la catena).

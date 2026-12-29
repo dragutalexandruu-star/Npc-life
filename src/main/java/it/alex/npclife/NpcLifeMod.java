@@ -148,6 +148,8 @@ public class NpcLifeMod implements ModInitializer {
                                                 context.getSource().getPosition()).inflate(64))) {
                                         if (!auditShown) { sb.append("\nQA audit ").append(npc.auditSettlement(level).summary()); auditShown = true; }
                                         sb.append("\nQA npc=").append(npc.getDisplayName().getString())
+                                          .append(" id=").append(npc.getUUID().toString(), 0, 8)
+                                          .append(" ").append(npc.buildSummary())
                                           .append(" pos=").append(npc.blockPosition().toShortString())
                                           .append(" obiettivo=").append(npc.objectiveFocusId())
                                           .append(" incarico=").append(npc.objectiveTask())

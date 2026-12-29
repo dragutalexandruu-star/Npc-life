@@ -3,6 +3,7 @@ package it.alex.npclife.brain;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -117,9 +118,27 @@ public final class ExperienceMemory {
                         double observedGainToday) {
     }
 
+    /**
+     * Preferenza appresa azione+contesto.
+     *
+     * <p>{@code trials}/{@code successes}/{@code failures} sono conteggi
+     * storici (debug/osservabilita'); {@code effectiveTrials} e' il
+     * conteggio <em>efficace</em> che regola alpha: decade con la stessa
+     * emivita del valore (21 giorni vissuti), cosi' un NPC anziano con
+     * centinaia di prove vecchie non resta fossilizzato — se smette di
+     * fare una cosa, la sua certezza su quella cosa svanisce e puo'
+     * reimparare. Vedi {@link #ALPHA_FLOOR}.</p>
+     */
     public record Preference(String actionKey, String contextKey, double value,
                              int trials, int successes, int failures,
-                             double lastUsedDay) {
+                             double lastUsedDay, double effectiveTrials) {
+        /** Costruttore compatibile (save/test precedenti): efficaci = storici. */
+        public Preference(String actionKey, String contextKey, double value,
+                          int trials, int successes, int failures,
+                          double lastUsedDay) {
+            this(actionKey, contextKey, value, trials, successes, failures,
+                    lastUsedDay, Math.max(0, trials));
+        }
     }
 
     /** Bias di memoria scomposto, pronto per una candidata. */
@@ -132,6 +151,24 @@ public final class ExperienceMemory {
 
     private static final double SALIENCE_THRESHOLD = 55.0;
     private static final double FORGET_STRENGTH = 0.08;
+
+    /**
+     * Pavimento del tasso di apprendimento delle preferenze (P0
+     * anti-fossilizzazione, RICERCA_REWARD_PUNISHMENT): alpha cala coi
+     * trials efficaci ma non scende mai sotto 0,035, quindi anche dopo
+     * 500 prove un esito contrario muove ancora il valore in modo
+     * visibile (~3,5% della distanza dal reward).
+     */
+    public static final double ALPHA_FLOOR = 0.035;
+    /** Emivita (giorni vissuti) di valore e trials efficaci. */
+    public static final double PREFERENCE_HALF_LIFE_DAYS = 21.0;
+    /**
+     * Tetto del contributo di preferenza in decisione, in punti utility:
+     * {@code preferenceBias} resta in [-1,1] e DecisionEngine lo moltiplica
+     * per 6, quindi mai oltre ±6 e mai sopra fasce/veti (il filtro fasce
+     * avviene prima, nel componente cervello).
+     */
+    public static final double MAX_PREFERENCE_BIAS_POINTS = 6.0;
 
     private final Caps caps;
     private double livedDay;
@@ -268,13 +305,19 @@ public final class ExperienceMemory {
     }
 
     private void decayPreferences(double delta) {
-        preferences.values().removeIf(p -> Math.abs(p.value()) < 0.02
+        // Valore E trials efficaci decadono insieme (emivita 21 giorni
+        // vissuti): prima i trials storici non calavano mai, alpha
+        // tendeva a ~0,015 a 500 prove e l'anziano non reimparava.
+        // I conteggi storici restano per debug, non regolano alpha.
+        double factor = Math.pow(0.5, delta / PREFERENCE_HALF_LIFE_DAYS);
+        preferences.values().removeIf(p -> Math.abs(p.value() * factor) < 0.02
                 && livedDay - p.lastUsedDay() > 30.0);
         for (Map.Entry<String, Preference> entry : preferences.entrySet()) {
             Preference p = entry.getValue();
-            double value = p.value() * Math.pow(0.5, delta / 21.0);
-            entry.setValue(new Preference(p.actionKey(), p.contextKey(), value,
-                    p.trials(), p.successes(), p.failures(), p.lastUsedDay()));
+            entry.setValue(new Preference(p.actionKey(), p.contextKey(),
+                    p.value() * factor,
+                    p.trials(), p.successes(), p.failures(), p.lastUsedDay(),
+                    Math.max(0.0, p.effectiveTrials() * factor)));
         }
     }
 
@@ -659,11 +702,94 @@ public final class ExperienceMemory {
     }
 
     /**
+     * Dominio di abilita' per un'azione reale, invece del generico
+     * {@code "survival"} in cui prima finiva tutto (aliasing invisibile:
+     * costruire case rendeva "bravi a sopravvivere" quanto scappare dal
+     * fuoco). Domini volutamente pochi e larghi — con {@code work} e
+     * {@code nuoto} gia' esistenti sono 10, dentro il tetto skill (12)
+     * anche contando un eventuale {@code survival} legacy nei save.
+     * Azione ignota -&gt; {@code "survival"} (comportamento precedente).
+     *
+     * <p>Chiavi azione/contesto sono quelle davvero scritte oggi da
+     * NpcEntity/NpcBrainComponent (move, avoid, build, gather, craft,
+     * store, cook, hunt, harvest, milk, fight, trade, gift, role,
+     * swim/boat, work).</p>
+     */
+    public static String skillDomainFor(String actionKey, String contextKey) {
+        String action = BrainCodec.sanitize(actionKey, 48).toLowerCase(Locale.ROOT);
+        String context = BrainCodec.sanitize(contextKey, 48).toLowerCase(Locale.ROOT);
+        return switch (action) {
+            case "build" -> "costruzione";
+            case "craft" -> "artigianato";
+            case "cook", "hunt", "harvest", "milk" -> "cibo";
+            case "gather" -> switch (context) {
+                case "stone", "pietra", "ferro" -> "miniera";
+                case "cibo" -> "cibo";
+                default -> "raccolta"; // log, legno, lana, costruzione...
+            };
+            case "move", "avoid" -> "movimento";
+            case "fight" -> "difesa";
+            case "trade", "gift", "role" -> "sociale";
+            case "swim", "boat" -> "nuoto";
+            case "work", "store" -> "work";
+            default -> "survival";
+        };
+    }
+
+    /**
+     * Risolve la skill da allenare: una skill specifica dichiarata dal
+     * chiamante (es. {@code nuoto}) resta; gli alias generici legacy
+     * {@code survival}/{@code work} vengono risolti nel dominio vero
+     * dell'azione, cosi' nessun chiamante puo' piu' riversare tutto
+     * nello stesso secchio per distrazione. {@code work|day} resta
+     * {@code work}: e' il dominio generico del lavoro, non un alias.
+     */
+    static String resolveSkillKey(String actionKey, String contextKey, String skillKey) {
+        String skill = BrainCodec.sanitize(skillKey, 48);
+        if (skill.isEmpty()) return skill;
+        String lower = skill.toLowerCase(Locale.ROOT);
+        if (lower.equals("survival") || lower.equals("work")) {
+            return skillDomainFor(actionKey, contextKey);
+        }
+        return skill;
+    }
+
+    /** Alpha del prossimo aggiornamento per una chiave (osservabilita'/test). */
+    public double learningRateFor(String actionKey, String contextKey, int intelligence) {
+        Preference p = preferences.get(BrainCodec.sanitize(actionKey, 48)
+                + "|" + BrainCodec.sanitize(contextKey, 48));
+        return alphaFor(p == null ? 0.0 : p.effectiveTrials(), intelligence);
+    }
+
+    /** Trials efficaci (decadenti) di una chiave; 0 se mai vista. */
+    public double effectiveTrialsFor(String actionKey, String contextKey) {
+        Preference p = preferences.get(BrainCodec.sanitize(actionKey, 48)
+                + "|" + BrainCodec.sanitize(contextKey, 48));
+        return p == null ? 0.0 : p.effectiveTrials();
+    }
+
+    static double alphaFor(double effectiveTrials, int intelligence) {
+        int intel = BrainCodec.clampInt(intelligence, 0, 100);
+        double eff = Double.isFinite(effectiveTrials)
+                ? Math.max(0.0, effectiveTrials) : 0.0;
+        double alpha = 0.15 * (0.6 + intel / 100.0) / (1.0 + eff * 0.02);
+        // Pavimento anti-fossilizzazione: mai sotto ALPHA_FLOOR.
+        return Math.max(ALPHA_FLOOR, alpha);
+    }
+
+    /**
      * Esito di un'azione: aggiorna preferenza contestuale e, se
      * dichiarato, abilita'. {@code reward} -1..1 normalizzato dal
      * chiamante (bisogni soddisfatti + oggetti - tempo/rischio).
      * Osservazione con tetto giornaliero anti-farm; mentore x1,8;
      * interesse infantile x1,3; genio nel dominio x2,2 (design §8.2).
+     *
+     * <p><b>Segno (bug P0).</b> Un fallimento non puo' mai ricevere
+     * reward positivo: se {@code success == false} e il chiamante passa
+     * una magnitudine positiva (come facevano gather +0,4 e work +0,35),
+     * qui diventa negativa. Un successo con reward negativo resta
+     * possibile (successo costoso: P1 reward da effetto verificato puo'
+     * essere netto negativo pur riuscendo).</p>
      */
     public void recordOutcome(String actionKey, String contextKey, String skillKey,
                               boolean success, double reward, LearningMode mode,
@@ -673,6 +799,8 @@ public final class ExperienceMemory {
         String context = BrainCodec.sanitize(contextKey, 48);
         LearningMode learning = mode == null ? LearningMode.PRACTICE : mode;
         int intel = BrainCodec.clampInt(intelligence, 0, 100);
+        double signedReward = BrainCodec.clamp(reward, -1, 1, 0);
+        if (!success && signedReward > 0) signedReward = -signedReward;
         if (!action.isEmpty()) {
             String key = action + "|" + context;
             Preference old = preferences.get(key);
@@ -682,16 +810,16 @@ public final class ExperienceMemory {
             }
             double value = old == null ? 0.0 : old.value();
             int trials = old == null ? 0 : old.trials();
-            double alpha = 0.15 * (0.6 + intel / 100.0) / (1.0 + trials * 0.02);
+            double effective = old == null ? 0.0 : old.effectiveTrials();
+            double alpha = alphaFor(effective, intel);
             value = BrainCodec.clamp(
-                    value + alpha * (BrainCodec.clamp(reward, -1, 1, 0) - value),
-                    -1, 1, 0);
+                    value + alpha * (signedReward - value), -1, 1, 0);
             preferences.put(key, new Preference(action, context, value, trials + 1,
                     (old == null ? 0 : old.successes()) + (success ? 1 : 0),
                     (old == null ? 0 : old.failures()) + (success ? 0 : 1),
-                    livedDay));
+                    livedDay, effective + 1.0));
         }
-        String skill = BrainCodec.sanitize(skillKey, 48);
+        String skill = resolveSkillKey(action, context, skillKey);
         if (skill.isEmpty()) return;
         Skill old = skills.get(skill);
         if (old == null && skills.size() >= caps.skills()) {
@@ -733,7 +861,10 @@ public final class ExperienceMemory {
         double weakestScore = Double.MAX_VALUE;
         for (Map.Entry<String, Preference> e : preferences.entrySet()) {
             Preference p = e.getValue();
-            double score = Math.abs(p.value()) * 10.0 + p.trials()
+            // Trials efficaci, non storici: una preferenza antica e
+            // mai piu' usata non deve occupare il tetto per sempre.
+            double score = Math.abs(p.value()) * 10.0
+                    + Math.min(20.0, p.effectiveTrials())
                     - Math.max(0.0, livedDay - p.lastUsedDay()) * 0.2;
             if (score < weakestScore) {
                 weakestScore = score;
@@ -813,6 +944,56 @@ public final class ExperienceMemory {
         Preference p = preferences.get(BrainCodec.sanitize(actionKey, 48)
                 + "|" + BrainCodec.sanitize(contextKey, 48));
         return p == null ? 0.0 : p.value();
+    }
+
+    /** True se la chiave e' stata davvero vissuta (0 neutro != ignota). */
+    public boolean hasPreference(String actionKey, String contextKey) {
+        return preferences.containsKey(BrainCodec.sanitize(actionKey, 48)
+                + "|" + BrainCodec.sanitize(contextKey, 48));
+    }
+
+    /**
+     * Bias di preferenza per una candidata da piu' chiavi reali
+     * {@code "azione|contesto"}: media delle sole chiavi presenti
+     * (le ignote non diluiscono), clamp [-1,1]. In DecisionEngine
+     * vale quindi al massimo {@link #MAX_PREFERENCE_BIAS_POINTS}
+     * punti utility, dentro la fascia gia' filtrata: l'apprendimento
+     * ordina tra opzioni sicure, non scavalca fasce/bisogni/veti.
+     * Nessuna chiave presente -&gt; 0 (neutro, nessuna invenzione).
+     */
+    public double preferenceBiasFor(String... actionContextKeys) {
+        if (actionContextKeys == null) return 0.0;
+        double sum = 0.0;
+        int present = 0;
+        for (String key : actionContextKeys) {
+            if (key == null) continue;
+            int sep = key.indexOf('|');
+            if (sep < 0) continue;
+            Preference p = preferences.get(
+                    BrainCodec.sanitize(key.substring(0, sep), 48) + "|"
+                            + BrainCodec.sanitize(key.substring(sep + 1), 48));
+            if (p == null) continue;
+            sum += p.value();
+            present++;
+        }
+        return present == 0 ? 0.0
+                : BrainCodec.clamp(sum / present, -1.0, 1.0, 0.0);
+    }
+
+    /**
+     * SkillFit 0,5..0,9 per una candidata dai suoi domini veri:
+     * conta il dominio piu' forte (lo specialista e' adatto al lavoro
+     * anche se non sa fare tutto), stessa scala storica di
+     * {@code 0.5 + skillEfficiency - 1}. Nessuna skill -&gt; 0,5 neutro.
+     */
+    public double skillFitFor(String... skillKeys) {
+        double best = 0.0;
+        if (skillKeys != null) {
+            for (String key : skillKeys) {
+                if (key != null) best = Math.max(best, skillLevel(key));
+            }
+        }
+        return BrainCodec.clamp(0.5 + best * 0.004, 0.5, 0.9, 0.5);
     }
 
     /**
@@ -1041,6 +1222,7 @@ public final class ExperienceMemory {
             m.put("context", p.contextKey());
             m.put("value", p.value());
             m.put("trials", p.trials());
+            m.put("effectiveTrials", p.effectiveTrials());
             m.put("successes", p.successes());
             m.put("failures", p.failures());
             m.put("lastUsed", p.lastUsedDay());
@@ -1150,12 +1332,19 @@ public final class ExperienceMemory {
             String action = BrainCodec.sanitize(BrainCodec.getString(m, "action", ""), 48);
             if (action.isEmpty()) continue;
             String context = BrainCodec.sanitize(BrainCodec.getString(m, "context", ""), 48);
+            int trials = Math.max(0, BrainCodec.getInt(m, "trials", 0));
+            // Save vecchi senza effectiveTrials: parte dai trials storici
+            // (alpha ha comunque il pavimento, e da li' decade vivendo).
+            double effective = BrainCodec.clamp(
+                    BrainCodec.getDouble(m, "effectiveTrials", trials),
+                    0, 100_000, trials);
             memory.preferences.put(action + "|" + context, new Preference(action, context,
                     BrainCodec.clamp(BrainCodec.getDouble(m, "value", 0), -1, 1, 0),
-                    Math.max(0, BrainCodec.getInt(m, "trials", 0)),
+                    trials,
                     Math.max(0, BrainCodec.getInt(m, "successes", 0)),
                     Math.max(0, BrainCodec.getInt(m, "failures", 0)),
-                    BrainCodec.clamp(BrainCodec.getDouble(m, "lastUsed", 0), 0, 1_000_000, 0)));
+                    BrainCodec.clamp(BrainCodec.getDouble(m, "lastUsed", 0), 0, 1_000_000, 0),
+                    effective));
         }
         return memory;
     }

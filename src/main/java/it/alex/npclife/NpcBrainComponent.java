@@ -33,6 +33,8 @@ final class NpcBrainComponent {
      *  utility ordina solo dentro la fascia. */
     private Commitment commitment = new Commitment();
     private long lastLivedTick = -1;
+    /** Tick di inizio dell'ultimo sonno gia' consolidato (anti-doppio). */
+    private long lastConsolidatedSleepStartTick = -1;
     private GoalKind lastGoal = GoalKind.WORK;
     private String lastGoalId = "work";
 
@@ -82,6 +84,21 @@ final class NpcBrainComponent {
                 .seed(s.seed())
                 .build();
 
+        // P0 anti write-only: le preferenze imparate vengono lette qui,
+        // per le chiavi azione|contesto davvero scritte da
+        // NpcEntity/recordMined/recordWorkOutcome (non chiavi inventate).
+        // preferenceBiasFor = media delle sole chiavi presenti, clamp
+        // [-1,1] -> in DecisionEngine al massimo ±6 punti utility, e il
+        // filtro fasce qui sotto avviene prima dell'engine: il bias
+        // ordina dentro la fascia, non scavalca fasce/bisogni/veti.
+        // Niente memoryBias aggiuntivo (varrebbe altri ±8: doppio conto).
+        // eat/rest/safety-home/family-care restano senza bias: nessuna
+        // chiave reale li descrive (avoid|fire/hazard e' un danno subito,
+        // non "andare a casa e' andato male": leggerla dritta su
+        // safety-home avrebbe segno semantico invertito; role|<ruolo> e'
+        // un'assegnazione una-tantum, non un esito ripetuto). SkillFit
+        // solo su attivita' (seek-food/travel/work): sonno, sicurezza e
+        // cura famiglia non vengono distorti da una competenza.
         List<DecisionCandidate> candidates = new ArrayList<>(8);
         candidates.add(DecisionCandidate.builder("eat", GoalKind.EAT)
                 .hungerRelief(0.9).routine(0.4)
@@ -89,6 +106,10 @@ final class NpcBrainComponent {
                 .minCommitmentTicks(40).build());
         candidates.add(DecisionCandidate.builder("seek-food", GoalKind.SEEK_FOOD)
                 .hungerRelief(0.65).distanceBlocks(14).timeTicks(600)
+                .skillFit(memory.skillFitFor("cibo", "raccolta"))
+                .preferenceBias(memory.preferenceBiasFor(
+                        "hunt|food", "harvest|food", "harvest|berries",
+                        "milk|cow", "gather|cibo"))
                 .knownDanger(s.knownDangerHere()).build());
         candidates.add(DecisionCandidate.builder("safety-home", GoalKind.SAFETY)
                 .safetyGain(0.9).distanceBlocks(Math.min(14, s.distanceHome()))
@@ -99,13 +120,23 @@ final class NpcBrainComponent {
                 .vetoFactor(s.hasFamily() ? 1.0 : 0.0).build());
         candidates.add(DecisionCandidate.builder("travel", GoalKind.TRAVEL)
                 .travelProgress(0.9).distanceBlocks(14).timeTicks(1200)
+                .skillFit(memory.skillFitFor("movimento", "nuoto"))
+                .preferenceBias(memory.preferenceBiasFor(
+                        "move|gate", "move|blocked", "swim|crossing",
+                        "boat|crossing", "boat|passenger", "boat|disembark"))
                 .obligation(s.travelling() || s.migrating() ? 0.9 : 0.0)
                 .knownDanger(s.knownDangerHere())
                 .vetoFactor(s.travelling() || s.migrating() ? 1.0 : 0.0).build());
         candidates.add(DecisionCandidate.builder("work", GoalKind.WORK)
                 .workProgress(0.8).projectFit(0.65).routine(0.6)
-                .skillFit(0.5 + memory.skillEfficiency("work") - 1.0)
-                .preferenceBias(memory.preferenceFor("work", s.night() ? "night" : "day"))
+                .skillFit(memory.skillFitFor("work", "costruzione", "raccolta",
+                        "miniera", "artigianato", "cibo"))
+                .preferenceBias(memory.preferenceBiasFor(
+                        "work|" + (s.night() ? "night" : "day"),
+                        "gather|log", "gather|stone", "gather|legno",
+                        "gather|pietra", "gather|ferro", "gather|lana",
+                        "gather|cibo", "build|path", "build|lamp", "build|house",
+                        "craft|bench", "store|chest", "cook|food"))
                 .knownDanger(s.knownDangerHere())
                 .vetoFactor(s.night() ? 0.0 : 1.0).build());
         // Scala priorita' (PRIORITA_NPC.md): lavoro vietato di notte (4>7),
@@ -114,7 +145,10 @@ final class NpcBrainComponent {
                 .restGain(0.9).routine(s.night() ? 0.9 : 0.1)
                 .vetoFactor(s.night() || s.evening() ? 1.0 : 0.0).build());
         candidates.add(DecisionCandidate.builder("social", GoalKind.SOCIAL)
-                .socialGain(0.75).routine(s.evening() ? 0.8 : 0.25).build());
+                .socialGain(0.75).routine(s.evening() ? 0.8 : 0.25)
+                .preferenceBias(memory.preferenceBiasFor(
+                        "trade|internal", "gift|player"))
+                .build());
 
         // Fasce rigide: tieni solo la fascia piu' urgente tra le eleggibili;
         // l'utility dell'engine ordina dentro quella fascia, mai sopra.
@@ -154,13 +188,51 @@ final class NpcBrainComponent {
      * Reward/punishment leggero: esito vero -> valore azione+contesto.
      * La magnitudine e' sempre positiva in ingresso, il segno lo mette
      * l'esito: successo premia, fallimento punisce. (Prima il clamp a
-     * positivo premiava anche i fallimenti.)
+     * positivo premiava anche i fallimenti; ora anche
+     * ExperienceMemory forza il segno negativo sui fallimenti.)
+     * La skill allenata e' il dominio vero dell'azione
+     * (costruzione/cibo/raccolta/...), non piu' tutto in "survival".
      */
     void recordOutcome(String action, String context, boolean success, double magnitude) {
         double signed = Math.max(0.05, Math.min(1.0, Math.abs(magnitude)));
-        memory.recordOutcome(action, context, "survival", success,
+        memory.recordOutcome(action, context,
+                ExperienceMemory.skillDomainFor(action, context), success,
                 success ? signed : -signed,
                 ExperienceMemory.LearningMode.PRACTICE, 60, false, false);
+    }
+
+    /**
+     * Hook consolidamento sonno, pronto per l'integratore (NpcEntity):
+     * chiamare UNA volta a fine sonno vero, es. dentro
+     * {@code wakeUp(level, now)} prima di azzerare {@code sleepSinceTick},
+     * passando {@code sleepSinceTick} e {@code now}. Copre cosi' tutti i
+     * risvegli (alba, pericolo, letto sparito, fuoco) con un solo punto.
+     *
+     * <p>Qualita' dalla durata vissuta: ~6000 tick (un buon tratto di
+     * notte) = consolidamento pieno, risveglio dopo pochi secondi =
+     * quasi niente. Stesso {@code sleepStartTick} gia' consolidato ->
+     * no-op (ritorna 0/0), anche dopo reload (guardia persistita).
+     * Niente catch-up: consolida solo episodi gia' vissuti e recenti.</p>
+     */
+    ExperienceMemory.ConsolidationResult consolidateAfterSleep(
+            long sleepStartTick, long wakeTick) {
+        if (sleepStartTick < 0 || wakeTick < sleepStartTick) {
+            return new ExperienceMemory.ConsolidationResult(0, 0);
+        }
+        double quality = Math.max(0.0, Math.min(1.0,
+                (wakeTick - sleepStartTick) / 6000.0));
+        return consolidateAfterSleep(quality, sleepStartTick);
+    }
+
+    /** Come sopra, con qualita' esplicita 0..1 (es. letto vs fieno). */
+    ExperienceMemory.ConsolidationResult consolidateAfterSleep(
+            double sleepQuality, long sleepStartTick) {
+        if (sleepStartTick >= 0
+                && sleepStartTick == lastConsolidatedSleepStartTick) {
+            return new ExperienceMemory.ConsolidationResult(0, 0);
+        }
+        if (sleepStartTick >= 0) lastConsolidatedSleepStartTick = sleepStartTick;
+        return memory.consolidateOnSleep(sleepQuality);
     }
 
     void recordDanger(BlockPos pos, double severity) {
@@ -204,12 +276,15 @@ final class NpcBrainComponent {
                     stand == null ? pos.getY() : stand.getY(),
                     stand == null ? pos.getZ() : stand.getZ(),
                     stand != null, detail, true, 0.0, resourceEstimate, discoverer);
-            memory.recordOutcome("gather", label, "work", true, 0.7,
+            memory.recordOutcome("gather", label,
+                    ExperienceMemory.skillDomainFor("gather", label), true, 0.7,
                     ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
             return place;
         }
         spatial.markEmpty(kind, pos.getX(), pos.getZ(), detail);
-        memory.recordOutcome("gather", label, "work", false, 0.4,
+        // Bug segno P0: era +0.4 anche fallendo (la preferenza saliva).
+        memory.recordOutcome("gather", label,
+                ExperienceMemory.skillDomainFor("gather", label), false, -0.4,
                 ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
         return null;
     }
@@ -219,7 +294,10 @@ final class NpcBrainComponent {
     }
 
     void recordWorkOutcome(boolean success) {
-        memory.recordOutcome("work", "day", "work", success, success ? 0.65 : 0.35,
+        // Bug segno P0: era +0.35 anche fallendo, e work|day e' letta
+        // in decisione: fallire rendeva il lavoro piu' attraente.
+        memory.recordOutcome("work", "day", "work", success,
+                success ? 0.65 : -0.35,
                 ExperienceMemory.LearningMode.PRACTICE, 50, false, false);
     }
 
@@ -234,6 +312,7 @@ final class NpcBrainComponent {
         tag.put("NpcCommitment", BrainNbt.toTag(commitment.toMap()));
         tag.putString("NpcBrainGoal", lastGoal.name());
         tag.putString("NpcBrainGoalId", lastGoalId);
+        tag.putLong("NpcBrainConsolidatedSleepStart", lastConsolidatedSleepStartTick);
     }
 
     void load(CompoundTag tag) {
@@ -251,6 +330,8 @@ final class NpcBrainComponent {
                 ? Commitment.fromMap(BrainNbt.fromTag(tag.getCompound("NpcCommitment")))
                 : new Commitment();
         lastLivedTick = -1;
+        lastConsolidatedSleepStartTick = tag.contains("NpcBrainConsolidatedSleepStart")
+                ? tag.getLong("NpcBrainConsolidatedSleepStart") : -1;
         try {
             lastGoal = GoalKind.valueOf(tag.getString("NpcBrainGoal"));
         } catch (RuntimeException e) {
